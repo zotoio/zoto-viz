@@ -7,6 +7,7 @@ import {
   RS_HORIZ_METRES,
   RS_WORLD_SPAN,
 } from "./airspace";
+import { LiveryId, mapCallsignToLivery } from "plugins/sdk/rtl-sdr-airspace-livery";
 import { aircraftColour, harmonyHues } from "./munsell";
 import type { VizDataFrame } from "../../../sdk/viz-contract";
 
@@ -88,6 +89,46 @@ describe("rtl-sdr-airspace pack", () => {
     const sz = slots[1]![2]! * RS_WORLD_SPAN;
     expect(Math.hypot(sx, sz)).toBeLessThan(RS_HORIZ_METRES * 0.45);
     expect(Math.hypot(sx, sz)).toBeGreaterThan(40);
+  });
+
+  it("packs livery id and track hash for known airlines", () => {
+    resetAirspaceTracks();
+    const opts = parseAirspaceOptions({ harmony: "Y", feed: "adsb" });
+    const frame: VizDataFrame = {
+      t: 0,
+      dt: 1,
+      audio: 0.1,
+      packets: [],
+      rf: [],
+      talkers: [],
+      headlines: [],
+      rtlsdr: {
+        mode: "adsb",
+        live: false,
+        simulated: true,
+        receiver: { lat: -33.874, lon: 151.206 },
+        aircraft: [
+          {
+            icao: "7c6db2",
+            callsign: "QFA547",
+            lat: -33.66,
+            lon: 151.125,
+            altFt: 8300,
+            track: 170,
+            gsKt: 287,
+            vertRateFpm: -896,
+            rssi: 0.82,
+          },
+        ],
+        spectrum: [],
+      },
+    };
+    ingestRtlFeed(frame, 1, opts);
+    const slots = packAirspaceSlots(frame.rtlsdr, frame, opts, 0, 16 / 9);
+    expect(mapCallsignToLivery("QFA547").liveryId).toBe(LiveryId.Qantas);
+    expect(slots[1]![5]).toBeCloseTo(LiveryId.Qantas / 10, 5);
+    expect(slots[1]![8]).toBeGreaterThan(0);
+    expect(slots[1]![9]).toBeGreaterThan(0);
   });
 
   it("Munsell harmony returns distinct hues", () => {

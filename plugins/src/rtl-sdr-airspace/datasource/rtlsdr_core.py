@@ -56,9 +56,35 @@ def _tool(name: str) -> str | None:
     return shutil.which(name)
 
 
+_RTL_USB_IDS: frozenset[tuple[int, int]] = frozenset(
+    {
+        (0x0BDA, 0x2838),
+        (0x0BDA, 0x2832),
+    }
+)
+
+
+def usb_rtlsdr_present() -> bool:
+    """Non-intrusive USB presence check (works even when readsb already holds the device)."""
+    sysfs = Path("/sys/bus/usb/devices")
+    if not sysfs.is_dir():
+        return False
+    for entry in sysfs.iterdir():
+        try:
+            vid = int((entry / "idVendor").read_text(encoding="utf-8").strip(), 16)
+            pid = int((entry / "idProduct").read_text(encoding="utf-8").strip(), 16)
+        except (OSError, ValueError):
+            continue
+        if (vid, pid) in _RTL_USB_IDS:
+            return True
+    return False
+
+
 def dongle_available() -> bool:
     if os.environ.get("ZOTO_VIZ_RTLSDR_FORCE_SIM", "").strip().lower() in ("1", "true", "yes", "on"):
         return False
+    if usb_rtlsdr_present():
+        return True
     probe = _tool("rtl_test")
     if probe is None:
         return False
@@ -200,7 +226,7 @@ class SimState:
                     "gsKt": gs,
                     "vertRateFpm": vr,
                     "rssiDb": rssi,
-                    "rssi": _rssi_norm(rssi) * fade,
+                    "rssi": max(0.38, _rssi_norm(rssi) * fade),
                 }
             )
         return rows
