@@ -92,6 +92,26 @@ describe("mergeVizIdleFrame", () => {
       rf: [{ ssid: "home", rssi: 0.5, channel: 6 }],
       talkers: [{ id: "10.0.0.1", rate: 50, role: "lan" }],
       headlines: [{ id: "h1", label: "HN", text: "Live" }],
+      rtlsdr: {
+        mode: "adsb" as const,
+        live: true,
+        simulated: false,
+        receiver: { lat: -33.86, lon: 151.21 },
+        aircraft: [
+          {
+            icao: "abcdef",
+            callsign: "T",
+            lat: 0,
+            lon: 0,
+            altFt: 0,
+            track: 0,
+            gsKt: 0,
+            vertRateFpm: 0,
+            rssi: 0.5,
+          },
+        ],
+        spectrum: [0.1],
+      },
     };
     const merged = mergeVizIdleFrame(live, idle);
     expect(merged).toBe(live);

@@ -233,6 +233,8 @@ export interface StateMsg {
   repoRev?: string;
   /** Backend and host shadow extensions (e.g. typesafe Sense results). */
   plugin_state?: Record<string, unknown>;
+  /** RTL-SDR collector stream (`rtl-sdr-airspace` datasource produces `rtlsdr`). */
+  rtlsdr?: Record<string, unknown>;
   sources?: Record<string, SourceLive>;
   /** Monitor host options (from ~/.zoto-viz/sys-config.yml). */
   host?: {

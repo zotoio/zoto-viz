@@ -2281,6 +2281,8 @@ def make_app(
     )
     app.router.add_get("/api/plugins/hn-rain/still", hn_rain_stills.api_still)
     app.router.add_put("/api/plugins/{id}/consent", plugins.api_consent)
+    app.router.add_get("/api/plugins/{id}/rtlsdr-feed", plugins.api_rtlsdr_feed_http)
+    app.router.add_put("/api/plugins/{id}/rtlsdr-feed", plugins.api_rtlsdr_feed_http)
     app.router.add_get("/mcp", plugin_mcp.api_mcp)
     app.router.add_post("/mcp", plugin_mcp.api_mcp)
     app.router.add_get("/api/ai/status", agent.api_status)

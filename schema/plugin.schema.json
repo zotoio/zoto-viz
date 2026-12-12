@@ -1130,6 +1130,117 @@
         }
       }
     },
+    "vizRtlSdrAircraft": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "icao",
+        "lat",
+        "lon"
+      ],
+      "properties": {
+        "icao": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 8
+        },
+        "callsign": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lon": {
+          "type": "number"
+        },
+        "altFt": {
+          "type": "number"
+        },
+        "track": {
+          "type": "number"
+        },
+        "gsKt": {
+          "type": "number"
+        },
+        "vertRateFpm": {
+          "type": "number"
+        },
+        "rssi": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "vizRtlSdrFeed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "live",
+        "simulated",
+        "receiver",
+        "aircraft",
+        "spectrum"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "adsb",
+            "spectrum"
+          ]
+        },
+        "feed": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "simulated": {
+          "type": "boolean"
+        },
+        "band": {
+          "enum": [
+            "fm",
+            "ism915"
+          ]
+        },
+        "receiver": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lat",
+            "lon"
+          ],
+          "properties": {
+            "lat": {
+              "type": "number"
+            },
+            "lon": {
+              "type": "number"
+            }
+          }
+        },
+        "aircraft": {
+          "type": "array",
+          "maxItems": 24,
+          "items": {
+            "$ref": "#/$defs/vizRtlSdrAircraft"
+          }
+        },
+        "spectrum": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        }
+      }
+    },
     "vizIdleSeed": {
       "title": "Inline viz idle seed",
       "description": "Static demo slices merged when the live monitor frame has empty packets/rf/talkers/headlines. Live non-empty slices always win.",
@@ -1168,6 +1279,9 @@
           "items": {
             "$ref": "#/$defs/vizHeadline"
           }
+        },
+        "rtlsdr": {
+          "$ref": "#/$defs/vizRtlSdrFeed"
         }
       },
       "anyOf": [
@@ -1189,6 +1303,11 @@
         {
           "required": [
             "headlines"
+          ]
+        },
+        {
+          "required": [
+            "rtlsdr"
           ]
         }
       ]

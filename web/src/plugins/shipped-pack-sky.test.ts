@@ -25,6 +25,7 @@ const PINNED_SHIPPED_PACK_SKY_IDS = [
   "nixie-clock",
   "packet-tunnel",
   "rf-constellation",
+  "rtl-sdr-airspace",
   "rocket-car-soccer",
   "sandbox-fixture-multi",
   "roto-proto",

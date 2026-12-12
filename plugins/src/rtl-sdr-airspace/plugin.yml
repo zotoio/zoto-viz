@@ -1,0 +1,91 @@
+id: rtl-sdr-airspace
+name: RTL-SDR Airspace
+version: 1
+hint: >-
+  Live ADS-B airspace and rtl_power spectrum from an RTL2838U / R820T dongle (readsb + rtl_power),
+  with calm Three.js beacons and ridge waterfalls. Switch feed in the cog; falls back to Sydney demo
+  traffic when no dongle or decoder is present — never blocks on Preview.
+description: >-
+  Collector drives readsb (1090 MHz JSON, auto gain, no network ports) or one-shot rtl_power sweeps
+  (FM 87.5–108 MHz or AU ISM 915–928 MHz) with mutually exclusive dongle access. The host scenery
+  renders interpolated trails; Munsell Y-harmony colours encode altitude and climb.
+capabilities:
+  - viz.read
+  - viz.write
+  - config.read
+datasource:
+  produces:
+    - rtlsdr
+frontend:
+  entry: frontend/index.ts
+viz:
+  presentTick: true
+  graphWalk: false
+  contract: 2
+  maxBuffers: 6
+  maxBufferFloats: 64
+  maxParticles: 0
+  uniforms:
+    - uTime
+    - uAudio
+    - uAccent
+    - uBg
+    - uBright
+    - uOpacity
+  idle:
+    rtlsdr:
+      mode: adsb
+      feed: adsb
+      live: false
+      simulated: true
+      receiver:
+        lat: -33.874
+        lon: 151.206
+      spectrum: []
+      aircraft:
+        - icao: "7c6db2"
+          callsign: QFA547
+          lat: -33.66
+          lon: 151.125
+          altFt: 8300
+          track: 170.4
+          gsKt: 287
+          vertRateFpm: -896
+          rssi: 0.82
+        - icao: "7c4519"
+          callsign: VOZ876
+          lat: -33.82
+          lon: 151.18
+          altFt: 12000
+          track: 250
+          gsKt: 420
+          vertRateFpm: 640
+          rssi: 0.55
+config:
+  - key: feed
+    label: RF feed
+    type: select
+    default: adsb
+    values:
+      - [adsb, ADS-B 1090 MHz]
+      - [spectrum_fm, FM band 87.5–108 MHz]
+      - [spectrum_ism, ISM 915–928 MHz]
+    hint: >-
+      Live dongle mode (readsb vs rtl_power). Persists to ~/.config/zoto-viz/rtl-sdr-airspace-feed
+      when the monitor is running.
+  - key: reducedMotion
+    label: reduced motion
+    type: boolean
+    default: false
+    hint: Slower camera drift and shorter trails (also respects calm-by-default easing).
+  - key: harmony
+    label: Munsell harmony
+    type: select
+    default: Y
+    values:
+      - [X, X — tetrad]
+      - [V, V — triad]
+      - [Y, Y — split]
+      - [T, T — complementary]
+      - [L, L — analogous]
+    hint: Palette template anchored on 5PB (brand) for altitude / signal colouring.
