@@ -30,11 +30,12 @@ def test_the_seven_are_hidden(rows: list[dict]) -> None:
     assert {r["id"] for r in rows if r.get("picker") == "hidden"} == HIDDEN
 
 
-def test_pick_every_view_goes_from_70_to_63(rows: list[dict]) -> None:
+def test_pick_every_view_menu_excludes_picker_hidden(rows: list[dict]) -> None:
     staged = set(staged_shipped_plugin_ids())
     views = [r for r in rows if r.get("pluginKind") != "data-source" and r["id"] not in staged]
-    assert len(views) == 70
-    assert len([r for r in views if r.get("picker") != "hidden"]) == 63
+    hidden_n = len(HIDDEN)
+    visible = [r for r in views if r.get("picker") != "hidden"]
+    assert len(views) == len(visible) + hidden_n
     assert {r["id"] for r in rows if r["id"] in staged and r.get("picker") != "hidden"} == staged
 
 

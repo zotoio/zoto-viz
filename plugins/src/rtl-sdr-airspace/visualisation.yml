@@ -1,7 +1,5 @@
 engine: graph
 base: talkers
-idle:
-  fixture: host
 look:
   theme: dusk
   backdrop: plugin

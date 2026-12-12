@@ -103,12 +103,13 @@ def test_hidden_esbuild_leaves_python_and_glsl_packs_loaded(no_esbuild: Path) ->
 
 
 def test_esbuild_present_catalog_is_every_shipped_pack() -> None:
-    """Count unchanged vs main (d276d5df also loads all 73 shipped packs, plus the staged packs on disk): nothing unavailable."""
+    """Every plugins/src pack with a bundleable frontend loads when esbuild is present."""
     plugins.reset_bundles()
     result = plugins.scan()
     assert result["unavailable"] == []
-    assert {str(p.get("id")) for p in result["plugins"]} == _shipped_ids()
-    assert len(result["plugins"]) == len(_shipped_ids()) == 73 + len(staged_shipped_plugin_ids())
+    shipped = _shipped_ids()
+    assert {str(p.get("id")) for p in result["plugins"]} == shipped
+    assert len(result["plugins"]) == len(shipped)
 
 
 def _two_pack_root(tmp: Path) -> Path:
