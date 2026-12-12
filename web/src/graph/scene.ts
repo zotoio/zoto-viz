@@ -1309,6 +1309,9 @@ export class NetScene implements HostedView, RenderScalePane {
   private lookPinned = false;
   /** Follow OrbitControls damping after release before dream / fit take the camera again. */
   private camCoastUntil = 0;
+  private manualCamSeq = 0;
+  private manualCamResetSeq = 0;
+  private readonly themeFog: THREE.FogExp2;
   /** Linux often drops ctrlKey after the first ctrl+two-finger tick; stay on pan for this burst. */
   private pinchWheelUntil = 0;
   private dreamYaw = 0;
@@ -1548,6 +1551,7 @@ export class NetScene implements HostedView, RenderScalePane {
       this.controls.autoRotate = false;
       this.cameraGoalDir = null;
       this.dreamHeld = true;
+      this.manualCamSeq += 1;
     });
     this.controls.addEventListener("end", () => {
       this.dreamHeld = false;
@@ -1555,7 +1559,8 @@ export class NetScene implements HostedView, RenderScalePane {
     });
 
     this.illumination = new GraphIllumination(this.scene, this.theme.scene.rim);
-    this.scene.fog = new THREE.FogExp2(this.theme.scene.fog, 0.00075);
+    this.themeFog = new THREE.FogExp2(this.theme.scene.fog, 0.00075);
+    this.scene.fog = this.themeFog;
 
     // faint reference grid on the "floor"
     this.grid.setColors(this.theme.scene.gridMajor, this.theme.scene.gridMinor);
@@ -1706,6 +1711,7 @@ export class NetScene implements HostedView, RenderScalePane {
       this.lookPinned = false;
       this.camCoastUntil = 0;
       this.cameraGoalDir = null;
+      this.manualCamResetSeq += 1;
     }, { signal });
     this.animate = this.animate.bind(this);
     // the host drives hosted scenes from its own loop
@@ -2349,8 +2355,7 @@ export class NetScene implements HostedView, RenderScalePane {
       liveCam.setWanted("gaze", want.has("gaze"));
       liveCam.setWanted("cam-theme", want.has("cam-theme"));
     }
-    const fog = this.scene.fog as THREE.FogExp2 | null;
-    if (fog) fog.density = this.fogDensity();
+    this.themeFog.density = this.fogDensity();
     this.applyWeights();
     this.rebuildLineBuffers();
     this.rebuildParticles();
@@ -3055,7 +3060,7 @@ export class NetScene implements HostedView, RenderScalePane {
       this.theme.dark,
     );
     const rim = this.mixHex(this.fadeFrom.rim, s.rim, fadeK);
-    const fog = this.scene.fog as THREE.FogExp2 | null;
+    const fog = this.themeFog;
     const op = Math.min(1, Math.max(0, a.bgOpacity));
     let painted = baseClear;
     if (a.bgAudio) {
@@ -3271,6 +3276,7 @@ export class NetScene implements HostedView, RenderScalePane {
     this.cameraGoalDir = null;
     this.lookPinned = true;
     this.camCoastUntil = this.lastInteraction + 450;
+    this.manualCamSeq += 1;
     this.captureDreamRest();
   }
 
@@ -3280,12 +3286,38 @@ export class NetScene implements HostedView, RenderScalePane {
   }
 
   /**
-   * Sit the stage camera inside the aquarium or koi shader camera so host-mesh
-   * GLBs occupy the tank. Returns true when this view owns that pose.
+   * Sit the stage camera inside the aquarium / koi / rtl-sdr-airspace shader camera so host-mesh
+   * GLBs and scenery occupy the stage. Returns true when this view owns that pose.
    */
-  private applyStageMeshCamera(): boolean {
+  private applyStageMeshCamera(dt: number): boolean {
+    const read = (slot: number, index: number) => this.backdrop.pluginSlot(slot, index);
+    const sceneryPose = this.hostMeshLane.sceneryCameraPose({
+      read,
+      dt,
+      aspect: this.camera.aspect,
+      userActive: this.userOwnsCamera(),
+      manualSeq: this.manualCamSeq,
+      resetSeq: this.manualCamResetSeq,
+      currentPosition: [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+      currentTarget: [this.controls.target.x, this.controls.target.y, this.controls.target.z],
+      currentFov: this.camera.fov,
+    });
+    if (sceneryPose) {
+      if (sceneryPose.yielded) return true;
+      const [px, py, pz] = sceneryPose.position;
+      const [tx, ty, tz] = sceneryPose.target;
+      this.camera.position.set(px, py, pz);
+      this.controls.target.set(tx, ty, tz);
+      this.camera.lookAt(this.controls.target);
+      if (sceneryPose.fov !== undefined) this.camera.fov = sceneryPose.fov;
+      this.camera.near = sceneryPose.near;
+      this.camera.updateProjectionMatrix();
+      this.stageMeshCam = true;
+      return true;
+    }
+
     const pack = stageMeshPackId(this.mode.id, this.mode.pluginId);
-    const pose = stageMeshPose(pack, (slot, index) => this.backdrop.pluginSlot(slot, index), this.camera.aspect);
+    const pose = stageMeshPose(pack, read, this.camera.aspect);
     if (!pose) {
       if (this.stageMeshCam) {
         this.camera.near = 1;
@@ -3524,8 +3556,7 @@ export class NetScene implements HostedView, RenderScalePane {
     this.fadeT = fade ? 0 : 1;
     this.applyBlending();
     this.refresh();
-    const fog = this.scene.fog as THREE.FogExp2;
-    fog.density = this.fogDensity();
+    this.themeFog.density = this.fogDensity();
     if (!fade) this.applyThemeColors(1);
   }
 
@@ -4289,7 +4320,8 @@ export class NetScene implements HostedView, RenderScalePane {
       this.resize();
       this.recoverSatelliteCamera();
     }
-    const dt = this.lastFrameTs ? Math.min(0.05, (wallMs - this.lastFrameTs) / 1000) : 0;
+    const rawDt = this.lastFrameTs ? Math.min(0.25, (wallMs - this.lastFrameTs) / 1000) : 0;
+    const dt = Math.min(0.05, rawDt);
     this.lastFrameTs = wallMs;
     if (this.renderScaleActive) this.renderScaleState.onPaneFrame(wallMs);
     if (this.packCoalesce?.role === "mirror" && this.packCoalesce.primary && this.host) {
@@ -4333,6 +4365,8 @@ export class NetScene implements HostedView, RenderScalePane {
     this.stepGraphDrift(wall, dt);
     this.illumination.step(wall);
     this.illumination.setEnabled(!(this.stageOnly && this.hostMeshLane.sceneryOwnsLights()));
+    const sceneryFog = this.stageOnly ? this.hostMeshLane.sceneryFog() : null;
+    this.scene.fog = sceneryFog ?? this.themeFog;
     this.backdrop.tick(wall);
     if (!this.satellite && this.anim.backdrop === "dynamic") ensureSkyRecipe(this.anim.skyAiMin * 60_000);
     this.applyLook(dt);
@@ -4345,15 +4379,14 @@ export class NetScene implements HostedView, RenderScalePane {
     this.stepLayout(dt);
 
     if (this.stageOnly) {
-    this.sampleFocus(dt);
-        this.frameCamera(dt);
+        this.sampleFocus(dt);
+        if (!this.hostMeshLane.hasSceneryCamera()) this.frameCamera(dt);
         this.controls.update();
         this.followUserCameraCoast();
         this.hostMeshLane.tick(dt);
         this.hostMeshLane.updateScenery((slot, index) => this.backdrop.pluginSlot(slot, index), dt);
-        // Fish GLBs live in the shader's metre-scale tank. That pose replaces the
-        // level-horizon lock, which would flatten the koi camera.
-        if (!this.applyStageMeshCamera() && !this.userOwnsCamera()) {
+        // Fish GLBs and scenery stages own their camera pose (skipping the level-horizon lock).
+        if (!this.applyStageMeshCamera(rawDt) && !this.userOwnsCamera()) {
           const t = this.controls.target;
           _off.copy(this.camera.position).sub(t);
           _sph.setFromVector3(_off);
@@ -5066,8 +5099,7 @@ export class NetScene implements HostedView, RenderScalePane {
     this.spreadX = nextX;
     this.spreadZ = nextZ;
     this.syncFloor();
-    const fog = this.scene.fog as THREE.FogExp2 | null;
-    if (fog) fog.density = this.fogDensity();
+    this.themeFog.density = this.fogDensity();
     if (changed && this.nodes.size) this.bumpAlpha(0.18);
   }
 

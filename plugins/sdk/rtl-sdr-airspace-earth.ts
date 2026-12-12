@@ -1,14 +1,42 @@
 import {
+  latLonToTileFrac,
+  metresPerPixel,
   pickEarthZoom,
   RS_HORIZ_METRES,
   RS_WORLD_SPAN,
   terrariumHeightM,
-  tilesForSpan,
 } from "./rtl-sdr-airspace-geo";
 
 const TILE_SIZE = 256;
+const IMAGERY_OUT_SIZE = 1024;
+const ELEVATION_OUT_SIZE = 512;
 
-export type EarthTileUrlBuilder = (kind: "imagery" | "elevation", z: number, x: number, y: number, lat: number, lon: number) => string;
+/** Terrain plane covers ±53 km (2.12 × 50 km), enclosing the full 50 km radar ring cleanly. */
+export const RS_EARTH_SPAN_FACTOR = 2.12;
+export const RS_EARTH_SPAN_METRES = RS_HORIZ_METRES * RS_EARTH_SPAN_FACTOR;
+export const RS_EARTH_QUANT_DEG = 0.002;
+
+/** Quantized receiver cache key so identical/sub-threshold updates never re-trigger tile loads. */
+export function earthGroundReceiverKey(
+  lat: number,
+  lon: number,
+  spanM: number = RS_EARTH_SPAN_METRES,
+  quantDeg: number = RS_EARTH_QUANT_DEG,
+): string {
+  const qLat = Math.round(lat / quantDeg);
+  const qLon = Math.round(lon / quantDeg);
+  const zoom = pickEarthZoom(lat, spanM);
+  return `${qLat}:${qLon}:z${zoom}:s${Math.round(spanM)}`;
+}
+
+export type EarthTileUrlBuilder = (
+  kind: "imagery" | "elevation",
+  z: number,
+  x: number,
+  y: number,
+  lat: number,
+  lon: number,
+) => string;
 
 export const defaultEarthTileUrl: EarthTileUrlBuilder = (kind, z, x, y, lat, lon) =>
   `/api/plugins/rtl-sdr-airspace/earth-tile/${kind}/${z}/${x}/${y}.png?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}`;
@@ -72,10 +100,12 @@ async function loadTileImage(
     const res = await fetch(url, { signal, credentials: "same-origin" });
     if (!res.ok) throw new Error(String(res.status));
     const blob = await res.blob();
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const bmp = await createImageBitmap(blob);
     ctx.drawImage(bmp, 0, 0);
     bmp.close();
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     drawProceduralTile(ctx, kind, x, y, z);
   }
   return canvas;
@@ -89,46 +119,88 @@ export type EarthGroundTextures = {
   lon: number;
 };
 
+/**
+ * Stitch and receiver-center satellite imagery + Terrarium elevation covering `spanM × spanM`
+ * metres around `(lat, lon)`. Defaults to `RS_HORIZ_METRES * 2` (100 km diameter for ±50 km radar).
+ */
 export async function stitchEarthGround(
   lat: number,
   lon: number,
-  spanM: number = RS_HORIZ_METRES,
+  spanM: number = RS_HORIZ_METRES * 2,
   opts?: { tileUrl?: EarthTileUrlBuilder; signal?: AbortSignal; zoom?: number },
 ): Promise<EarthGroundTextures> {
   const zoom = opts?.zoom ?? pickEarthZoom(lat, spanM);
-  const tiles = tilesForSpan(lat, lon, spanM * 1.05, zoom);
+  const mpp = metresPerPixel(lat, zoom);
+  const halfPx = (spanM / mpp) * 0.5;
+  const halfTiles = halfPx / TILE_SIZE;
+  const center = latLonToTileFrac(lat, lon, zoom);
+  const n = 2 ** zoom;
+  const minTx = Math.floor(center.x - halfTiles);
+  const maxTx = Math.floor(center.x + halfTiles);
+  const minTy = Math.max(0, Math.floor(center.y - halfTiles));
+  const maxTy = Math.min(n - 1, Math.floor(center.y + halfTiles));
+
   const urlFor = opts?.tileUrl ?? defaultEarthTileUrl;
-  const xs = tiles.map((t) => t.x);
-  const ys = tiles.map((t) => t.y);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  const w = (maxX - minX + 1) * TILE_SIZE;
-  const h = (maxY - minY + 1) * TILE_SIZE;
+  const cols = maxTx - minTx + 1;
+  const rows = maxTy - minTy + 1;
+  const rawW = cols * TILE_SIZE;
+  const rawH = rows * TILE_SIZE;
+
+  const rawImagery = document.createElement("canvas");
+  const rawElevation = document.createElement("canvas");
+  rawImagery.width = rawW;
+  rawImagery.height = rawH;
+  rawElevation.width = rawW;
+  rawElevation.height = rawH;
+  const rictx = rawImagery.getContext("2d");
+  const rectx = rawElevation.getContext("2d");
+
   const imagery = document.createElement("canvas");
   const elevation = document.createElement("canvas");
-  imagery.width = w;
-  imagery.height = h;
-  elevation.width = w;
-  elevation.height = h;
+  imagery.width = IMAGERY_OUT_SIZE;
+  imagery.height = IMAGERY_OUT_SIZE;
+  elevation.width = ELEVATION_OUT_SIZE;
+  elevation.height = ELEVATION_OUT_SIZE;
   const ictx = imagery.getContext("2d");
   const ectx = elevation.getContext("2d");
-  if (!ictx || !ectx) {
+  if (!rictx || !rectx || !ictx || !ectx) {
     return { imagery, elevation, zoom, lat, lon };
   }
-  await Promise.all(
-    tiles.map(async (t) => {
-      const [imgC, elevC] = await Promise.all([
-        loadTileImage(urlFor("imagery", t.z, t.x, t.y, lat, lon), "imagery", t.x, t.y, t.z, opts?.signal),
-        loadTileImage(urlFor("elevation", t.z, t.x, t.y, lat, lon), "elevation", t.x, t.y, t.z, opts?.signal),
-      ]);
-      const dx = (t.x - minX) * TILE_SIZE;
-      const dy = (t.y - minY) * TILE_SIZE;
-      ictx.drawImage(imgC, dx, dy);
-      ectx.drawImage(elevC, dx, dy);
-    }),
-  );
+
+  const jobs: Array<Promise<void>> = [];
+  for (let ty = minTy; ty <= maxTy; ty++) {
+    for (let tx = minTx; tx <= maxTx; tx++) {
+      const wrappedX = ((tx % n) + n) % n;
+      const dx = (tx - minTx) * TILE_SIZE;
+      const dy = (ty - minTy) * TILE_SIZE;
+      jobs.push(
+        Promise.all([
+          loadTileImage(urlFor("imagery", zoom, wrappedX, ty, lat, lon), "imagery", wrappedX, ty, zoom, opts?.signal),
+          loadTileImage(urlFor("elevation", zoom, wrappedX, ty, lat, lon), "elevation", wrappedX, ty, zoom, opts?.signal),
+        ]).then(([imgC, elevC]) => {
+          rictx.drawImage(imgC, dx, dy);
+          rectx.drawImage(elevC, dx, dy);
+        }),
+      );
+    }
+  }
+  await Promise.all(jobs);
+
+  // Crop symmetrically around the exact receiver WebMercator coordinate so
+  // radar rings and aircraft (x, z) align accurately to satellite landmarks.
+  const cx = (center.x - minTx) * TILE_SIZE;
+  const cy = (center.y - minTy) * TILE_SIZE;
+  const srcSpan = Math.max(1, halfPx * 2);
+  const sx = Math.max(0, Math.min(rawW - 1, cx - halfPx));
+  const sy = Math.max(0, Math.min(rawH - 1, cy - halfPx));
+  const sw = Math.max(1, Math.min(rawW - sx, srcSpan));
+  const sh = Math.max(1, Math.min(rawH - sy, srcSpan));
+
+  ictx.imageSmoothingEnabled = true;
+  ictx.drawImage(rawImagery, sx, sy, sw, sh, 0, 0, IMAGERY_OUT_SIZE, IMAGERY_OUT_SIZE);
+  ectx.imageSmoothingEnabled = false;
+  ectx.drawImage(rawElevation, sx, sy, sw, sh, 0, 0, ELEVATION_OUT_SIZE, ELEVATION_OUT_SIZE);
+
   return { imagery, elevation, zoom, lat, lon };
 }
 
@@ -138,22 +210,26 @@ export function sampleGroundHeightM(
   xM: number,
   zM: number,
   centerLat: number,
+  spanM: number = RS_HORIZ_METRES * 2,
 ): number {
-  const half = RS_HORIZ_METRES;
-  const u = (xM / (half * 2) + 0.5) * elevCanvas.width;
-  const v = (zM / (half * 2) + 0.5) * elevCanvas.height;
-  const ctx = elevCanvas.getContext("2d")!;
-  const px = ctx.getImageData(Math.floor(u), Math.floor(v), 1, 1).data;
+  const w = elevCanvas.width;
+  const h = elevCanvas.height;
+  if (w <= 0 || h <= 0) return 0;
+  const u = Math.max(0, Math.min(w - 1, Math.floor((xM / spanM + 0.5) * w)));
+  const v = Math.max(0, Math.min(h - 1, Math.floor((zM / spanM + 0.5) * h)));
+  const ctx = elevCanvas.getContext("2d");
+  if (!ctx) return 0;
+  const px = ctx.getImageData(u, v, 1, 1).data;
   const hM = terrariumHeightM(px[0]!, px[1]!, px[2]!);
   void centerLat;
-  const maxDisp = 900;
+  const maxDisp = 1100;
   return Math.max(0, Math.min(maxDisp, hM)) * (RS_WORLD_SPAN / RS_HORIZ_METRES);
 }
 
 export function groundDayNightTint(solarElevationDeg: number): { bright: number; warmth: number } {
   const el = solarElevationDeg;
-  if (el > 15) return { bright: 1.05, warmth: 0.08 };
-  if (el > -2) return { bright: 0.85 + el / 40, warmth: 0.35 - el / 60 };
-  if (el > -12) return { bright: 0.42 + (el + 12) / 40, warmth: 0.45 };
-  return { bright: 0.28, warmth: 0.15 };
+  if (el > 15) return { bright: 1.06, warmth: 0.06 };
+  if (el > -2) return { bright: 0.86 + el / 42, warmth: 0.36 - el / 58 };
+  if (el > -12) return { bright: 0.5 + (el + 12) / 34, warmth: 0.38 };
+  return { bright: 0.42, warmth: 0.14 };
 }

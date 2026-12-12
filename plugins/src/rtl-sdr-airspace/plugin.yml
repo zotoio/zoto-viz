@@ -73,6 +73,17 @@ config:
     hint: >-
       Live dongle mode (readsb vs rtl_power). Persists to ~/.config/zoto-viz/rtl-sdr-airspace-feed
       when the monitor is running.
+  - key: cameraMode
+    label: camera mode
+    type: select
+    default: auto
+    values:
+      - [auto, Auto — overview & follow]
+      - [overview, Overview — full airspace]
+      - [follow, Follow — track aircraft]
+    hint: >-
+      Auto alternates between full-airspace overview and cinematic aircraft tracking shots.
+      Dragging or zooming yields camera control automatically.
   - key: reducedMotion
     label: reduced motion
     type: boolean

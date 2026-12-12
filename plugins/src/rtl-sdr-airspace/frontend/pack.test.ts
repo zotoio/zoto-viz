@@ -137,4 +137,49 @@ describe("rtl-sdr-airspace pack", () => {
     const [r, g, b] = aircraftColour(12000, 500, "Y");
     expect(r + g + b).toBeGreaterThan(0.5);
   });
+
+  it("parses and packs cameraMode into meta slot 21 and bounds distant high-altitude tracks", () => {
+    resetAirspaceTracks();
+    const opts = parseAirspaceOptions({ harmony: "Y", feed: "adsb", cameraMode: "follow" });
+    expect(opts.cameraMode).toBe("follow");
+    expect(parseAirspaceOptions(undefined).cameraMode).toBe("auto");
+
+    const frame: VizDataFrame = {
+      t: 0,
+      dt: 1,
+      audio: 0,
+      packets: [],
+      rf: [],
+      talkers: [],
+      headlines: [],
+      rtlsdr: {
+        mode: "adsb",
+        live: true,
+        simulated: false,
+        receiver: { lat: -33.874, lon: 151.206 },
+        aircraft: [
+          {
+            icao: "7c9999",
+            callsign: "QFA1",
+            lat: -32.8,
+            lon: 151.206,
+            altFt: 41000,
+            track: 180,
+            gsKt: 480,
+            vertRateFpm: 0,
+            rssi: 0.75,
+          },
+        ],
+        spectrum: [],
+      },
+    };
+    ingestRtlFeed(frame, 1, opts);
+    const slots = packAirspaceSlots(frame.rtlsdr, frame, opts, 0, 16 / 9);
+    expect(slots[0]![21]).toBe(2);
+    // Steady active track ramps smoothly to full lifecycle (1.0), never stuck at 0.35
+    expect(slots[1]![9]).toBeCloseTo(1, 5);
+    // Clamped inside 50 km outer ring and compressed vertically so high cruise stays in overview
+    expect(Math.hypot(slots[1]![0]!, slots[1]![2]!)).toBeLessThan(1.0);
+    expect(slots[1]![1]! * RS_WORLD_SPAN).toBeLessThan(350);
+  });
 });

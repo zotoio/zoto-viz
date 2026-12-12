@@ -24,6 +24,26 @@ export type HostMeshInstanceFrame = {
   matrices: Float32Array;
 };
 
+export type SceneryCameraContext = {
+  read: (slot: number, index: number) => number;
+  dt: number;
+  aspect: number;
+  userActive: boolean;
+  manualSeq: number;
+  resetSeq: number;
+  currentPosition: readonly [number, number, number];
+  currentTarget: readonly [number, number, number];
+  currentFov: number;
+};
+
+export type SceneryCameraPoseResult = {
+  yielded: boolean;
+  position: [number, number, number];
+  target: [number, number, number];
+  near: number;
+  fov?: number;
+};
+
 export const HOST_MESH_MAX_INSTANCES_DEFAULT = 48;
 
 /** Dispose GPU resources on a template or loaded glTF root (returns dispose call count). */
@@ -831,6 +851,28 @@ export class HostMeshLane {
   /** Scenery with its own light rig (a night scene) sets `userData.ownLights`; the graph's lights step aside. */
   sceneryOwnsLights(): boolean {
     return this.scenery?.userData.ownLights === true;
+  }
+
+  /** Scenery with its own weather/atmosphere fog sets `userData.sceneFog`. */
+  sceneryFog(): THREE.Fog | THREE.FogExp2 | null {
+    const f = this.scenery?.userData.sceneFog as THREE.Fog | THREE.FogExp2 | undefined;
+    return f ?? null;
+  }
+
+  /** True when the active scenery owns a stateful camera director (`userData.cameraPose`). */
+  hasSceneryCamera(): boolean {
+    return typeof this.scenery?.userData.cameraPose === "function";
+  }
+
+  /**
+   * Step a scenery-owned camera director (e.g. RTL-SDR Airspace overview/follow auto-director).
+   * Returns `null` when the active scenery has no camera hook.
+   */
+  sceneryCameraPose(ctx: SceneryCameraContext): SceneryCameraPoseResult | null {
+    const fn = this.scenery?.userData.cameraPose as
+      | ((c: SceneryCameraContext) => SceneryCameraPoseResult | null | undefined)
+      | undefined;
+    return fn ? (fn(ctx) ?? null) : null;
   }
 
   /**

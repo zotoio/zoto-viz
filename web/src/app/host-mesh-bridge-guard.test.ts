@@ -125,4 +125,31 @@ describe("host mesh placement guard", () => {
     expect(koiPane.meshes).toBe(0);
     expect(voxelMain.meshes).toBe(0);
   });
+
+  it("preserves asset-less scenery packs across redundant mountPack calls on the same lane", async () => {
+    const a = fakeLane();
+    const b = fakeLane();
+    let target = { hostMeshLane: a.lane } as unknown as NetScene;
+    const bridge = createHostMeshBridge(() => target, () => true);
+    const rtlsdr = { id: "rtl-sdr-airspace" } as unknown as PluginView;
+
+    expect(await bridge.mountPack(rtlsdr)).toBe(true);
+    expect(a.lane.setScenery).toHaveBeenCalledTimes(1);
+    a.lane.clear.mockClear();
+
+    // Redundant remount (e.g. sandbox ready or config update) keeps live scenery & satellite tile cache
+    expect(await bridge.mountPack(rtlsdr)).toBe(true);
+    expect(a.lane.clear).not.toHaveBeenCalled();
+    expect(a.lane.setScenery).toHaveBeenCalledTimes(1);
+
+    // Switching to another lane clears old lane and mounts fresh scenery
+    target = { hostMeshLane: b.lane } as unknown as NetScene;
+    expect(await bridge.mountPack(rtlsdr)).toBe(true);
+    expect(a.lane.clear).toHaveBeenCalledTimes(1);
+    expect(b.lane.setScenery).toHaveBeenCalledTimes(1);
+
+    // Switching away clears the scenery pack
+    expect(await bridge.mountPack(null)).toBe(true);
+    expect(b.lane.clear).toHaveBeenCalled();
+  });
 });
