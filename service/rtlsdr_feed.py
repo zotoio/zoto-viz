@@ -1,6 +1,7 @@
 """Feed mode persistence for the rtl-sdr-airspace collector."""
 from __future__ import annotations
 
+import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from typing import Any, Literal
@@ -26,6 +27,7 @@ def _load_core() -> Any:
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
     mod = module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     _CORE = mod
     return mod

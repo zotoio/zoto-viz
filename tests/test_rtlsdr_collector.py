@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
@@ -89,6 +90,38 @@ def test_readsb_cmd_has_no_net_flags(core, monkeypatch: pytest.MonkeyPatch) -> N
     assert "--write-json=/tmp/out" in joined
     assert "--net" not in joined
     assert "--write-json-every" in joined
+
+
+def test_collector_dynamic_import_without_sys_modules_prime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """exec_module must see the module in sys.modules before @dataclass runs (Python 3.14+)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ZOTO_VIZ_RTLSDR_FORCE_SIM", "1")
+    for name in list(sys.modules):
+        if name in ("rtl_sdr_airspace_core", "zoto_rtlsdr_core") or name.endswith("collector"):
+            sys.modules.pop(name, None)
+    collector_path = ROOT / "plugins" / "src" / "rtl-sdr-airspace" / "datasource" / "collector.py"
+    spec = importlib.util.spec_from_file_location("rtl_sdr_airspace_collector_test", collector_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    host = type("H", (), {"log": staticmethod(lambda *_a, **_k: None)})()
+    mod.start(host)
+    out = mod.emit(host)
+    assert out and "rtlsdr" in out
+    mod.stop(host)
+
+
+def test_rtlsdr_feed_loads_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ZOTO_VIZ_RTLSDR_FORCE_SIM", "1")
+    from service import rtlsdr_feed
+
+    rtlsdr_feed._CORE = None  # noqa: SLF001 — reset dynamic loader
+    for name in list(sys.modules):
+        if name == "zoto_rtlsdr_core":
+            sys.modules.pop(name, None)
+    assert rtlsdr_feed.read_feed_mode() == "adsb"
 
 
 def test_mutual_exclusion_adsb_then_spectrum(core, monkeypatch: pytest.MonkeyPatch) -> None:

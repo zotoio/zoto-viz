@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { ingestRtlFeed, packAirspaceSlots, parseAirspaceOptions, resetAirspaceTracks } from "./airspace";
+import {
+  ingestRtlFeed,
+  packAirspaceSlots,
+  parseAirspaceOptions,
+  resetAirspaceTracks,
+  RS_HORIZ_METRES,
+  RS_WORLD_SPAN,
+} from "./airspace";
 import { aircraftColour, harmonyHues } from "./munsell";
 import type { VizDataFrame } from "../../../sdk/viz-contract";
 
@@ -41,6 +48,46 @@ describe("rtl-sdr-airspace pack", () => {
     ingestRtlFeed(frame, 0.5, opts);
     const slots = packAirspaceSlots(frame.rtlsdr, frame, opts, 1, 2);
     expect(slots[0]![4]).toBeGreaterThan(0);
+  });
+
+  it("normalises Sydney demo aircraft into roughly one scene span", () => {
+    resetAirspaceTracks();
+    const opts = parseAirspaceOptions({ harmony: "Y", feed: "adsb" });
+    const frame: VizDataFrame = {
+      t: 0,
+      dt: 1 / 60,
+      audio: 0.15,
+      packets: [],
+      rf: [],
+      talkers: [],
+      headlines: [],
+      rtlsdr: {
+        mode: "adsb",
+        live: false,
+        simulated: true,
+        receiver: { lat: -33.874, lon: 151.206 },
+        aircraft: [
+          {
+            icao: "7c6db2",
+            callsign: "QFA547",
+            lat: -33.66,
+            lon: 151.125,
+            altFt: 8300,
+            track: 170,
+            gsKt: 287,
+            vertRateFpm: -896,
+            rssi: 0.82,
+          },
+        ],
+        spectrum: [],
+      },
+    };
+    ingestRtlFeed(frame, 1, opts);
+    const slots = packAirspaceSlots(frame.rtlsdr, frame, opts, 0, 32 / 9);
+    const sx = slots[1]![0]! * RS_WORLD_SPAN;
+    const sz = slots[1]![2]! * RS_WORLD_SPAN;
+    expect(Math.hypot(sx, sz)).toBeLessThan(RS_HORIZ_METRES * 0.45);
+    expect(Math.hypot(sx, sz)).toBeGreaterThan(40);
   });
 
   it("Munsell harmony returns distinct hues", () => {

@@ -9,6 +9,13 @@ export const RS_AIR_FLOATS = 8;
 export const RS_MAX_AIR = RS_AIR_SLOTS * RS_AIR_PER_SLOT;
 export const RS_SPEC_SLOT = 5;
 
+/** Horizontal metres from receiver → slot float (scenery multiplies by {@link RS_WORLD_SPAN}). */
+export const RS_HORIZ_METRES = 50_000;
+/** Vertical scene metres (alt mapping) → slot float. */
+export const RS_VERT_SCENE_METRES = 2_500;
+/** Host scenery maps slot floats to world units on this span. */
+export const RS_WORLD_SPAN = 800;
+
 export type TrackState = {
   icao: string;
   lat: number;
@@ -139,9 +146,9 @@ export function packAirspaceSlots(
   const ac = feed?.aircraft.find((a) => a.icao === st.icao);
     const vert = ac?.vertRateFpm ?? 0;
     const [cr, cg, cb] = aircraftColour(st.altFt, vert, opts.harmony);
-    row[base] = st.x * 0.0012;
-    row[base + 1] = st.y * 0.0012;
-    row[base + 2] = st.z * 0.0012;
+    row[base] = st.x / RS_HORIZ_METRES;
+    row[base + 1] = st.y / RS_VERT_SCENE_METRES;
+    row[base + 2] = st.z / RS_HORIZ_METRES;
     row[base + 3] = st.rssi;
     row[base + 4] = st.track / 360;
     row[base + 5] = cr;
