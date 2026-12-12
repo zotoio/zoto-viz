@@ -55,6 +55,8 @@ export class CarouselView extends Stage3D {
   private readonly retryTimers = new Map<ReturnType<typeof setTimeout>, () => void>();
   /** Stills that failed every try for the current slide list: shown as a blank tile. */
   private readonly failed = new Set<string>();
+  /** In-flight still loads keyed by proxied src (arm runs every frame during crossfade). */
+  private readonly loading = new Map<string, Promise<LoadResult>>();
 
   constructor(container: HTMLElement, scene: NetScene) {
     super(container, scene);
@@ -132,6 +134,8 @@ export class CarouselView extends Stage3D {
     if (key === this.slideKey) return;
     this.slideKey = key;
     this.cancelLoads(false);
+    this.loading.clear();
+    this.failed.clear();
     this.slides = next;
     this.focus = 0;
     this.cycle0 = 0;
@@ -232,13 +236,19 @@ export class CarouselView extends Stage3D {
     if (!slide.image) return;
     const src = stillSrc(slide.image);
     const back = this.back();
-    if (!src || this.failed.has(src) || baseSrc(back) === src) return;
-    void this.load(back, src).then((res) => {
+    if (!src || this.failed.has(src) || this.loading.has(src) || baseSrc(back) === src) return;
+    const run: Promise<LoadResult> = this.load(back, src).then((res) => {
       if (res === "ok") back.alt = slide.title;
-      if (res !== "failed") return;
-      this.failed.add(src);
-      // Fade into nothing rather than whatever the element held before.
-      this.blank(back);
+      if (res === "failed") {
+        this.failed.add(src);
+        // Fade into nothing rather than whatever the element held before.
+        this.blank(back);
+      }
+      return res;
+    });
+    this.loading.set(src, run);
+    void run.finally(() => {
+      if (this.loading.get(src) === run) this.loading.delete(src);
     });
   }
 
@@ -308,7 +318,7 @@ export class CarouselView extends Stage3D {
       }, ms);
       this.retryTimers.set(t, () => reject(STALE));
     });
-    return loadHtmlImage(el, src, { sleep }).then(
+    return loadHtmlImage(el, src, { sleep, retryOnError: false }).then(
       (): LoadResult => (live() ? "ok" : "stale"),
       (): LoadResult => (live() ? "failed" : "stale"),
     );
@@ -326,6 +336,7 @@ export class CarouselView extends Stage3D {
   /** Cancel every in-flight load and retry. `clear` also empties both <img>s. */
   private cancelLoads(clear: boolean): void {
     this.loadGen++;
+    this.loading.clear();
     for (const [t, cancel] of this.retryTimers) {
       clearTimeout(t);
       cancel();

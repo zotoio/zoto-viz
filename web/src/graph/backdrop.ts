@@ -128,8 +128,18 @@ export function isPhotoVideoUrl(url: string): boolean {
   return /\.(webm|mp4|ogv)(?:[?#]|$)/i.test(url);
 }
 
+/**
+ * Photo skies that ship optional loop clips beside the JPEG in release bundles.
+ * JPG-only plates (e.g. bamboo) skip `.webm`/`.mp4` probes so the monitor never 404s them.
+ */
+export const PHOTO_SKY_LOOP_KINDS = new Set<PhotoSkyKind>([
+  "earth", "meadow", "tunnel", "bomb", "reef", "tornado", "desert", "amazon",
+  "aquarium", "macaws", "ruins", "fungi",
+]);
+
 /** Prefer a muted loop clip, then the JPEG poster. Drop `/skies/<id>.webm` beside the still. */
 export function photoSkyCandidates(kind: PhotoSkyKind): string[] {
+  if (!PHOTO_SKY_LOOP_KINDS.has(kind)) return [PHOTO_SKIES[kind]];
   return [`/skies/${kind}.webm`, `/skies/${kind}.mp4`, PHOTO_SKIES[kind]];
 }
 

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
 import {
   BACKDROP_OPTIONS, CYCLE_SKIES, cycleSkyPool, Backdrop, RECIPE_EASE_MAX_S,
-  PLUGIN_SKY_FALLBACK, PHOTO_LOOP_S, PHOTO_LOOP_MIN_S, PHOTO_LOOP_FADE_S, PHOTO_SKY_CROSSFADE_S, PHOTO_SKIES, clampPhotoLoopS, configurePhotoStillTexture, isPhotoSky, isPhotoVideoUrl, photoCacheRetainUrls, photoSkyCandidates, photoLoopPhase, photoLoopMix, photoStillLoopSample, photoVideoSeamFadeSec, pluginShaderError, prunePhotoTextureCache, prunePhotoVideoCache, probePluginSkyCompile, wrapPluginSky, skyGroup,
+  PLUGIN_SKY_FALLBACK, PHOTO_LOOP_S, PHOTO_LOOP_MIN_S, PHOTO_LOOP_FADE_S, PHOTO_SKY_CROSSFADE_S, PHOTO_SKIES, PHOTO_SKY_LOOP_KINDS, clampPhotoLoopS, configurePhotoStillTexture, isPhotoSky, isPhotoVideoUrl, photoCacheRetainUrls, photoSkyCandidates, photoLoopPhase, photoLoopMix, photoStillLoopSample, photoVideoSeamFadeSec, pluginShaderError, prunePhotoTextureCache, prunePhotoVideoCache, probePluginSkyCompile, wrapPluginSky, skyGroup,
   type PhotoVideoLoop,
 } from "./backdrop";
 import { liveCam } from "../camera/livecam";
@@ -55,6 +55,7 @@ describe("BACKDROP_OPTIONS", () => {
     expect(isPhotoVideoUrl("/skies/reef.mp4")).toBe(true);
     expect(isPhotoVideoUrl("/skies/reef.jpg")).toBe(false);
     expect(photoSkyCandidates("reef")).toEqual(["/skies/reef.webm", "/skies/reef.mp4", "/skies/reef.jpg"]);
+    expect(photoSkyCandidates("bamboo")).toEqual(["/skies/bamboo.jpg"]);
     expect(PHOTO_LOOP_FADE_S).toBeCloseTo(0.35);
     expect(PHOTO_SKY_CROSSFADE_S).toBe(3);
     expect(skyGroup("aurora")).toBe("nature");

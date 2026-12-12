@@ -223,6 +223,11 @@ def image_http_status(exc: BaseException) -> int:
     msg = str(exc).lower()
     if any(s in msg for s in ("https url", "host not", "port not", "url too", "address not", "could not resolve")):
         return 400
+    m = re.search(r"fetch failed \((\d{3})\)", msg)
+    if m:
+        code = int(m.group(1))
+        if 400 <= code <= 599:
+            return code
     return 502
 
 

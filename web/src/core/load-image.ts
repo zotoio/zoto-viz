@@ -1,5 +1,7 @@
 /** Same-origin stills (CSP `img-src 'self'`). HTTPS goes through the monitor proxy. */
 export const IMAGE_TRIES = 3;
+/** Single attempt for sources that cannot succeed on retry (paired with carousel `failed` set). */
+export const IMAGE_TRIES_HARD_FAIL = 1;
 export const IMAGE_RETRY_MS = 450;
 export const IMAGE_TIMEOUT_MS = 20_000;
 
@@ -27,6 +29,8 @@ type LoadOpts = {
   timeoutMs?: number;
   retryMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** When false, stop after the first error (no `_try=` cache-bust retries). */
+  retryOnError?: boolean;
 };
 
 function waitForImage(
@@ -75,14 +79,15 @@ export async function loadHtmlImage(
 ): Promise<HTMLImageElement> {
   const href = stillSrc(src) || src;
   if (!href) throw new Error("image url required");
-  const tries = Math.max(1, opts.tries ?? IMAGE_TRIES);
+  const retryOnError = opts.retryOnError !== false;
+  const tries = Math.max(1, opts.tries ?? (retryOnError ? IMAGE_TRIES : IMAGE_TRIES_HARD_FAIL));
   const timeoutMs = opts.timeoutMs ?? IMAGE_TIMEOUT_MS;
   const retryMs = opts.retryMs ?? IMAGE_RETRY_MS;
   const sleep = opts.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   el.decoding = "async";
   let last: Error | undefined;
   for (let i = 0; i < tries; i++) {
-    const attempt = retrySrc(href, i);
+    const attempt = retryOnError ? retrySrc(href, i) : href;
     try {
       await waitForImage(el, attempt, timeoutMs);
       await decodeImage(el);

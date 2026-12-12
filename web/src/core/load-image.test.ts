@@ -83,4 +83,30 @@ describe("loadHtmlImage", () => {
     expect(got.naturalWidth).toBe(16);
     expect(n).toBe(2);
   });
+
+  it("skips _try cache-bust when retryOnError is false", async () => {
+    let n = 0;
+    const el = {
+      complete: false,
+      naturalWidth: 0,
+      decoding: "auto",
+      getAttribute: () => null,
+      src: "",
+      onload: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+      async decode() {},
+      set src(v: string) {
+        n += 1;
+        queueMicrotask(() => el.onerror?.());
+      },
+    };
+    await expect(
+      loadHtmlImage(el as unknown as HTMLImageElement, "/api/sources/image?url=x", {
+        retryOnError: false,
+        timeoutMs: 500,
+        retryMs: 0,
+      }),
+    ).rejects.toBeDefined();
+    expect(n).toBe(1);
+  });
 });
