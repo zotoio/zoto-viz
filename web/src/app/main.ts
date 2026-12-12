@@ -3659,6 +3659,7 @@ window.addEventListener("keydown", (e) => {
   if (t instanceof HTMLSelectElement || t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) return;
   if (t instanceof HTMLButtonElement && !onModePicker) return;
   if (e.key === "Escape" && settings.isOpen) { settings.close(); return; }
+  if (e.key === "Escape" && mosaic?.on && mosaic.restoreMax()) { e.preventDefault(); return; }
   if (e.key === "Escape") scene.select(null);
   if (e.key === "r" || e.key === "R") setRedaction(!redaction.enabled);
   if (e.key === "d" || e.key === "D") setDream(!dreamToggle.checked);

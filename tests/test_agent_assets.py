@@ -101,6 +101,8 @@ def test_sniff_and_resolve_mime() -> None:
         agent_assets.resolve_image_mime("image/jpeg", b"<html>error</html>" + b" " * 20)
     assert agent_assets.image_http_status(ValueError("https url required")) == 400
     assert agent_assets.image_http_status(ValueError("fetch failed (502)")) == 502
+    assert agent_assets.image_http_status(ValueError("fetch failed (404)")) == 404
+    assert agent_assets.image_http_status(ValueError("fetch failed (403)")) == 403
     assert agent_assets.image_http_status(TimeoutError("timed out")) == 504
 
 
