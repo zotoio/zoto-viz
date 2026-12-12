@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { mockPartial } from "../../test-support/mock-partial";
 import { imageIsReady, loadHtmlImage, retrySrc, stillSrc } from "./load-image";
 
 describe("stillSrc", () => {
@@ -79,7 +80,7 @@ describe("loadHtmlImage", () => {
       onerror: null,
       async decode() {},
     };
-    const got = await loadHtmlImage(el as unknown as HTMLImageElement, "/api/ai/assets/x", { retryMs: 0, timeoutMs: 2000 });
+    const got = await loadHtmlImage(mockPartial<HTMLImageElement>(el), "/api/ai/assets/x", { retryMs: 0, timeoutMs: 2000 });
     expect(got.naturalWidth).toBe(16);
     expect(n).toBe(2);
   });
@@ -105,7 +106,7 @@ describe("loadHtmlImage", () => {
       async decode() {},
     };
     await expect(
-      loadHtmlImage(el as unknown as HTMLImageElement, "/api/sources/image?url=x", {
+      loadHtmlImage(mockPartial<HTMLImageElement>(el), "/api/sources/image?url=x", {
         retryOnError: false,
         timeoutMs: 500,
         retryMs: 0,
