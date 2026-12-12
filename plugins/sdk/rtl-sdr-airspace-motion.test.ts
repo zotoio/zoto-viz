@@ -6,7 +6,7 @@ import {
   sampleDelayedPose,
   type MotionSample,
   unwrapHeadingDeg,
-} from "./motion";
+} from "./rtl-sdr-airspace-motion";
 
 describe("rtl-sdr-airspace motion easing", () => {
   it("unwraps heading across 359→1 without a 358° jump", () => {

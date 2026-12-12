@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AirframeClass, LiveryId, mapCallsignToLivery, trackHash01 } from "./livery";
+import { AirframeClass, LiveryId, mapCallsignToLivery, trackHash01 } from "./rtl-sdr-airspace-livery";
 
 describe("rtl-sdr-airspace livery mapping", () => {
   it.each([

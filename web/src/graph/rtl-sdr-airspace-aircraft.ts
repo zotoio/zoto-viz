@@ -5,7 +5,7 @@ import {
   LiveryId,
   liveryIdFromSlot,
   type LiverySpec,
-} from "../../../plugins/src/rtl-sdr-airspace/frontend/livery";
+} from "../../../plugins/sdk/rtl-sdr-airspace-livery";
 
 export type AircraftPool = {
   jets: THREE.Group[];

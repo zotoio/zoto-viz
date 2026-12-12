@@ -5,7 +5,7 @@ import {
   type MotionSample,
   pushSample,
   sampleDelayedPose,
-} from "../../../plugins/src/rtl-sdr-airspace/frontend/motion";
+} from "../../../plugins/sdk/rtl-sdr-airspace-motion";
 import {
   createAircraftPool,
   syncAircraftVisual,

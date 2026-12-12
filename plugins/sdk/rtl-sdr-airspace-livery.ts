@@ -1,8 +1,5 @@
 /** Airline livery + airframe class from ADS-B callsign prefixes (offline, no textures fetch). */
 
-import type { HarmonyTemplate } from "./munsell";
-import { harmonyHues, munsellHueToRgb } from "./munsell";
-
 export const RS_LIVERY_COUNT = 10;
 
 export enum LiveryId {
@@ -161,30 +158,7 @@ export function mapCallsignToLivery(callsign: string): { liveryId: LiveryId; air
   }
 }
 
-function rgbToHex(r: number, g: number, b: number): string {
-  const c = (n: number) => Math.round(n * 255).toString(16).padStart(2, "0");
-  return `#${c(r)}${c(g)}${c(b)}`;
-}
-
-export function defaultHarmonyLivery(harmony: HarmonyTemplate): LiverySpec {
-  const h = harmonyHues(harmony)[0]!;
-  const [r, g, b] = munsellHueToRgb(h, 0.5, 0.68);
-  const [r2, g2, b2] = munsellHueToRgb(h, 0.62, 0.55);
-  return {
-    id: LiveryId.Default,
-    airframe: AirframeClass.Jet,
-    fuselage: rgbToHex(r * 0.92 + 0.06, g * 0.92 + 0.06, b * 0.92 + 0.08),
-    tail: rgbToHex(r2, g2, b2),
-    accent: rgbToHex(r, g, b),
-    belly: rgbToHex(r * 0.75, g * 0.75, b * 0.78),
-    engine: "#9098a4",
-    cheatline: rgbToHex(r * 0.85, g * 0.85, b * 0.88),
-    windowBand: "#1a2430",
-  };
-}
-
-export function getLiverySpec(liveryId: LiveryId, harmony: HarmonyTemplate = "Y"): LiverySpec {
-  if (liveryId === LiveryId.Default) return defaultHarmonyLivery(harmony);
+export function getLiverySpec(liveryId: LiveryId): LiverySpec {
   const row = DEFAULT_LIVERIES[liveryId] ?? DEFAULT_LIVERIES[LiveryId.Default]!;
   const airframe = liveryId === LiveryId.Rex ? AirframeClass.Regional : AirframeClass.Jet;
   return { id: liveryId, airframe, ...row };

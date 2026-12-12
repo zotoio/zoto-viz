@@ -1,5 +1,5 @@
 import type { VizDataFrame, VizRtlSdrFeed } from "../../../sdk/viz-contract";
-import { mapCallsignToLivery, trackHash01, vertRateNorm } from "./livery";
+import { mapCallsignToLivery, trackHash01, vertRateNorm } from "plugins/sdk/rtl-sdr-airspace-livery";
 import { aircraftColour, harmonyHues, spectrumColour, type HarmonyTemplate } from "./munsell";
 
 export const RS_SLOT_META = 0;

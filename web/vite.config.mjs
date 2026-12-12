@@ -23,7 +23,6 @@ export default defineConfig({
   resolve: {
     alias: {
       "plugins/sdk": path.join(repoRoot, "plugins/sdk"),
-      "@rtl-sdr-airspace": path.join(repoRoot, "plugins/src/rtl-sdr-airspace/frontend"),
     },
   },
   define: {

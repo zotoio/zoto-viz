@@ -17,8 +17,7 @@
       "vite/client"
     ],
     "paths": {
-      "plugins/sdk/*": ["../plugins/sdk/*"],
-      "@rtl-sdr-airspace/*": ["../plugins/src/rtl-sdr-airspace/frontend/*"]
+      "plugins/sdk/*": ["../plugins/sdk/*"]
     }
   },
   "include": [

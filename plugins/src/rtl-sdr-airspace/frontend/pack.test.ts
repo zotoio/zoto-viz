@@ -7,7 +7,7 @@ import {
   RS_HORIZ_METRES,
   RS_WORLD_SPAN,
 } from "./airspace";
-import { LiveryId, mapCallsignToLivery } from "./livery";
+import { LiveryId, mapCallsignToLivery } from "plugins/sdk/rtl-sdr-airspace-livery";
 import { aircraftColour, harmonyHues } from "./munsell";
 import type { VizDataFrame } from "../../../sdk/viz-contract";
 
