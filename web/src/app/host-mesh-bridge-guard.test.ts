@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { mockPartial } from "../../test-support/mock-partial";
 import { createHostMeshBridge } from "./host-mesh-bridge";
+import type { HostMeshLane } from "../graph/host-mesh-lane";
 import type { NetScene } from "../graph/scene";
 import type { PluginView } from "../plugins/plugin";
 
@@ -129,9 +131,9 @@ describe("host mesh placement guard", () => {
   it("preserves asset-less scenery packs across redundant mountPack calls on the same lane", async () => {
     const a = fakeLane();
     const b = fakeLane();
-    let target = { hostMeshLane: a.lane } as unknown as NetScene;
+    let target = mockPartial<NetScene>({ hostMeshLane: mockPartial<HostMeshLane>(a.lane) });
     const bridge = createHostMeshBridge(() => target, () => true);
-    const rtlsdr = { id: "rtl-sdr-airspace" } as unknown as PluginView;
+    const rtlsdr = mockPartial<PluginView>({ id: "rtl-sdr-airspace" });
 
     expect(await bridge.mountPack(rtlsdr)).toBe(true);
     expect(a.lane.setScenery).toHaveBeenCalledTimes(1);
@@ -143,7 +145,7 @@ describe("host mesh placement guard", () => {
     expect(a.lane.setScenery).toHaveBeenCalledTimes(1);
 
     // Switching to another lane clears old lane and mounts fresh scenery
-    target = { hostMeshLane: b.lane } as unknown as NetScene;
+    target = mockPartial<NetScene>({ hostMeshLane: mockPartial<HostMeshLane>(b.lane) });
     expect(await bridge.mountPack(rtlsdr)).toBe(true);
     expect(a.lane.clear).toHaveBeenCalledTimes(1);
     expect(b.lane.setScenery).toHaveBeenCalledTimes(1);
