@@ -4,6 +4,8 @@
  * the shader's tank / pond camera.
  */
 
+import { rtlSdrStagePose } from "./rtl-sdr-airspace-scenery";
+
 export type StageMeshPose = {
   position: [number, number, number];
   target: [number, number, number];
@@ -260,5 +262,6 @@ export function stageMeshPose(packId: string, read: StageSlotReader, viewAspect?
   if (packId === "aquarium") return aquariumStagePose(read, viewAspect);
   if (packId === "koi-pond") return koiStagePose(read, viewAspect);
   if (packId === "rocket-car-soccer") return rocketCarStagePose(read);
+  if (packId === "rtl-sdr-airspace") return rtlSdrStagePose(read, viewAspect);
   return null;
 }

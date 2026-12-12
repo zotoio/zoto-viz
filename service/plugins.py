@@ -1337,7 +1337,7 @@ def _check_semantics(doc: dict[str, Any], *, include_settings: bool = False) -> 
             raise ValueError("viz.idle is required when viz.read or viz.write is declared")
         if idle.get("fixture") == "host":
             pass
-        elif not any(idle.get(k) for k in ("packets", "rf", "talkers", "headlines")):
+        elif not any(idle.get(k) for k in ("packets", "rf", "talkers", "headlines", "rtlsdr")):
             raise ValueError("viz.idle must be { fixture: host } or an inline demo seed")
         cv = viz.get("contract")
         if cv is not None and cv not in (1, 2):
@@ -2347,6 +2347,29 @@ async def api_consent(req: web.Request) -> web.Response:
     pid = str(found.get("id") or "")
     live.queue_patch({"pluginConsent": {"id": pid, "kind": kind}})
     return web.json_response({"ok": True, "kind": kind, "needed": True})
+
+
+async def api_rtlsdr_feed_http(request: web.Request) -> web.Response:
+    from . import rtlsdr_feed
+
+    if request.match_info.get("id") != "rtl-sdr-airspace":
+        return web.json_response({"error": "not found"}, status=404)
+    if request.method == "GET":
+        return web.json_response({"feed": rtlsdr_feed.read_feed_mode()})
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "object required"}, status=400)
+    raw = str(body.get("feed") or "").strip()
+    if not raw:
+        return web.json_response({"error": "feed required"}, status=400)
+    try:
+        mode = rtlsdr_feed.write_feed_mode(raw)
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    return web.json_response({"ok": True, "feed": mode})
 
 
 def _print_scan(result: dict[str, Any]) -> int:

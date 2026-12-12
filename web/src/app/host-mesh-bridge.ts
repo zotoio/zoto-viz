@@ -8,6 +8,7 @@ import { buildBonsaiScenery } from "../graph/bonsai-scenery";
 import { buildKoiPondScenery } from "../graph/koi-pond-scenery";
 import { buildMarbleRunScenery } from "../graph/marble-run-scenery";
 import { buildOrreryScenery } from "../graph/orrery-scenery";
+import { buildRtlSdrAirspaceScenery } from "../graph/rtl-sdr-airspace-scenery";
 import {
   encodeHostMeshSlotPacket,
   hostMeshMatrixYawPos,
@@ -190,6 +191,8 @@ export function pinPackContents(
     for (let asset = 0; asset < 3; asset++) {
       lane.applySlotBuffer(encodeHostMeshSlotPacket(asset, [{ matrix: IDENTITY_MATRIX }]));
     }
+  } else if (packId === "rtl-sdr-airspace") {
+    lane.setScenery(buildRtlSdrAirspaceScenery().root);
   }
 }
 
@@ -211,7 +214,10 @@ export async function mountPaneHostMeshes(
   lane.clear();
   lane.setMotionProfile?.(hostMeshMotionProfile(spec.id, modelSet));
   const decls = spec.assets ? hostMeshDeclsForSet(spec.assets, modelSet) : undefined;
-  if (!decls?.length) return;
+  if (!decls?.length) {
+    pinPackContents(lane, spec.id, modelSet, spec.assets ?? []);
+    return;
+  }
   startEnvironment(lane, spec.id, hostMeshEnvironmentDecl(spec.assets, modelSet));
   lane.setAssetOrder(decls.map((d) => d.id));
   await lane.ensureAssets(spec.id, decls);
@@ -255,7 +261,10 @@ export function createHostMeshBridge(
       lane.clear();
       const set = spec ? modelSetFor(spec) : "standard";
       lane.setMotionProfile?.(hostMeshMotionProfile(spec?.id, set));
-      if (!spec?.assets?.length) return true;
+      if (!spec?.assets?.length) {
+        if (spec?.id) pinPackContents(lane, spec.id, set, []);
+        return true;
+      }
       if (!canPlace(spec.id)) return false;
       const decls = hostMeshDeclsForSet(spec.assets as HostMeshAssetDecl[], set);
       const into = lane;

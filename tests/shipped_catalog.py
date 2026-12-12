@@ -55,6 +55,7 @@ PINNED_SHIPPED_PLUGIN_IDS: tuple[str, ...] = (
     "public-iss",
     "pulse-ts",
     "rf-constellation",
+    "rtl-sdr-airspace",
     "rocket-car-soccer",
     "roto-proto",
     "sandbox-fixture-multi",

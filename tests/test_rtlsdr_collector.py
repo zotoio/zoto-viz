@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+CORE = ROOT / "plugins" / "src" / "rtl-sdr-airspace" / "datasource" / "rtlsdr_core.py"
+
+
+def _load_core():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("rtlsdr_core_test", CORE)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture()
+def core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ZOTO_VIZ_RTLSDR_FORCE_SIM", "1")
+    monkeypatch.delenv("ZOTO_VIZ_RTLSDR_FEED", raising=False)
+    mod = _load_core()
+    mod._FEED_FILE = tmp_path / ".config" / "zoto-viz" / "rtl-sdr-airspace-feed"
+    return mod
+
+
+def test_parse_aircraft_json(core) -> None:
+    payload = {
+        "now": 123.0,
+        "aircraft": [
+            {
+                "hex": "7c6db2",
+                "flight": "QFA547  ",
+                "lat": -33.66,
+                "lon": 151.125,
+                "alt_baro": 8300,
+                "gs": 287,
+                "track": 170.4,
+                "baro_rate": -896,
+                "rssi": -21.4,
+            }
+        ],
+    }
+    rows = core.parse_aircraft_json(json.dumps(payload))
+    assert len(rows) == 1
+    assert rows[0]["icao"] == "7c6db2"
+    assert rows[0]["callsign"] == "QFA547"
+    assert rows[0]["altFt"] == 8300.0
+
+
+def test_parse_rtl_power_csv(core) -> None:
+    sample = "date,time,Hz low,Hz low,Hz step,Hz step,samples,dB,dB,dB\n"
+    sample += "2025-12-12,08:00:00,87500000,87500000,200000,200000,0,-40.0,-20.0,-38.0\n"
+    bins = core.parse_rtl_power_csv(sample, max_bins=8)
+    assert len(bins) >= 2
+    assert all(0.0 <= b <= 1.0 for b in bins)
+
+
+def test_feed_mode_file_isolated(core, tmp_path: Path) -> None:
+    path = tmp_path / ".config" / "zoto-viz" / "rtl-sdr-airspace-feed"
+    core._FEED_FILE = path
+    assert core.read_feed_mode() == "adsb"
+    core.write_feed_mode("spectrum_fm")
+    assert path.read_text(encoding="utf-8").strip() == "spectrum_fm"
+    assert core.read_feed_mode() == "spectrum_fm"
+
+
+def test_simulation_tick_always_returns_payload(core) -> None:
+    svc = core.RtlSdrService()
+    out = svc.tick("adsb")
+    assert out["simulated"] is True
+    assert out["mode"] == "adsb"
+    assert len(out["aircraft"]) >= 2
+    svc.stop()
+
+
+def test_readsb_cmd_has_no_net_flags(core, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(core.shutil, "which", lambda name: "/usr/bin/readsb" if name == "readsb" else None)
+    cmd = core.RtlSdrService()._readsb_cmd(Path("/tmp/out"))
+    joined = " ".join(cmd)
+    assert "--write-json=/tmp/out" in joined
+    assert "--net" not in joined
+    assert "--write-json-every" in joined
+
+
+def test_mutual_exclusion_adsb_then_spectrum(core, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(core, "dongle_available", lambda: False)
+    svc = core.RtlSdrService()
+    svc.set_mode("adsb")
+    svc.set_mode("spectrum_fm")
+    assert svc._mode == "spectrum_fm"
+    assert svc._proc is None
+    svc.stop()

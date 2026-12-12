@@ -150,6 +150,34 @@ export interface VizDataFrame {
   sys?: VizSysTelemetry;
   /** Optional spectrum bins (low frequency first) for analyser skies. */
   spectrum?: number[];
+  /** RTL-SDR plugin feed (ADS-B aircraft + optional spectrum sweep metadata). */
+  rtlsdr?: VizRtlSdrFeed;
+}
+
+export interface VizRtlSdrAircraft {
+  icao: string;
+  callsign: string;
+  lat: number;
+  lon: number;
+  altFt: number;
+  track: number;
+  gsKt: number;
+  vertRateFpm: number;
+  /** Normalised signal strength 0..1. */
+  rssi: number;
+}
+
+export interface VizRtlSdrFeed {
+  mode: "adsb" | "spectrum";
+  feed?: string;
+  live: boolean;
+  simulated: boolean;
+  band?: "fm" | "ism915";
+  receiver: { lat: number; lon: number };
+  aircraft: VizRtlSdrAircraft[];
+  spectrum: number[];
+  stats?: Record<string, unknown>;
+  ts?: number;
 }
 
 /** Shared empty links slice for v2 frames when collection is on but no pairs qualify (no per-frame allocation). Always frozen in dev and production builds. */
