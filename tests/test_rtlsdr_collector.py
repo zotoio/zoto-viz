@@ -198,3 +198,62 @@ def test_mutual_exclusion_adsb_then_spectrum(core, monkeypatch: pytest.MonkeyPat
     assert svc._mode == "spectrum_fm"
     assert svc._proc is None
     svc.stop()
+
+
+def test_sim_aircraft_track_aligns_with_flight_path_tangent(core) -> None:
+    import math
+
+    sim = core.SimState()
+    sim.step(100.0)
+    a0 = sim.aircraft()
+    sim.step(0.25)
+    a1 = sim.aircraft()
+    for r0, r1 in zip(a0, a1):
+        dlat = r1["lat"] - r0["lat"]
+        dlon = r1["lon"] - r0["lon"]
+        v_north = dlat * 111_320.0
+        v_east = dlon * 111_320.0 * math.cos(math.radians(core.DEFAULT_RECEIVER_LAT))
+        bearing = math.degrees(math.atan2(v_east, v_north)) % 360.0
+        diff = abs(((r0["track"] - bearing + 180.0) % 360.0) - 180.0)
+        assert diff < 5.0, f"{r0['callsign']} track={r0['track']:.1f} vs tangent={bearing:.1f}"
+
+
+def test_earth_tile_content_type_sniffs_jpeg_and_png(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from service import rtlsdr_earth
+
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 128
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 128
+    webp_bytes = b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 64
+
+    assert rtlsdr_earth.sniff_image_content_type(jpeg_bytes) == "image/jpeg"
+    assert rtlsdr_earth.sniff_image_content_type(png_bytes) == "image/png"
+    assert rtlsdr_earth.sniff_image_content_type(webp_bytes) == "image/webp"
+
+    class _DummyReq:
+        def __init__(self, match_info, query):
+            self.match_info = match_info
+            self.rel_url = type("U", (), {"query": query})()
+
+    monkeypatch.setattr(rtlsdr_earth, "fetch_tile_bytes", lambda *_a, **_k: jpeg_bytes)
+    resp_tile = asyncio.run(
+        rtlsdr_earth.api_earth_tile_http(
+            _DummyReq({"id": "rtl-sdr-airspace", "kind": "imagery", "z": "10", "x": "942", "y": "614"}, {})
+        )
+    )
+    assert resp_tile.content_type == "image/jpeg"
+
+    resp_ground = asyncio.run(
+        rtlsdr_earth.api_ground_imagery_http(
+            _DummyReq({"id": "rtl-sdr-airspace"}, {"lat": "-33.874", "lon": "151.206", "spanM": "100000"})
+        )
+    )
+    assert resp_ground.content_type == "image/jpeg"
+
+    monkeypatch.setattr(rtlsdr_earth, "fetch_tile_bytes", lambda *_a, **_k: png_bytes)
+    resp_elev = asyncio.run(
+        rtlsdr_earth.api_earth_tile_http(
+            _DummyReq({"id": "rtl-sdr-airspace", "kind": "elevation", "z": "10", "x": "942", "y": "614"}, {})
+        )
+    )
+    assert resp_elev.content_type == "image/png"

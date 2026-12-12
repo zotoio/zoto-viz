@@ -162,6 +162,17 @@ def fetch_tile_bytes(kind: TileKind, z: int, x: int, y: int, *, lat: float | Non
     return data
 
 
+def sniff_image_content_type(data: bytes) -> str:
+    """Detect image MIME type from payload magic bytes (Esri returns JPEG, Terrarium/procedural PNG)."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG"):
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
 async def api_earth_tile_http(request: web.Request) -> web.Response:
     if request.match_info.get("id") != "rtl-sdr-airspace":
         return web.json_response({"error": "not found"}, status=404)
@@ -183,7 +194,11 @@ async def api_earth_tile_http(request: web.Request) -> web.Response:
         except ValueError:
             pass
     data = await asyncio.to_thread(fetch_tile_bytes, kind, z, x, y, lat=lat, lon=lon)
-    return web.Response(body=data, content_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+    return web.Response(
+        body=data,
+        content_type=sniff_image_content_type(data),
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 async def api_weather_http(request: web.Request) -> web.Response:
@@ -200,7 +215,7 @@ async def api_weather_http(request: web.Request) -> web.Response:
 
 
 async def api_ground_imagery_http(request: web.Request) -> web.Response:
-    """Single-tile convenience: returns one cached imagery PNG at best zoom for span."""
+    """Single-tile convenience: returns one cached imagery tile at best zoom for span."""
     if request.match_info.get("id") != "rtl-sdr-airspace":
         return web.json_response({"error": "not found"}, status=404)
     try:
@@ -209,12 +224,16 @@ async def api_ground_imagery_http(request: web.Request) -> web.Response:
         span_m = float(request.rel_url.query.get("spanM", "100000"))
     except ValueError:
         return web.json_response({"error": "bad query"}, status=400)
-    # Pick zoom ~ cover span in one 256px tile scale (approx).
     mpp = max(1.0, span_m / 256.0)
-    z = int(max(8, min(16, 156543.03392 * math.cos(math.radians(lat)) / mpp).bit_length() + 7))
+    cos_lat = max(0.05, math.cos(math.radians(lat)))
+    z = max(8, min(16, int(round(math.log2(max(1.0, 156543.03392 * cos_lat / mpp))))))
     n = 1 << z
     lat_r = math.radians(lat)
     x = int((lon + 180.0) / 360.0 * n)
     y = int((1.0 - math.log(math.tan(lat_r) + 1.0 / math.cos(lat_r)) / math.pi) / 2.0 * n)
     data = await asyncio.to_thread(fetch_tile_bytes, "imagery", z, x, y, lat=lat, lon=lon)
-    return web.Response(body=data, content_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+    return web.Response(
+        body=data,
+        content_type=sniff_image_content_type(data),
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
