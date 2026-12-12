@@ -1,11 +1,13 @@
 import type { VizDataFrame, VizRtlSdrFeed } from "../../../sdk/viz-contract";
+import { mapCallsignToLivery, trackHash01, vertRateNorm } from "./livery";
 import { aircraftColour, harmonyHues, spectrumColour, type HarmonyTemplate } from "./munsell";
 
 export const RS_SLOT_META = 0;
 export const RS_AIR_SLOT0 = 1;
 export const RS_AIR_SLOTS = 4;
 export const RS_AIR_PER_SLOT = 4;
-export const RS_AIR_FLOATS = 8;
+/** 4 tracks × 16 floats = 64 floats per air slot row. */
+export const RS_AIR_FLOATS = 16;
 export const RS_MAX_AIR = RS_AIR_SLOTS * RS_AIR_PER_SLOT;
 export const RS_SPEC_SLOT = 5;
 
@@ -137,23 +139,35 @@ export function packAirspaceSlots(
   meta[7] = aspect;
   meta[8] = frame.audio;
   meta[9] = harmonyHues(opts.harmony)[0]! / 100;
+  meta[10] = clock;
 
   let ai = 0;
   for (const st of list) {
     const slotIdx = RS_AIR_SLOT0 + Math.floor(ai / RS_AIR_PER_SLOT);
     const base = (ai % RS_AIR_PER_SLOT) * RS_AIR_FLOATS;
     const row = slots[slotIdx]!;
-  const ac = feed?.aircraft.find((a) => a.icao === st.icao);
+    const ac = feed?.aircraft.find((a) => a.icao === st.icao);
     const vert = ac?.vertRateFpm ?? 0;
+    const callsign = ac?.callsign ?? "";
+    const { liveryId, airframe } = mapCallsignToLivery(callsign);
     const [cr, cg, cb] = aircraftColour(st.altFt, vert, opts.harmony);
+    const displayRssi = Math.max(st.rssi, 0.32);
+    const fadeIn = st.age < 0.05 ? 0.35 + st.age * 13 : 1;
+    const fadeOut = st.age > 20 ? Math.max(0, 1 - (st.age - 20) / 8) : 1;
     row[base] = st.x / RS_HORIZ_METRES;
     row[base + 1] = st.y / RS_VERT_SCENE_METRES;
     row[base + 2] = st.z / RS_HORIZ_METRES;
-    row[base + 3] = st.rssi;
+    row[base + 3] = displayRssi;
     row[base + 4] = st.track / 360;
-    row[base + 5] = cr;
-    row[base + 6] = cg;
-    row[base + 7] = cb;
+    row[base + 5] = (liveryId as number) / 10;
+    row[base + 6] = airframe;
+    row[base + 7] = vertRateNorm(vert);
+    row[base + 8] = trackHash01(st.icao);
+    row[base + 9] = Math.max(0, Math.min(1, fadeIn * fadeOut));
+    row[base + 10] = cr;
+    row[base + 11] = cg;
+    row[base + 12] = cb;
+    row[base + 13] = (st.track * Math.PI) / 180;
     ai++;
   }
 

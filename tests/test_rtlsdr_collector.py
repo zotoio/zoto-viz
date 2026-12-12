@@ -124,6 +124,36 @@ def test_rtlsdr_feed_loads_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert rtlsdr_feed.read_feed_mode() == "adsb"
 
 
+def test_dongle_available_true_when_usb_present_without_rtl_test(core, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ZOTO_VIZ_RTLSDR_FORCE_SIM", raising=False)
+    monkeypatch.setattr(core, "usb_rtlsdr_present", lambda: True)
+    monkeypatch.setattr(core.shutil, "which", lambda _name: None)
+    assert core.dongle_available() is True
+
+
+def test_collector_logs_dongle_before_readsb_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ZOTO_VIZ_RTLSDR_FORCE_SIM", "1")
+    for name in list(sys.modules):
+        if name.startswith("rtl_collector_dongle_log") or name == "rtl_sdr_airspace_core":
+            sys.modules.pop(name, None)
+    collector_path = ROOT / "plugins" / "src" / "rtl-sdr-airspace" / "datasource" / "collector.py"
+    spec = importlib.util.spec_from_file_location("rtl_collector_dongle_log", collector_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    loaded = mod._core()
+    monkeypatch.setattr(loaded, "usb_rtlsdr_present", lambda: True)
+    monkeypatch.setattr(loaded, "dongle_available", lambda: False)
+    logs: list[str] = []
+    host = type("H", (), {"log": staticmethod(lambda msg: logs.append(str(msg)))})()
+    mod._SERVICE = None
+    mod.start(host)
+    assert any("dongle=True" in line for line in logs)
+    mod.stop(host)
+
+
 def test_mutual_exclusion_adsb_then_spectrum(core, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(core, "dongle_available", lambda: False)
     svc = core.RtlSdrService()

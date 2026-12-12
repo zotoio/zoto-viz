@@ -31,10 +31,11 @@ _SERVICE = None
 def start(host) -> None:
     global _SERVICE
     core = _core()
+    dongle = core.usb_rtlsdr_present() or core.dongle_available()
     _SERVICE = core.RtlSdrService()
     mode = core.read_feed_mode()
     _SERVICE.set_mode(mode)
-    host.log(f"rtl-sdr-airspace collector started (feed={mode}, dongle={core.dongle_available()})")
+    host.log(f"rtl-sdr-airspace collector started (feed={mode}, dongle={dongle})")
 
 
 def stop(host) -> None:
