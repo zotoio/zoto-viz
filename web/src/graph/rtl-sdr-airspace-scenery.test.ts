@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import type { EarthGroundTextures } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
+import { createAircraftPool, syncAircraftVisual } from "./rtl-sdr-airspace-aircraft";
 import { createEarthGroundScenery } from "./rtl-sdr-airspace-earth-ground";
 import { buildRtlSdrAirspaceScenery } from "./rtl-sdr-airspace-scenery";
 
@@ -200,5 +201,31 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     expect(loader).toHaveBeenCalledTimes(2);
 
     earth.dispose();
+  });
+
+  it("disposes outgoing cloned aircraft materials on livery swap without disposing shared prototype geometries", () => {
+    const pool = createAircraftPool(2);
+    const slot0 = syncAircraftVisual(pool, 0, 0.1, 0); // Qantas jet
+    const matSpies: ReturnType<typeof vi.spyOn>[] = [];
+    const geoSpies: ReturnType<typeof vi.spyOn>[] = [];
+    slot0.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh) return;
+      if (m.geometry) geoSpies.push(vi.spyOn(m.geometry, "dispose"));
+      if (Array.isArray(m.material)) {
+        m.material.forEach((mat) => matSpies.push(vi.spyOn(mat, "dispose")));
+      } else if (m.material) {
+        matSpies.push(vi.spyOn(m.material, "dispose"));
+      }
+    });
+    expect(matSpies.length).toBeGreaterThan(0);
+
+    // Swap livery on the same pool index (e.g. RSSI rank swap with Jetstar)
+    syncAircraftVisual(pool, 0, 0.3, 0);
+
+    for (const spy of matSpies) expect(spy).toHaveBeenCalledTimes(1);
+    for (const spy of geoSpies) expect(spy).not.toHaveBeenCalled();
+
+    pool.dispose();
   });
 });

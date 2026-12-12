@@ -338,6 +338,7 @@ describe("rtl-sdr-airspace camera director", () => {
     });
     expect(dir.currentPhase).toBe("user-yield");
 
+    // Real double-click also triggers OrbitControls start/end in the same frame (advancing BOTH seqs)
     const resumed = dir.step({
       dt: 0.1,
       mode: 0,
@@ -347,7 +348,7 @@ describe("rtl-sdr-airspace camera director", () => {
       aspect: 16 / 9,
       aircraft,
       userActive: false,
-      userInputSeq: 1,
+      userInputSeq: 3,
       userResetSeq: 1,
       liveCameraPosition: [500, 350, 500],
       liveCameraTarget: [0, 80, 0],

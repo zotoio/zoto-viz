@@ -550,14 +550,23 @@ function prototypeFor(liverySlot: number, airframe: number): THREE.Group {
 export function createAircraftPool(count: number): AircraftPool {
   const jets: THREE.Group[] = [];
   const regionals: THREE.Group[] = [];
-  const defaultJet = buildJetMesh(getLiverySpec(LiveryId.Qantas));
-  const defaultReg = buildRegionalMesh(getLiverySpec(LiveryId.Rex));
+  const defaultJetKey = `${LiveryId.Qantas}-0`;
+  const defaultRegKey = `${LiveryId.Rex}-1`;
+  const defaultJet = prototypeFor(LiveryId.Qantas / 10, 0);
+  const defaultReg = prototypeFor(LiveryId.Rex / 10, 1);
 
   for (let i = 0; i < count; i++) {
     const j = defaultJet.clone(true);
+    cloneMaterialRecursive(j);
+    j.userData.liveryKey = defaultJetKey;
+    j.userData.ownsMaterials = true;
     j.visible = false;
     jets.push(j);
+
     const r = defaultReg.clone(true);
+    cloneMaterialRecursive(r);
+    r.userData.liveryKey = defaultRegKey;
+    r.userData.ownsMaterials = true;
     r.visible = false;
     regionals.push(r);
   }
@@ -566,8 +575,14 @@ export function createAircraftPool(count: number): AircraftPool {
     jets,
     regionals,
     dispose() {
-      for (const g of jets) g.traverse((o) => disposeObj(o));
-      for (const g of regionals) g.traverse((o) => disposeObj(o));
+      for (const g of jets) {
+        disposeMaterialsOnly(g);
+        g.clear();
+      }
+      for (const g of regionals) {
+        disposeMaterialsOnly(g);
+        g.clear();
+      }
       prototypeCache.forEach((p) => p.traverse((o) => disposeObj(o)));
       prototypeCache.clear();
     },
@@ -581,6 +596,18 @@ function disposeObj(o: THREE.Object3D): void {
     if (Array.isArray(m.material)) m.material.forEach((x) => x.dispose());
     else m.material.dispose();
   }
+}
+
+function disposeMaterialsOnly(root: THREE.Object3D): void {
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.material) return;
+    if (Array.isArray(mesh.material)) {
+      mesh.material.forEach((x) => x.dispose());
+    } else {
+      mesh.material.dispose();
+    }
+  });
 }
 
 function cloneMaterialRecursive(root: THREE.Object3D): void {
@@ -609,6 +636,9 @@ export function syncAircraftVisual(
   const key = `${liveryIdFromSlot(liverySlot)}-${useRegional ? 1 : 0}`;
   if (target.userData.liveryKey !== key) {
     const proto = prototypeFor(liverySlot, airframe);
+    if (target.userData.ownsMaterials) {
+      disposeMaterialsOnly(target);
+    }
     target.clear();
     for (const child of proto.children) {
       const cloned = child.clone(true);
@@ -616,6 +646,7 @@ export function syncAircraftVisual(
       target.add(cloned);
     }
     target.userData.liveryKey = key;
+    target.userData.ownsMaterials = true;
   }
   return target;
 }

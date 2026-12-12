@@ -543,43 +543,8 @@ export class AirspaceCameraDirector {
     this.lastUserInputSeq = input.userInputSeq;
     this.lastUserResetSeq = input.userResetSeq;
 
-    // 1. Manual user interaction immediately yields camera control.
-    if (userTouched) {
-      this.phase = "user-yield";
-      this.phaseElapsed = 0;
-      this.cooldownRemaining = this.cfg.userCooldownS;
-      this.setCurrentFromSnap(this.snapFromLive(input));
-      return {
-        position: [this.eye[0], this.eye[1], this.eye[2]],
-        target: [this.aim[0], this.aim[1], this.aim[2]],
-        fov: this.fov,
-        near: 1.5,
-        userYielded: true,
-        phase: this.phase,
-        followedHash: this.followedHash,
-        shotKind: this.currentShotKind,
-        followWeight: this.followWeight,
-      };
-    }
-
-    // 2. While in user-yield cooldown, keep camera untouched unless user requests reset or cooldown expires.
-    if (this.phase === "user-yield") {
-      this.setCurrentFromSnap(this.snapFromLive(input));
-      this.cooldownRemaining = userReset ? 0 : Math.max(0, this.cooldownRemaining - dt);
-      if (this.cooldownRemaining > 0) {
-        return {
-          position: [this.eye[0], this.eye[1], this.eye[2]],
-          target: [this.aim[0], this.aim[1], this.aim[2]],
-          fov: this.fov,
-          near: 1.5,
-          userYielded: true,
-          phase: this.phase,
-          followedHash: this.followedHash,
-          shotKind: this.currentShotKind,
-          followWeight: this.followWeight,
-        };
-      }
-      // Cooldown finished: smoothly ease back from the user's parked camera pose.
+    const beginUserResume = (): void => {
+      this.cooldownRemaining = 0;
       this.transFrom = this.snapFromLive(input);
       this.setCurrentFromSnap(this.transFrom);
       const canFollowNow =
@@ -601,6 +566,50 @@ export class AirspaceCameraDirector {
       }
       this.phase = "user-resume";
       this.phaseElapsed = 0;
+    };
+
+    // 1. Explicit camera reset (double-click) takes precedence over OrbitControls click start/end
+    //    events that fire in the same frame and increment userInputSeq.
+    if (userReset) {
+      beginUserResume();
+    } else if (userTouched) {
+      // Manual user interaction immediately yields camera control.
+      this.phase = "user-yield";
+      this.phaseElapsed = 0;
+      this.cooldownRemaining = this.cfg.userCooldownS;
+      this.setCurrentFromSnap(this.snapFromLive(input));
+      return {
+        position: [this.eye[0], this.eye[1], this.eye[2]],
+        target: [this.aim[0], this.aim[1], this.aim[2]],
+        fov: this.fov,
+        near: 1.5,
+        userYielded: true,
+        phase: this.phase,
+        followedHash: this.followedHash,
+        shotKind: this.currentShotKind,
+        followWeight: this.followWeight,
+      };
+    }
+
+    // 2. While in user-yield cooldown, keep camera untouched until cooldown expires.
+    if (this.phase === "user-yield") {
+      this.setCurrentFromSnap(this.snapFromLive(input));
+      this.cooldownRemaining = Math.max(0, this.cooldownRemaining - dt);
+      if (this.cooldownRemaining > 0) {
+        return {
+          position: [this.eye[0], this.eye[1], this.eye[2]],
+          target: [this.aim[0], this.aim[1], this.aim[2]],
+          fov: this.fov,
+          near: 1.5,
+          userYielded: true,
+          phase: this.phase,
+          followedHash: this.followedHash,
+          shotKind: this.currentShotKind,
+          followWeight: this.followWeight,
+        };
+      }
+      // Cooldown finished: smoothly ease back from the user's parked camera pose.
+      beginUserResume();
     }
 
     const candidates = input.mode === 0 ? this.eligibleAircraft(input.aircraft) : [];
