@@ -167,6 +167,17 @@ export interface VizRtlSdrAircraft {
   rssi: number;
 }
 
+export interface VizRtlSdrWeather {
+  weatherCode: number;
+  cloudCover: number;
+  isDay: boolean;
+  precipMm: number;
+  visibilityM: number;
+  windSpeedKmh: number;
+  solarElevationDeg: number;
+  description: string;
+}
+
 export interface VizRtlSdrFeed {
   mode: "adsb" | "spectrum";
   feed?: string;
@@ -174,6 +185,7 @@ export interface VizRtlSdrFeed {
   simulated: boolean;
   band?: "fm" | "ism915";
   receiver: { lat: number; lon: number };
+  weather?: VizRtlSdrWeather;
   aircraft: VizRtlSdrAircraft[];
   spectrum: number[];
   stats?: Record<string, unknown>;

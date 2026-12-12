@@ -6,11 +6,14 @@ import {
   pushSample,
   sampleDelayedPose,
 } from "../../../plugins/sdk/rtl-sdr-airspace-motion";
+import { parseWeatherMeta } from "../../../plugins/sdk/rtl-sdr-airspace-weather-meta";
 import {
   createAircraftPool,
   syncAircraftVisual,
   type AircraftPool,
 } from "./rtl-sdr-airspace-aircraft";
+import { createEarthGroundScenery, createRangeOverlays } from "./rtl-sdr-airspace-earth-ground";
+import { createWeatherSkyScenery } from "./rtl-sdr-airspace-weather-sky";
 
 /** Matches plugins/src/rtl-sdr-airspace/frontend/airspace.ts slot layout. */
 const SLOT_META = 0;
@@ -34,74 +37,19 @@ export type RtlSdrAirspaceScenery = {
   dispose(): void;
 };
 
-function kmRadius(km: number): number {
-  return (km / 50) * WORLD_SPAN;
-}
-
 export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   const root = new THREE.Group();
   root.name = "rtl-sdr-airspace-scenery";
   root.userData.ownLights = true;
 
-  const hemi = new THREE.HemisphereLight(0xa8c8f0, 0x141c28, 0.85);
-  const key = new THREE.DirectionalLight(0xf0f8ff, 1.65);
-  key.position.set(420, 1100, 380);
-  const fill = new THREE.DirectionalLight(0x557799, 0.75);
-  fill.position.set(-520, 280, -460);
-  const rim = new THREE.DirectionalLight(0x88b8e8, 0.55);
-  rim.position.set(0, 200, -800);
-  root.add(hemi, key, fill, rim);
+  const weatherSky = createWeatherSkyScenery();
+  root.userData.sceneFog = weatherSky.fog;
+  root.add(weatherSky.root);
 
-  const ground = new THREE.Mesh(
-    new THREE.CircleGeometry(kmRadius(52), 96),
-    new THREE.MeshStandardMaterial({
-      color: 0x101820,
-      metalness: 0.15,
-      roughness: 0.88,
-      emissive: 0x0a1018,
-      emissiveIntensity: 0.35,
-    }),
-  );
-  ground.rotation.x = -Math.PI / 2;
-  ground.position.y = 0;
-  root.add(ground);
+  const earthGround = createEarthGroundScenery();
+  root.add(earthGround.mesh);
 
-  const ringMat = new THREE.MeshBasicMaterial({
-    color: 0x3a6888,
-    transparent: true,
-    opacity: 0.38,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  for (const km of [10, 25, 40, 50]) {
-    const ring = new THREE.Mesh(new THREE.RingGeometry(kmRadius(km) - 2, kmRadius(km), 96), ringMat.clone());
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = 0.4;
-    ring.material.opacity = km === 50 ? 0.48 : 0.28 + (50 - km) * 0.004;
-    root.add(ring);
-  }
-
-  const spokeCount = 16;
-  const spokeVerts = new Float32Array(spokeCount * 2 * 3);
-  for (let i = 0; i < spokeCount; i++) {
-    const a = (i / spokeCount) * Math.PI * 2;
-    const r0 = 12;
-    const r1 = kmRadius(50);
-    const o = i * 6;
-    spokeVerts[o] = Math.cos(a) * r0;
-    spokeVerts[o + 1] = 0.5;
-    spokeVerts[o + 2] = Math.sin(a) * r0;
-    spokeVerts[o + 3] = Math.cos(a) * r1;
-    spokeVerts[o + 4] = 0.5;
-    spokeVerts[o + 5] = Math.sin(a) * r1;
-  }
-  const spokeGeo = new THREE.BufferGeometry();
-  spokeGeo.setAttribute("position", new THREE.BufferAttribute(spokeVerts, 3));
-  const spokes = new THREE.LineSegments(
-    spokeGeo,
-    new THREE.LineBasicMaterial({ color: 0x244058, transparent: true, opacity: 0.35 }),
-  );
-  root.add(spokes);
+  const overlays = createRangeOverlays(root);
 
   const pool = createAircraftPool(MAX_AIR);
   for (const g of [...pool.jets, ...pool.regionals]) root.add(g);
@@ -194,6 +142,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     const reducedMotion = read(SLOT_META, 3) >= 0.5;
     const packClock = read(SLOT_META, 10) || performance.now() / 1000;
     const delay = reducedMotion ? DEFAULT_RENDER_DELAY_S * 0.6 : DEFAULT_RENDER_DELAY_S;
+    const wx = parseWeatherMeta(read);
+    weatherSky.update(wx, dt, reducedMotion, packClock);
+    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, wx.solarElevationDeg);
 
     ridge.visible = mode === 1;
     trails.visible = mode === 0;
@@ -377,12 +328,13 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       dropVerts[dropI++] = pose.x;
       dropVerts[dropI++] = pose.y;
       dropVerts[dropI++] = pose.z;
+      const gy = earthGround.mesh.position.y + 1.8;
       dropVerts[dropI++] = pose.x;
-      dropVerts[dropI++] = 1.2;
+      dropVerts[dropI++] = gy;
       dropVerts[dropI++] = pose.z;
 
       const pulse = 0.85 + 0.15 * Math.sin(packClock * 2.2 + row.hash * 0.001);
-      pos.set(pose.x, 1.2, pose.z);
+      pos.set(pose.x, gy, pose.z);
       scale.set(1.1 + row.rssi * 0.6 * pulse, 1.1 + row.rssi * 0.6 * pulse, 1);
       m.compose(pos, quat, scale);
       groundRings.setMatrixAt(count, m);
@@ -410,8 +362,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
 
   function dispose(): void {
     pool.dispose();
-    ground.geometry.dispose();
-    (ground.material as THREE.Material).dispose();
+    weatherSky.dispose();
+    earthGround.dispose();
+    overlays.dispose();
     ridgeGeo.dispose();
     ridgeMat.dispose();
     trailGeo.dispose();
@@ -420,8 +373,6 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     (dropLines.material as THREE.Material).dispose();
     groundRingGeo.dispose();
     groundRingMat.dispose();
-    spokeGeo.dispose();
-    (spokes.material as THREE.Material).dispose();
   }
 
   return { root, update, dispose };
