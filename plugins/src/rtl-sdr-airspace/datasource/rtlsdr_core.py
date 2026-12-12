@@ -230,10 +230,17 @@ class SimState:
             ("abcd12", "JST414", 2.4, -0.05, 22000.0, 310.0, 510.0, 120.0, -19.0),
         ]
         rows: list[dict[str, Any]] = []
-        for icao, call, p0, drift, alt, track, gs, vr, rssi in specs:
+        for icao, call, p0, drift, alt, _track, gs, _vr, rssi in specs:
             ang = p0 + t * 0.05
             lat = DEFAULT_RECEIVER_LAT + math.sin(ang) * 0.35 + drift * math.sin(t * 0.11)
             lon = DEFAULT_RECEIVER_LON + math.cos(ang * 1.07) * 0.42 + drift * math.cos(t * 0.09)
+            dlat_dt = 0.05 * 0.35 * math.cos(ang) + drift * 0.11 * math.cos(t * 0.11)
+            dlon_dt = -0.05 * 1.07 * 0.42 * math.sin(ang * 1.07) - drift * 0.09 * math.sin(t * 0.09)
+            v_north = dlat_dt * 111_320.0
+            v_east = dlon_dt * 111_320.0 * math.cos(math.radians(DEFAULT_RECEIVER_LAT))
+            tangent_track = math.degrees(math.atan2(v_east, v_north)) % 360.0
+            alt_now = alt + math.sin(t * 0.08 + p0) * 280.0
+            vr_now = 280.0 * 0.08 * math.cos(t * 0.08 + p0) * 60.0
             fade = 0.55 + 0.45 * math.sin(t * 0.3 + p0)
             rows.append(
                 {
@@ -241,10 +248,10 @@ class SimState:
                     "callsign": call,
                     "lat": lat,
                     "lon": lon,
-                    "altFt": alt + math.sin(t * 0.08 + p0) * 120.0,
-                    "track": (track + math.sin(t * 0.05) * 8.0) % 360.0,
+                    "altFt": alt_now,
+                    "track": tangent_track,
                     "gsKt": gs,
-                    "vertRateFpm": vr,
+                    "vertRateFpm": vr_now,
                     "rssiDb": rssi,
                     "rssi": max(0.38, _rssi_norm(rssi) * fade),
                 }

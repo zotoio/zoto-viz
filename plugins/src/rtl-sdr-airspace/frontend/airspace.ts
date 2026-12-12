@@ -1,5 +1,17 @@
 import type { VizDataFrame, VizRtlSdrFeed } from "../../../sdk/viz-contract";
-import { llToLocal, RS_HORIZ_METRES, RS_VERT_SCENE_METRES, RS_WORLD_SPAN } from "plugins/sdk/rtl-sdr-airspace-geo";
+import {
+  altFtToSceneMetres,
+  clampHorizRange,
+  llToLocal,
+  RS_HORIZ_METRES,
+  RS_VERT_SCENE_METRES,
+  RS_WORLD_SPAN,
+} from "plugins/sdk/rtl-sdr-airspace-geo";
+import {
+  encodeCameraMode,
+  RS_META_CAMERA_MODE,
+  type AirspaceCameraMode,
+} from "plugins/sdk/rtl-sdr-airspace-camera";
 import { mapCallsignToLivery, trackHash01, vertRateNorm } from "plugins/sdk/rtl-sdr-airspace-livery";
 import { normaliseWeather, packWeatherMeta } from "plugins/sdk/rtl-sdr-airspace-weather-meta";
 import { aircraftColour, harmonyHues, spectrumColour, type HarmonyTemplate } from "./munsell";
@@ -26,27 +38,34 @@ export type TrackState = {
   y: number;
   z: number;
   age: number;
+  seenFor: number;
 };
 
 export type AirspaceOptions = {
   harmony: HarmonyTemplate;
   reducedMotion: boolean;
   feed: string;
+  cameraMode: AirspaceCameraMode;
 };
 
 const DEFAULT_OPTS: AirspaceOptions = {
   harmony: "Y",
   reducedMotion: false,
   feed: "adsb",
+  cameraMode: "auto",
 };
 
 export function parseAirspaceOptions(cfg: Record<string, string> | undefined): AirspaceOptions {
   const h = (cfg?.harmony || "Y").toUpperCase();
   const harmony = (["X", "V", "Y", "T", "L"] as const).includes(h as HarmonyTemplate) ? (h as HarmonyTemplate) : "Y";
+  const cmRaw = (cfg?.cameraMode || DEFAULT_OPTS.cameraMode).toLowerCase();
+  const cameraMode: AirspaceCameraMode =
+    cmRaw === "overview" || cmRaw === "follow" ? cmRaw : "auto";
   return {
     harmony,
     reducedMotion: cfg?.reducedMotion === "true" || cfg?.reducedMotion === "1",
     feed: (cfg?.feed || "adsb").toLowerCase(),
+    cameraMode,
   };
 }
 
@@ -65,8 +84,9 @@ export function ingestRtlFeed(frame: VizDataFrame, dt: number, opts: AirspaceOpt
   const seen = new Set<string>();
   for (const ac of feed.aircraft) {
     seen.add(ac.icao);
-    const [tx, , tz] = llToLocal(ac.lat, ac.lon, origin);
-    const ty = (ac.altFt / 3300) * 800;
+    const [rawX, , rawZ] = llToLocal(ac.lat, ac.lon, origin);
+    const [tx, tz] = clampHorizRange(rawX, rawZ);
+    const ty = altFtToSceneMetres(ac.altFt);
     let st = tracks.get(ac.icao);
     if (!st) {
       st = {
@@ -80,6 +100,7 @@ export function ingestRtlFeed(frame: VizDataFrame, dt: number, opts: AirspaceOpt
         y: ty,
         z: tz,
         age: 0,
+        seenFor: Math.max(0, dt),
       };
       tracks.set(ac.icao, st);
     } else {
@@ -92,6 +113,7 @@ export function ingestRtlFeed(frame: VizDataFrame, dt: number, opts: AirspaceOpt
       st.y = ease(st.y, ty, dt, tau);
       st.z = ease(st.z, tz, dt, tau);
       st.age = 0;
+      st.seenFor += Math.max(0, dt);
     }
   }
   for (const [id, st] of tracks) {
@@ -130,6 +152,7 @@ export function packAirspaceSlots(
   meta[10] = clock;
   const recv = feed?.receiver ?? { lat: -33.874, lon: 151.206 };
   packWeatherMeta(meta, normaliseWeather(feed, clock), recv);
+  meta[RS_META_CAMERA_MODE] = encodeCameraMode(opts.cameraMode);
 
   let ai = 0;
   for (const st of list) {
@@ -142,7 +165,7 @@ export function packAirspaceSlots(
     const { liveryId, airframe } = mapCallsignToLivery(callsign);
     const [cr, cg, cb] = aircraftColour(st.altFt, vert, opts.harmony);
     const displayRssi = Math.max(st.rssi, 0.32);
-    const fadeIn = st.age < 0.05 ? 0.35 + st.age * 13 : 1;
+    const fadeIn = Math.min(1, 0.35 + st.seenFor * 1.3);
     const fadeOut = st.age > 20 ? Math.max(0, 1 - (st.age - 20) / 8) : 1;
     row[base] = st.x / RS_HORIZ_METRES;
     row[base + 1] = st.y / RS_VERT_SCENE_METRES;

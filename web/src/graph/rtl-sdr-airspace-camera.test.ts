@@ -1,0 +1,517 @@
+import * as THREE from "three";
+import { describe, expect, it } from "vitest";
+import {
+  AirspaceCameraDirector,
+  computeFollowPose,
+  computeOverviewPose,
+  decodeCameraMode,
+  DEFAULT_DIRECTOR_CONFIG,
+  distanceAwareAircraftScale,
+  encodeCameraMode,
+  FOLLOW_SHOTS,
+  smootherstep,
+  type CameraDirectorInput,
+  type TrackedAircraft,
+} from "../../../plugins/sdk/rtl-sdr-airspace-camera";
+import {
+  altFtToSceneMetres,
+  clampHorizRange,
+  llToLocal,
+  RS_ALT_BASE_Y,
+  RS_HORIZ_METRES,
+  RS_VERT_SCENE_METRES,
+  RS_WORLD_SPAN,
+} from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+
+function makeDemoAircraft(t = 0): TrackedAircraft[] {
+  const origin = { lat: -33.874, lon: 151.206 };
+  const specs = [
+    { hash: 101, p0: 0.0, drift: 0.06, alt: 8300, rssi: 0.85 },
+    { hash: 202, p0: 1.7, drift: -0.05, alt: 12000, rssi: 0.78 },
+    { hash: 303, p0: 3.3, drift: 0.04, alt: 22000, rssi: 0.71 },
+    { hash: 404, p0: 4.8, drift: -0.04, alt: 4500, rssi: 0.64 },
+  ];
+  return specs.map((s) => {
+    const ang = s.p0 + t * 0.05;
+    const lat = origin.lat + Math.sin(ang) * 0.35 + s.drift * Math.sin(t * 0.11);
+    const lon = origin.lon + Math.cos(ang * 1.07) * 0.42 + s.drift * Math.cos(t * 0.09);
+    const dlat = 0.05 * 0.35 * Math.cos(ang) + s.drift * 0.11 * Math.cos(t * 0.11);
+    const dlon = -0.05 * 1.07 * 0.42 * Math.sin(ang * 1.07) - s.drift * 0.09 * Math.sin(t * 0.09);
+    const heading =
+      ((Math.atan2(dlon * Math.cos((origin.lat * Math.PI) / 180), dlat) * 180) / Math.PI + 360) % 360;
+    const [rawX, , rawZ] = llToLocal(lat, lon, origin);
+    const [xM, zM] = clampHorizRange(rawX, rawZ);
+    const yM = altFtToSceneMetres(s.alt);
+    return {
+      hash: s.hash,
+      x: (xM / RS_HORIZ_METRES) * RS_WORLD_SPAN,
+      y: (yM / RS_VERT_SCENE_METRES) * RS_WORLD_SPAN + RS_ALT_BASE_Y,
+      z: (zM / RS_HORIZ_METRES) * RS_WORLD_SPAN,
+      heading,
+      pitch: 1.5,
+      roll: 6,
+      rssi: s.rssi,
+      lifecycle: 1,
+      visualScale: 14,
+    };
+  });
+}
+
+function stepSeconds(
+  dir: AirspaceCameraDirector,
+  seconds: number,
+  makeInput: (simTime: number, dt: number) => CameraDirectorInput,
+  simStart = 0,
+  dt = 0.1,
+) {
+  const steps = Math.round(seconds / dt);
+  let last = dir.step(makeInput(simStart, 0));
+  const poses = [last];
+  for (let i = 1; i <= steps; i++) {
+    last = dir.step(makeInput(simStart + i * dt, dt));
+    poses.push(last);
+  }
+  return { last, poses };
+}
+
+describe("rtl-sdr-airspace camera director", () => {
+  it("encodes and decodes camera modes cleanly", () => {
+    expect(decodeCameraMode(encodeCameraMode("auto"))).toBe("auto");
+    expect(decodeCameraMode(encodeCameraMode("overview"))).toBe("overview");
+    expect(decodeCameraMode(encodeCameraMode("follow"))).toBe("follow");
+    expect(decodeCameraMode(NaN)).toBe("auto");
+  });
+
+  it("alternates smoothly between overview and aircraft follow in auto mode without snaps", () => {
+    const dir = new AirspaceCameraDirector({
+      overviewHoldS: 15,
+      followHoldS: 11,
+      transitionS: 2.5,
+    });
+    const base = (t: number, dt: number): CameraDirectorInput => ({
+      dt,
+      mode: 0,
+      cameraMode: "auto",
+      reducedMotion: false,
+      yaw: t * 0.04,
+      aspect: 16 / 9,
+      aircraft: makeDemoAircraft(t),
+      userActive: false,
+      userInputSeq: 0,
+      userResetSeq: 0,
+    });
+
+    // Holds in overview for 15s
+    const p0 = stepSeconds(dir, 14.5, base, 0, 0.1);
+    expect(p0.last.phase).toBe("overview");
+    expect(p0.last.followWeight).toBe(0);
+
+    // Enters smooth transition to follow
+    const p1 = stepSeconds(dir, 1.5, base, 14.5, 0.1);
+    expect(p1.last.phase).toBe("to-follow");
+    expect(p1.last.followedHash).not.toBeNull();
+    expect(p1.last.followWeight).toBeGreaterThan(0);
+    expect(p1.last.followWeight).toBeLessThan(1);
+
+    // Completes transition into follow hold
+    const p2 = stepSeconds(dir, 2.0, base, 16.0, 0.1);
+    expect(p2.last.phase).toBe("follow");
+    expect(p2.last.followWeight).toBe(1);
+
+    // After follow hold expires, transitions smoothly back to overview
+    const p3 = stepSeconds(dir, 11.2, base, 18.0, 0.1);
+    expect(p3.last.phase).toBe("to-overview");
+
+    // Completes return to overview
+    const p4 = stepSeconds(dir, 3.0, base, 29.2, 0.1);
+    expect(p4.last.phase).toBe("overview");
+    expect(p4.last.followWeight).toBe(0);
+
+    // Verify smooth step-to-step eye motion across every frame (no jarring teleport snaps)
+    const all = [...p0.poses, ...p1.poses, ...p2.poses, ...p3.poses, ...p4.poses];
+    for (let i = 1; i < all.length; i++) {
+      const prev = all[i - 1]!.position;
+      const cur = all[i]!.position;
+      const jump = Math.hypot(cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2]);
+      expect(jump).toBeLessThan(190);
+    }
+  });
+
+  it("cycles fairly through all active aircraft and varies follow shot angles", () => {
+    const dir = new AirspaceCameraDirector({
+      overviewHoldS: 2,
+      followHoldS: 2,
+      transitionS: 0.5,
+    });
+    const seenAircraft: number[] = [];
+    const seenShots: string[] = [];
+    let prevPhase = dir.currentPhase;
+
+    for (let step = 0; step < 300; step++) {
+      const t = step * 0.1;
+      const out = dir.step({
+        dt: 0.1,
+        mode: 0,
+        cameraMode: "auto",
+        reducedMotion: false,
+        yaw: t * 0.04,
+        aspect: 16 / 9,
+        aircraft: makeDemoAircraft(t),
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+      });
+      if (out.phase === "to-follow" && prevPhase !== "to-follow") {
+        if (out.followedHash !== null) seenAircraft.push(out.followedHash);
+        seenShots.push(out.shotKind);
+      }
+      prevPhase = out.phase;
+      if (seenAircraft.length >= 5) break;
+    }
+
+    expect(seenAircraft.length).toBeGreaterThanOrEqual(5);
+    // First 4 shots visit all 4 distinct aircraft
+    expect(new Set(seenAircraft.slice(0, 4)).size).toBe(4);
+    // 5th shot does not immediately repeat the 4th aircraft
+    expect(seenAircraft[4]).not.toBe(seenAircraft[3]);
+    // All 4 follow shot angles are cycled through
+    expect(new Set(seenShots.slice(0, 4)).size).toBe(FOLLOW_SHOTS.length);
+    // 5th shot continues rotating angle rather than sticking on the 4th angle
+    expect(seenShots[4]).not.toBe(seenShots[3]);
+  });
+
+  it("varies follow shot angles even when only one aircraft is active", () => {
+    const dir = new AirspaceCameraDirector({
+      overviewHoldS: 1,
+      followHoldS: 1,
+      transitionS: 0.3,
+    });
+    const single = [makeDemoAircraft(0)[0]!];
+    const shots: string[] = [];
+    let prev = dir.currentPhase;
+
+    for (let step = 0; step < 160; step++) {
+      const out = dir.step({
+        dt: 0.1,
+        mode: 0,
+        cameraMode: "auto",
+        reducedMotion: false,
+        yaw: step * 0.004,
+        aspect: 16 / 9,
+        aircraft: single,
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+      });
+      if (out.phase === "to-follow" && prev !== "to-follow") {
+        shots.push(out.shotKind);
+      }
+      prev = out.phase;
+      if (shots.length >= 4) break;
+    }
+
+    expect(new Set(shots).size).toBe(FOLLOW_SHOTS.length);
+  });
+
+  it("yields immediately on manual user interaction, waits through cooldown, and eases back smoothly", () => {
+    const dir = new AirspaceCameraDirector({
+      overviewHoldS: 2,
+      followHoldS: 4,
+      transitionS: 0.5,
+      userCooldownS: 18,
+      userResumeS: 2.0,
+    });
+    const aircraft = makeDemoAircraft(5);
+    const makeIn = (
+      dt: number,
+      extra?: Partial<CameraDirectorInput>,
+    ): CameraDirectorInput => ({
+      dt,
+      mode: 0,
+      cameraMode: "auto",
+      reducedMotion: false,
+      yaw: 0.2,
+      aspect: 16 / 9,
+      aircraft,
+      userActive: false,
+      userInputSeq: 0,
+      userResetSeq: 0,
+      ...extra,
+    });
+
+    // Advance into active follow shot
+    for (let i = 0; i < 32; i++) dir.step(makeIn(0.1));
+    expect(dir.currentPhase).toBe("follow");
+
+    // User grabs orbit controls and parks at a custom viewpoint
+    const userPos: [number, number, number] = [620, 410, 740];
+    const userTgt: [number, number, number] = [40, 120, -30];
+    const yielded = dir.step(
+      makeIn(0.1, {
+        userActive: true,
+        userInputSeq: 1,
+        liveCameraPosition: userPos,
+        liveCameraTarget: userTgt,
+        liveCameraFov: 46,
+      }),
+    );
+    expect(yielded.userYielded).toBe(true);
+    expect(yielded.phase).toBe("user-yield");
+
+    // Release pointer: must remain yielded for the entire 18s cooldown
+    for (let i = 0; i < 175; i++) {
+      const still = dir.step(
+        makeIn(0.1, {
+          userActive: false,
+          userInputSeq: 1,
+          liveCameraPosition: userPos,
+          liveCameraTarget: userTgt,
+          liveCameraFov: 46,
+        }),
+      );
+      expect(still.userYielded).toBe(true);
+      expect(still.phase).toBe("user-yield");
+    }
+
+    // After 18s expires, begins smooth ease-back from user's exact parked position (no jump!)
+    let firstResume = yielded;
+    for (let i = 0; i < 6; i++) {
+      firstResume = dir.step(
+        makeIn(0.1, {
+          userActive: false,
+          userInputSeq: 1,
+          liveCameraPosition: userPos,
+          liveCameraTarget: userTgt,
+          liveCameraFov: 46,
+        }),
+      );
+      if (!firstResume.userYielded) break;
+    }
+    expect(firstResume.userYielded).toBe(false);
+    expect(firstResume.phase).toBe("user-resume");
+    const initialDist = Math.hypot(
+      firstResume.position[0] - userPos[0],
+      firstResume.position[1] - userPos[1],
+      firstResume.position[2] - userPos[2],
+    );
+    expect(initialDist).toBeLessThan(8);
+
+    // Finish resume back into overview
+    let finalPose = firstResume;
+    for (let i = 0; i < 30; i++) {
+      finalPose = dir.step(makeIn(0.1, { userInputSeq: 1 }));
+    }
+    expect(finalPose.phase).toBe("overview");
+    expect(finalPose.userYielded).toBe(false);
+  });
+
+  it("double-click reset ends user cooldown immediately and eases back", () => {
+    const dir = new AirspaceCameraDirector({ userCooldownS: 18, userResumeS: 1.5 });
+    const aircraft = makeDemoAircraft(0);
+    // Initial frame syncs seq baseline when entering view
+    dir.step({
+      dt: 0.1,
+      mode: 0,
+      cameraMode: "auto",
+      reducedMotion: false,
+      yaw: 0,
+      aspect: 16 / 9,
+      aircraft,
+      userActive: false,
+      userInputSeq: 0,
+      userResetSeq: 0,
+    });
+    // Manual user drag/zoom enters user-yield
+    dir.step({
+      dt: 0.1,
+      mode: 0,
+      cameraMode: "auto",
+      reducedMotion: false,
+      yaw: 0,
+      aspect: 16 / 9,
+      aircraft,
+      userActive: false,
+      userInputSeq: 1,
+      userResetSeq: 0,
+      liveCameraPosition: [500, 350, 500],
+      liveCameraTarget: [0, 80, 0],
+    });
+    expect(dir.currentPhase).toBe("user-yield");
+
+    // Real double-click also triggers OrbitControls start/end in the same frame (advancing BOTH seqs)
+    const resumed = dir.step({
+      dt: 0.1,
+      mode: 0,
+      cameraMode: "auto",
+      reducedMotion: false,
+      yaw: 0,
+      aspect: 16 / 9,
+      aircraft,
+      userActive: false,
+      userInputSeq: 3,
+      userResetSeq: 1,
+      liveCameraPosition: [500, 350, 500],
+      liveCameraTarget: [0, 80, 0],
+    });
+    expect(resumed.userYielded).toBe(false);
+    expect(resumed.phase).toBe("user-resume");
+  });
+
+  it("gracefully eases back to overview if the followed aircraft disappears or mode switches to spectrum", () => {
+    const dir = new AirspaceCameraDirector({ overviewHoldS: 1, followHoldS: 10, transitionS: 0.4 });
+    const aircraft = makeDemoAircraft(0);
+
+    for (let i = 0; i < 20; i++) {
+      dir.step({
+        dt: 0.1,
+        mode: 0,
+        cameraMode: "auto",
+        reducedMotion: false,
+        yaw: 0,
+        aspect: 16 / 9,
+        aircraft,
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+      });
+    }
+    expect(dir.currentPhase).toBe("follow");
+    const targetHash = dir.currentFollowedHash!;
+
+    // Remove the followed aircraft
+    const remaining = aircraft.filter((a) => a.hash !== targetHash);
+    const out = dir.step({
+      dt: 0.1,
+      mode: 0,
+      cameraMode: "auto",
+      reducedMotion: false,
+      yaw: 0,
+      aspect: 16 / 9,
+      aircraft: remaining,
+      userActive: false,
+      userInputSeq: 0,
+      userResetSeq: 0,
+    });
+    expect(out.phase).toBe("to-overview");
+
+    // In spectrum mode (mode = 1), never enters follow even in follow cameraMode
+    const specDir = new AirspaceCameraDirector({ overviewHoldS: 1, transitionS: 0.4 });
+    for (let i = 0; i < 30; i++) {
+      const sOut = specDir.step({
+        dt: 0.1,
+        mode: 1,
+        cameraMode: "follow",
+        reducedMotion: false,
+        yaw: i * 0.01,
+        aspect: 16 / 9,
+        aircraft,
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+      });
+      expect(sOut.phase).toBe("overview");
+    }
+  });
+
+  it("honours cameraMode overview/follow and reducedMotion timing scaling", () => {
+    const ovDir = new AirspaceCameraDirector({ overviewHoldS: 1, transitionS: 0.3 });
+    const aircraft = makeDemoAircraft(0);
+    for (let i = 0; i < 40; i++) {
+      const out = ovDir.step({
+        dt: 0.1,
+        mode: 0,
+        cameraMode: "overview",
+        reducedMotion: false,
+        yaw: 0,
+        aspect: 16 / 9,
+        aircraft,
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+      });
+      expect(out.phase).toBe("overview");
+    }
+
+    const rmDir = new AirspaceCameraDirector({
+      overviewHoldS: 10,
+      reducedMotionTimeScale: 1.5,
+    });
+    // At 12s (> 10s normal hold, < 15s reducedMotion hold) it must still remain in overview
+    for (let i = 0; i < 120; i++) {
+      rmDir.step({
+        dt: 0.1,
+        mode: 0,
+        cameraMode: "auto",
+        reducedMotion: true,
+        yaw: 0,
+        aspect: 16 / 9,
+        aircraft,
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+      });
+    }
+    expect(rmDir.currentPhase).toBe("overview");
+  });
+
+  it("keeps follow camera safely above terrain floor even on low-flank low-altitude aircraft", () => {
+    const lowAc: TrackedAircraft = {
+      hash: 99,
+      x: 120,
+      y: 35,
+      z: -80,
+      heading: 45,
+      pitch: -4,
+      roll: -12,
+      rssi: 0.8,
+      lifecycle: 1,
+      visualScale: 12,
+    };
+    const pose = computeFollowPose(lowAc, "low-flank", 2, false, 16 / 9, DEFAULT_DIRECTOR_CONFIG.minCamAltY);
+    expect(pose.position[1]).toBeGreaterThanOrEqual(DEFAULT_DIRECTOR_CONFIG.minCamAltY);
+  });
+
+  it("frames all 4 Sydney demo aircraft cleanly inside the overview frustum across aspect ratios", () => {
+    const aspects = [4 / 3, 16 / 9, 32 / 9];
+    const times = [0, 12, 27, 45, 68];
+    const yaws = [0, 0.9, 2.1, 3.8, 5.2];
+
+    for (const aspect of aspects) {
+      const cam = new THREE.PerspectiveCamera(46, aspect, 2, 12000);
+      for (const t of times) {
+        const aircraft = makeDemoAircraft(t);
+        for (const yaw of yaws) {
+          const pose = computeOverviewPose(yaw, aspect, aircraft, 0);
+          cam.fov = pose.fov;
+          cam.aspect = aspect;
+          cam.near = pose.near;
+          cam.position.set(...pose.position);
+          cam.lookAt(...pose.target);
+          cam.updateProjectionMatrix();
+          cam.updateMatrixWorld(true);
+
+          for (const ac of aircraft) {
+            const ndc = new THREE.Vector3(ac.x, ac.y, ac.z).project(cam);
+            expect(Math.abs(ndc.x)).toBeLessThanOrEqual(0.88);
+            expect(ndc.y).toBeGreaterThanOrEqual(-0.92);
+            expect(ndc.y).toBeLessThanOrEqual(0.82);
+            expect(ndc.z).toBeLessThan(1);
+          }
+        }
+      }
+    }
+  });
+
+  it("scales aircraft smoothly with camera distance (crisp up close, readable in overview)", () => {
+    const nearJet = distanceAwareAircraftScale(95, 0.8, 0);
+    const midJet = distanceAwareAircraftScale(650, 0.8, 0);
+    const farJet = distanceAwareAircraftScale(1800, 0.8, 0);
+    expect(nearJet).toBeLessThan(midJet);
+    expect(midJet).toBeLessThan(farJet);
+    expect(nearJet).toBeGreaterThan(10);
+    expect(farJet).toBeLessThan(28);
+    expect(smootherstep(0)).toBe(0);
+    expect(smootherstep(0.5)).toBe(0.5);
+    expect(smootherstep(1)).toBe(1);
+  });
+});

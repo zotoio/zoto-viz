@@ -248,21 +248,32 @@ export function createHostMeshBridge(
   let current: HostMeshLane | null = null;
   const laneNow = (): HostMeshLane => (current ??= sceneOf().hostMeshLane);
   let gen = 0;
+  let mountedSceneryId: string | null = null;
 
   return {
     get lane() {
       return laneNow();
     },
     async mountPack(spec) {
+      const targetLane = sceneOf().hostMeshLane;
+      // Scenery-only packs (no GLB assets, e.g. rtl-sdr-airspace) keep their live scenery,
+      // satellite tile cache, and camera director across sandbox-ready / config remounts on the same lane.
+      if (!spec?.assets?.length && spec?.id && mountedSceneryId === spec.id && targetLane === current) {
+        return true;
+      }
       const mine = ++gen;
+      mountedSceneryId = null;
       current?.clear();
-      current = sceneOf().hostMeshLane;
+      current = targetLane;
       const lane = current;
       lane.clear();
       const set = spec ? modelSetFor(spec) : "standard";
       lane.setMotionProfile?.(hostMeshMotionProfile(spec?.id, set));
       if (!spec?.assets?.length) {
-        if (spec?.id) pinPackContents(lane, spec.id, set, []);
+        if (spec?.id) {
+          pinPackContents(lane, spec.id, set, []);
+          mountedSceneryId = spec.id;
+        }
         return true;
       }
       if (!canPlace(spec.id)) return false;
