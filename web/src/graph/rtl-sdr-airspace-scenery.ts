@@ -8,6 +8,9 @@ const AIR_PER_SLOT = 4;
 const AIR_FLOATS = 8;
 const SPEC_SLOT = 5;
 const MAX_AIR = AIR_SLOTS * AIR_PER_SLOT;
+/** Matches plugins/src/rtl-sdr-airspace/frontend/airspace.ts RS_WORLD_SPAN */
+const WORLD_SPAN = 800;
+const MAX_SPEC_BINS = 64;
 
 export type SlotReader = (slot: number, index: number) => number;
 
@@ -18,9 +21,9 @@ export type RtlSdrAirspaceScenery = {
 
 function beaconMaterial(): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({
-    color: 0xa8d4ff,
-    emissive: 0x224466,
-    emissiveIntensity: 0.85,
+    color: 0xb8e4ff,
+    emissive: 0x3a6a9a,
+    emissiveIntensity: 1.35,
     metalness: 0.15,
     roughness: 0.35,
     transparent: true,
@@ -34,10 +37,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   root.name = "rtl-sdr-airspace-scenery";
   root.userData.ownLights = true;
 
-  const hemi = new THREE.HemisphereLight(0x8eb6ff, 0x0a0e14, 0.55);
-  const key = new THREE.DirectionalLight(0xcfe8ff, 1.1);
+  const hemi = new THREE.HemisphereLight(0x9ec6ff, 0x121820, 0.72);
+  const key = new THREE.DirectionalLight(0xe8f4ff, 1.45);
   key.position.set(400, 900, 500);
-  const fill = new THREE.DirectionalLight(0x3a5570, 0.45);
+  const fill = new THREE.DirectionalLight(0x4a6585, 0.62);
   fill.position.set(-600, 200, -400);
   root.add(hemi, key, fill);
 
@@ -62,6 +65,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   beacons.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   beacons.count = 0;
   beacons.frustumCulled = false;
+  beacons.setColorAt(0, new THREE.Color(0xa8d4ff));
   root.add(beacons);
 
   const trailGeo = new THREE.BufferGeometry();
@@ -72,15 +76,28 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   trails.name = "adsb-trails";
   root.add(trails);
 
-  const ridgeVerts = new Float32Array(64 * 2 * 3);
+  const ridgeVerts = new Float32Array(MAX_SPEC_BINS * 4 * 3);
+  const ridgeIdx = new Uint16Array(MAX_SPEC_BINS * 6);
+  for (let i = 0; i < MAX_SPEC_BINS; i++) {
+    const v = i * 4;
+    const t = i * 6;
+    ridgeIdx[t] = v;
+    ridgeIdx[t + 1] = v + 1;
+    ridgeIdx[t + 2] = v + 2;
+    ridgeIdx[t + 3] = v + 1;
+    ridgeIdx[t + 4] = v + 3;
+    ridgeIdx[t + 5] = v + 2;
+  }
   const ridgeGeo = new THREE.BufferGeometry();
   ridgeGeo.setAttribute("position", new THREE.BufferAttribute(ridgeVerts, 3));
+  ridgeGeo.setIndex(new THREE.BufferAttribute(ridgeIdx, 1));
   const ridgeMat = new THREE.MeshBasicMaterial({
     color: 0x66aaff,
     transparent: true,
-    opacity: 0.55,
+    opacity: 0.58,
     side: THREE.DoubleSide,
-    wireframe: false,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
   });
   const ridge = new THREE.Mesh(ridgeGeo, ridgeMat);
   ridge.name = "spectrum-ridge";
@@ -102,6 +119,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   root.add(pillars);
 
   const m = new THREE.Matrix4();
+  const pos = new THREE.Vector3();
+  const scale = new THREE.Vector3();
+  const quat = new THREE.Quaternion();
   const c = new THREE.Color();
   const trailHistory = new Float32Array(MAX_AIR * 3);
   let modeSpectrum = false;
@@ -115,21 +135,29 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     pillars.visible = !modeSpectrum;
 
     if (modeSpectrum) {
-      const n = Math.min(63, Math.max(0, Math.floor(read(SPEC_SLOT, 0))));
-      let bi = 0;
+      const n = Math.min(MAX_SPEC_BINS, Math.max(0, Math.floor(read(SPEC_SLOT, 0))));
       const span = 1200;
+      const depth = -420;
       for (let i = 0; i < n; i++) {
         const p = read(SPEC_SLOT, i + 1);
-        const x = (i / Math.max(1, n - 1)) * span - span / 2;
-        const y = p * 180 + 4;
-        ridgeVerts[bi++] = x;
-        ridgeVerts[bi++] = y;
-        ridgeVerts[bi++] = -400;
-        ridgeVerts[bi++] = x;
-        ridgeVerts[bi++] = 0;
-        ridgeVerts[bi++] = -400;
+        const x0 = (i / Math.max(1, n - 1)) * span - span / 2;
+        const x1 = ((i + 1) / Math.max(1, n - 1)) * span - span / 2;
+        const yTop = p * 200 + 6;
+        const vi = i * 12;
+        ridgeVerts[vi] = x0;
+        ridgeVerts[vi + 1] = 0;
+        ridgeVerts[vi + 2] = depth;
+        ridgeVerts[vi + 3] = x0;
+        ridgeVerts[vi + 4] = yTop;
+        ridgeVerts[vi + 5] = depth;
+        ridgeVerts[vi + 6] = x1;
+        ridgeVerts[vi + 7] = 0;
+        ridgeVerts[vi + 8] = depth;
+        ridgeVerts[vi + 9] = x1;
+        ridgeVerts[vi + 10] = yTop;
+        ridgeVerts[vi + 11] = depth;
       }
-      ridgeGeo.setDrawRange(0, n * 2);
+      ridgeGeo.setDrawRange(0, n * 6);
       ridgeGeo.attributes.position!.needsUpdate = true;
       return;
     }
@@ -140,21 +168,24 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       for (let j = 0; j < AIR_PER_SLOT; j++) {
         const slot = AIR_SLOT0 + s;
         const base = j * AIR_FLOATS;
-        const x = read(slot, base) * 800;
-        const y = read(slot, base + 1) * 800 + 4;
-        const z = read(slot, base + 2) * 800;
+        const x = read(slot, base) * WORLD_SPAN;
+        const y = read(slot, base + 1) * WORLD_SPAN + 8;
+        const z = read(slot, base + 2) * WORLD_SPAN;
         const rssi = read(slot, base + 3);
-        if (Math.abs(x) + Math.abs(z) < 0.5 && rssi < 0.02) continue;
+        if (Math.abs(x) + Math.abs(z) < 2 && rssi < 0.02) continue;
 
-        m.makeTranslation(x, y, z);
-        const scale = 3 + rssi * 8;
-        m.scale(new THREE.Vector3(scale, scale, scale));
+        const beaconScale = 4 + rssi * 10;
+        pos.set(x, y, z);
+        scale.set(beaconScale, beaconScale, beaconScale);
+        m.compose(pos, quat, scale);
         beacons.setMatrixAt(count, m);
         c.setRGB(read(slot, base + 5), read(slot, base + 6), read(slot, base + 7));
         beacons.setColorAt(count, c);
 
-        m.makeTranslation(x, y * 0.02, z);
-        m.scale(new THREE.Vector3(1 + rssi * 0.5, 1 + rssi * 0.5, 1));
+        const pillarR = 1.1 + rssi * 0.65;
+        pos.set(x, 2, z);
+        scale.set(pillarR, pillarR, pillarR);
+        m.compose(pos, quat, scale);
         pillars.setMatrixAt(count, m);
 
         const th = count * 3;
