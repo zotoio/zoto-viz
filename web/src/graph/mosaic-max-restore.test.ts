@@ -21,7 +21,7 @@ describe("mosaic maximize restore", () => {
     const sceneEl = document.createElement("div");
     Object.defineProperty(sceneEl, "clientWidth", { value: 400, configurable: true });
     Object.defineProperty(sceneEl, "clientHeight", { value: 300, configurable: true });
-    const main = new NetScene(sceneEl, { software: true });
+    const main = new NetScene(sceneEl);
     main.retargetPanel(ids[0]);
     const mosaic = new Mosaic({
       wall,

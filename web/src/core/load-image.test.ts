@@ -86,19 +86,23 @@ describe("loadHtmlImage", () => {
 
   it("skips _try cache-bust when retryOnError is false", async () => {
     let n = 0;
+    let src = "";
     const el = {
       complete: false,
       naturalWidth: 0,
       decoding: "auto",
       getAttribute: () => null,
-      src: "",
-      onload: null as (() => void) | null,
-      onerror: null as (() => void) | null,
-      async decode() {},
+      get src() {
+        return src;
+      },
       set src(v: string) {
+        src = v;
         n += 1;
         queueMicrotask(() => el.onerror?.());
       },
+      onload: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+      async decode() {},
     };
     await expect(
       loadHtmlImage(el as unknown as HTMLImageElement, "/api/sources/image?url=x", {
