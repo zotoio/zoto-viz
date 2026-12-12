@@ -154,6 +154,42 @@ def test_collector_logs_dongle_before_readsb_claim(tmp_path: Path, monkeypatch: 
     mod.stop(host)
 
 
+def test_build_payload_includes_weather(core) -> None:
+    out = core.build_payload(mode="adsb", live=False, simulated=True, aircraft=[])
+    assert "weather" in out
+    w = out["weather"]
+    assert isinstance(w, dict)
+    assert "weatherCode" in w
+    assert "solarElevationDeg" in w
+
+
+def test_weather_fallback_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    wpath = ROOT / "plugins" / "src" / "rtl-sdr-airspace" / "datasource" / "weather.py"
+    spec = importlib.util.spec_from_file_location("rtl_weather_test", wpath)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def boom(*_a, **_k):
+        raise OSError("offline")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
+    cache = mod._weather_cache_path(-12.3456, 178.9012)
+    cache.unlink(missing_ok=True)
+    w = mod.fetch_weather(-12.3456, 178.9012)
+    assert w["source"] == "fallback"
+    assert "weatherCode" in w
+
+
+def test_procedural_tile_png(core) -> None:
+    from service import rtlsdr_earth
+
+    data = rtlsdr_earth.procedural_tile_png("imagery", 12, 3456, 1580)
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert len(data) > 500
+
+
 def test_mutual_exclusion_adsb_then_spectrum(core, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(core, "dongle_available", lambda: False)
     svc = core.RtlSdrService()

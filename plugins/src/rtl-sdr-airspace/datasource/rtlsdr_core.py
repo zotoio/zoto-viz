@@ -7,6 +7,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -16,6 +17,25 @@ from typing import Any, Literal
 from service import paths
 
 FeedMode = Literal["adsb", "spectrum_fm", "spectrum_ism"]
+
+_WEATHER: Any = None
+
+
+def _weather_mod() -> Any:
+    global _WEATHER
+    if _WEATHER is not None:
+        return _WEATHER
+    import importlib.util
+
+    wpath = Path(__file__).with_name("weather.py")
+    spec = importlib.util.spec_from_file_location("rtl_sdr_airspace_weather", wpath)
+    if spec is None or spec.loader is None:
+        raise ImportError(wpath)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    _WEATHER = mod
+    return mod
 SpectrumBand = Literal["fm", "ism915"]
 
 # Andrew's Sydney studio — centre of the demo airspace (approx.).
@@ -282,9 +302,16 @@ def build_payload(
     spectrum: list[float] | None = None,
     band: SpectrumBand | None = None,
     stats: dict[str, Any] | None = None,
+    weather: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ac = _serialise_aircraft(aircraft or [])
     spec = list(spectrum or [])
+    wmod = _weather_mod()
+    if weather is None:
+        try:
+            weather = wmod.fetch_weather(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON)
+        except Exception:
+            weather = wmod.fallback_weather(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON)
     return {
         "mode": "adsb" if mode == "adsb" else "spectrum",
         "feed": mode,
@@ -292,6 +319,7 @@ def build_payload(
         "simulated": simulated,
         "band": band,
         "receiver": {"lat": DEFAULT_RECEIVER_LAT, "lon": DEFAULT_RECEIVER_LON},
+        "weather": wmod.serialise_weather(weather),
         "aircraft": ac,
         "spectrum": spec,
         "stats": stats or {},

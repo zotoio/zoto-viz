@@ -1,6 +1,10 @@
 import type { VizDataFrame, VizRtlSdrFeed } from "../../../sdk/viz-contract";
+import { llToLocal, RS_HORIZ_METRES, RS_VERT_SCENE_METRES, RS_WORLD_SPAN } from "plugins/sdk/rtl-sdr-airspace-geo";
 import { mapCallsignToLivery, trackHash01, vertRateNorm } from "plugins/sdk/rtl-sdr-airspace-livery";
+import { normaliseWeather, packWeatherMeta } from "plugins/sdk/rtl-sdr-airspace-weather-meta";
 import { aircraftColour, harmonyHues, spectrumColour, type HarmonyTemplate } from "./munsell";
+
+export { RS_HORIZ_METRES, RS_WORLD_SPAN } from "plugins/sdk/rtl-sdr-airspace-geo";
 
 export const RS_SLOT_META = 0;
 export const RS_AIR_SLOT0 = 1;
@@ -10,13 +14,6 @@ export const RS_AIR_PER_SLOT = 4;
 export const RS_AIR_FLOATS = 16;
 export const RS_MAX_AIR = RS_AIR_SLOTS * RS_AIR_PER_SLOT;
 export const RS_SPEC_SLOT = 5;
-
-/** Horizontal metres from receiver → slot float (scenery multiplies by {@link RS_WORLD_SPAN}). */
-export const RS_HORIZ_METRES = 50_000;
-/** Vertical scene metres (alt mapping) → slot float. */
-export const RS_VERT_SCENE_METRES = 2_500;
-/** Host scenery maps slot floats to world units on this span. */
-export const RS_WORLD_SPAN = 800;
 
 export type TrackState = {
   icao: string;
@@ -54,15 +51,6 @@ export function parseAirspaceOptions(cfg: Record<string, string> | undefined): A
 }
 
 const tracks = new Map<string, TrackState>();
-
-function llToLocal(lat: number, lon: number, origin: { lat: number; lon: number }): [number, number, number] {
-  const mPerDegLat = 111_320;
-  const mPerDegLon = mPerDegLat * Math.cos((origin.lat * Math.PI) / 180);
-  const x = (lon - origin.lon) * mPerDegLon;
-  const z = -(lat - origin.lat) * mPerDegLat;
-  const y = 0;
-  return [x, y, z];
-}
 
 function ease(current: number, target: number, dt: number, tau: number): number {
   const a = 1 - Math.exp(-dt / Math.max(0.001, tau));
@@ -140,6 +128,8 @@ export function packAirspaceSlots(
   meta[8] = frame.audio;
   meta[9] = harmonyHues(opts.harmony)[0]! / 100;
   meta[10] = clock;
+  const recv = feed?.receiver ?? { lat: -33.874, lon: 151.206 };
+  packWeatherMeta(meta, normaliseWeather(feed, clock), recv);
 
   let ai = 0;
   for (const st of list) {

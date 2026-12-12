@@ -319,6 +319,26 @@ export function parseRtlSdrFeed(raw: unknown): VizRtlSdrFeed | undefined {
   const spectrum: number[] = Array.isArray(specRaw)
     ? specRaw.map((v) => clamp01(typeof v === "number" ? v : Number(v))).filter((v) => Number.isFinite(v))
     : [];
+  const wRaw = row.weather;
+  let weather: VizRtlSdrFeed["weather"];
+  if (wRaw && typeof wRaw === "object" && !Array.isArray(wRaw)) {
+    const w = wRaw as Record<string, unknown>;
+    const num = (k: string, d = 0) => {
+      const v = w[k];
+      const n = typeof v === "number" ? v : Number(v);
+      return Number.isFinite(n) ? n : d;
+    };
+    weather = {
+      weatherCode: Math.round(num("weatherCode")),
+      cloudCover: num("cloudCover"),
+      isDay: w.isDay === true || w.isDay === 1,
+      precipMm: num("precipMm"),
+      visibilityM: num("visibilityM", 20_000),
+      windSpeedKmh: num("windSpeedKmh"),
+      solarElevationDeg: num("solarElevationDeg"),
+      description: typeof w.description === "string" ? w.description : "",
+    };
+  }
   return {
     mode,
     feed: typeof row.feed === "string" ? row.feed : undefined,
@@ -326,6 +346,7 @@ export function parseRtlSdrFeed(raw: unknown): VizRtlSdrFeed | undefined {
     simulated: row.simulated === true,
     band: row.band === "fm" || row.band === "ism915" ? row.band : undefined,
     receiver: { lat, lon },
+    weather,
     aircraft: parseSlice(row.aircraft, parseRtlSdrAircraft),
     spectrum,
     stats: row.stats && typeof row.stats === "object" && !Array.isArray(row.stats)
