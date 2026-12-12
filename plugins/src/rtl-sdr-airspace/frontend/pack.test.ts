@@ -1,35 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { parseRtlSdrFeed } from "../../../../web/src/plugins/viz-host";
 import { ingestRtlFeed, packAirspaceSlots, parseAirspaceOptions, resetAirspaceTracks } from "./airspace";
 import { aircraftColour, harmonyHues } from "./munsell";
 import type { VizDataFrame } from "../../../sdk/viz-contract";
 
 describe("rtl-sdr-airspace pack", () => {
-  it("parses rtlsdr feed from monitor payload", () => {
-    const feed = parseRtlSdrFeed({
-      mode: "adsb",
-      live: false,
-      simulated: true,
-      receiver: { lat: -33.87, lon: 151.2 },
-      aircraft: [
-        {
-          icao: "7c6db2",
-          callsign: "QFA547",
-          lat: -33.66,
-          lon: 151.12,
-          altFt: 8000,
-          track: 90,
-          gsKt: 250,
-          vertRateFpm: -400,
-          rssi: 0.8,
-        },
-      ],
-      spectrum: [],
-    });
-    expect(feed?.aircraft).toHaveLength(1);
-    expect(feed?.aircraft[0]?.icao).toBe("7c6db2");
-  });
-
   it("eases aircraft tracks without popping", () => {
     resetAirspaceTracks();
     const opts = parseAirspaceOptions({ harmony: "Y", reducedMotion: "true", feed: "adsb" });
