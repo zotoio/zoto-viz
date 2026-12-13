@@ -1368,6 +1368,55 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(Math.abs(v60 - v144)).toBeLessThan(1e-3);
   });
 
+  it("preserves attitude spring velocity so heading converges frame-rate independently", () => {
+    // Isolated spring with carried velocity (the track path must do the same).
+    const omega = 3.2;
+    const target = 90;
+    let x60 = 0;
+    let v60 = 0;
+    let x144 = 0;
+    let v144 = 0;
+    const wall = 1.0;
+    for (let i = 0; i < 60; i++) {
+      [x60, v60] = criticalSpringStep(x60, v60, target, omega, wall / 60);
+    }
+    for (let i = 0; i < 144; i++) {
+      [x144, v144] = criticalSpringStep(x144, v144, target, omega, wall / 144);
+    }
+    expect(x60).toBeGreaterThan(40); // must not stall near ~7° (zero-velocity restart bug)
+    expect(Math.abs(x60 - x144)).toBeLessThan(0.05);
+
+    // Restarting from v=0 every frame (the P1 bug) stalls far behind:
+    let xBug = 0;
+    for (let i = 0; i < 60; i++) {
+      [xBug] = criticalSpringStep(xBug, 0, target, omega, wall / 60);
+    }
+    expect(x60).toBeGreaterThan(xBug + 20);
+
+    // Track state exposes headingVel and updates it across frames.
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 100, z: 0, heading: 0, gsKt: 400, vertRateFpm: 0, lifecycle: 1 },
+      50_000,
+      { targetDelayS: 2 },
+    );
+    expect(track.headingVel).toBe(0);
+    ingestContinuousSample(
+      track,
+      { t: 0.5, x: 8, y: 100, z: 0, heading: 45, gsKt: 400, vertRateFpm: 0, lifecycle: 1 },
+      50_000,
+    );
+    stepContinuousTrack(track, 0.5, 1 / 60, false, { targetDelayS: 2 });
+    expect(Number.isFinite(track.headingVel)).toBe(true);
+    expect(Number.isFinite(track.pitchVel)).toBe(true);
+    expect(Number.isFinite(track.rollVel)).toBe(true);
+  });
+
+  it("vertRateFpmToWorldVy scales with radar span", () => {
+    const at50 = vertRateFpmToWorldVy(1800, 50_000);
+    const at100 = vertRateFpmToWorldVy(1800, 100_000);
+    expect(at100).toBeCloseTo(at50 * 0.5, 6);
+  });
+
   it("blends stale / jumped updates through the residual spring without popping", () => {
     const horizMetres = 50_000;
     const gsKt = 300;

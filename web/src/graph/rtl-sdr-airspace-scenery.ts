@@ -392,12 +392,14 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     lastCamPos = [camPos[0], camPos[1], camPos[2]];
     camVec.set(camPos[0], camPos[1], camPos[2]);
     const dayScale = 0.58 + 0.42 * lastSkyBright;
+    const scaleHorizMetres = Math.max(25_000, Math.min(180_000, lastRangeKm * 1000));
 
     let activeRibbonCount = 0;
     for (const rs of renderedSlots) {
       const dist = Math.hypot(rs.x - camPos[0], rs.y - camPos[1], rs.z - camPos[2]);
       const targetScale = distanceAwareAircraftScale(dist, rs.rssi, rs.airframe, {
         aircraftType: rs.aircraftType || undefined,
+        horizMetres: scaleHorizMetres,
       });
       const prevS = displayScale[rs.index] ?? 0;
       // dt===0 is the cameraPose refine pass: keep prior scale (never snap to a new target).
@@ -860,7 +862,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
               Math.hypot(pose.x - lastCamPos[0], worldY - lastCamPos[1], pose.z - lastCamPos[2]),
               row.rssi,
               row.airframe,
-              { aircraftType: row.aircraftType },
+              { aircraftType: row.aircraftType, horizMetres },
             );
       // Camera-independent world-space trail anchor so zooming between Overview and Follow
       // never shifts or kinks the recorded 3D contrail spine.

@@ -194,6 +194,12 @@ export type ContinuousTrackState = {
   horizMetres: number;
   /** Low-pass filtered rendered yaw rate (deg/s) driving bank angle. */
   yawRateDegPerS: number;
+  /** Critically-damped heading spring velocity (deg/s), preserved across frames. */
+  headingVel: number;
+  /** Critically-damped pitch spring velocity (deg/s). */
+  pitchVel: number;
+  /** Critically-damped roll spring velocity (deg/s). */
+  rollVel: number;
 };
 
 /** Legacy helper default for {@link sampleDelayedPose}. */
@@ -462,7 +468,7 @@ function buildBufferedSample(
     : normalizeHeadingDeg(Number.isFinite(sample.heading) ? sample.heading : 0);
   const speedWorld = gsKtToWorldSpeed(gsKt, horizMetres);
   const [ux, uz] = headingToUnitXZ(heading);
-  const vy = vertRateFpmToWorldVy(vertRateFpm);
+  const vy = vertRateFpmToWorldVy(vertRateFpm, horizMetres);
   return {
     t: sample.t,
     x: sample.x,
@@ -568,6 +574,9 @@ export function createContinuousTrack(
     recentDisplaceZ0: first.z,
     horizMetres,
     yawRateDegPerS: 0,
+    headingVel: 0,
+    pitchVel: 0,
+    rollVel: 0,
   };
   const seedS = Math.max(0, Number.isFinite(opts?.seedHistoryS) ? Number(opts!.seedHistoryS) : 0);
   if (seedS > 0.5) {
@@ -659,6 +668,9 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
     tr.residualVX = 0;
     tr.residualVY = 0;
     tr.residualVZ = 0;
+    tr.headingVel = 0;
+    tr.pitchVel = 0;
+    tr.rollVel = 0;
     return;
   }
   const [s0, s1] = findBracket(buf, tr.playoutT);
@@ -688,6 +700,9 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
   tr.pitch = pitchFromPhysical(pose.vertRateFpm, pose.gsKt);
   tr.roll = 0;
   tr.yawRateDegPerS = 0;
+  tr.headingVel = 0;
+  tr.pitchVel = 0;
+  tr.rollVel = 0;
   tr.lastBaseX = pose.x;
   tr.lastBaseY = pose.y;
   tr.lastBaseZ = pose.z;
@@ -1451,24 +1466,23 @@ export function stepContinuousTrack(
   tr.gsKt = base.gsKt;
   tr.vertRateFpm = base.vertRateFpm;
 
-  // Smooth attitude with critically-damped springs (heading / pitch) + filtered yaw→bank.
+  // Smooth attitude with critically-damped springs; preserve spring velocities across frames
+  // so convergence is frame-rate independent (Codex P1).
   const headingOld = tr.heading;
   if (freezeNow) {
     tr.heading = tr.frozenHeading;
+    tr.headingVel = 0;
     tr.turnRateDegPerS = 0;
     tr.yawRateDegPerS = dampEase(tr.yawRateDegPerS, 0, safeDt, YAW_RATE_FILTER_TAU_S);
   } else {
     const hUnwrapped = unwrapHeadingDeg(tr.heading, base.heading);
-    // Represent heading as a 1-D spring on the unwrapped branch (yaw slerp equivalent for scalars).
     const hOmega =
-      Math.hypot(base.vx, base.vz) > gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT)
+      Math.hypot(base.vx, base.vz) > gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT, tr.horizMetres)
         ? HEADING_SPRING_OMEGA
         : HEADING_SPRING_OMEGA * 0.55;
-    // Instantaneous heading rate as spring velocity proxy (deg/s).
-    const hVel =
-      safeDt > 1e-6 ? shortestHeadingDeltaDeg(tr.heading - headingOld) / safeDt : 0;
-    const [nh] = criticalSpringStep(tr.heading, hVel, hUnwrapped, hOmega, safeDt);
+    const [nh, nhv] = criticalSpringStep(tr.heading, tr.headingVel, hUnwrapped, hOmega, safeDt);
     tr.heading = normalizeHeadingDeg(nh);
+    tr.headingVel = nhv;
     tr.frozenHeading = tr.heading;
     const yawInstant =
       safeDt > 1e-6 ? shortestHeadingDeltaDeg(tr.heading - headingOld) / safeDt : 0;
@@ -1482,10 +1496,24 @@ export function stepContinuousTrack(
       : Math.max(-MAX_BANK_DEG, Math.min(MAX_BANK_DEG, tr.yawRateDegPerS * BANK_PER_YAW_RATE));
 
   {
-    const [np] = criticalSpringStep(tr.pitch, 0, targetPitch, ATTITUDE_SPRING_OMEGA, safeDt);
-    const [nr] = criticalSpringStep(tr.roll, 0, targetRoll, ATTITUDE_SPRING_OMEGA * 0.9, safeDt);
+    const [np, npv] = criticalSpringStep(
+      tr.pitch,
+      tr.pitchVel,
+      targetPitch,
+      ATTITUDE_SPRING_OMEGA,
+      safeDt,
+    );
+    const [nr, nrv] = criticalSpringStep(
+      tr.roll,
+      tr.rollVel,
+      targetRoll,
+      ATTITUDE_SPRING_OMEGA * 0.9,
+      safeDt,
+    );
     tr.pitch = np;
+    tr.pitchVel = npv;
     tr.roll = nr;
+    tr.rollVel = nrv;
   }
   tr.lifecycle = dampEase(tr.lifecycle, tr.targetLifecycle, safeDt, 0.45);
   tr.lastUpdateT = nowT;
