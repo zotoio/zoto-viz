@@ -643,17 +643,11 @@ export function ingestContinuousSample(
   const arrivalElapsed = sample.t - prev.t;
   const seenPos =
     sample.seenPos != null && Number.isFinite(sample.seenPos) ? Number(sample.seenPos) : null;
-  const seenUnchanged =
-    seenPos != null && tr.lastSeenPos != null && Math.abs(seenPos - tr.lastSeenPos) < 1e-3;
-
-  // Metre-scale dead-band (~4.5 m) and/or unchanged seenPos: heading-only jitter must not
-  // inject zero-displacement Hermite knots (stall/surge on airborne traffic).
-  if (posDelta < POSITION_DEDUP_WU || seenUnchanged) {
+  // `seenPos` is age-since-fix (seconds), not a fix id — equal ages on distinct coordinates
+  // are legitimate. Only skip when the position itself is inside the metre-scale dead-band.
+  if (posDelta < POSITION_DEDUP_WU) {
     // Still refresh lifecycle / ground / last-seen metadata without advancing the buffer.
     if (seenPos != null) tr.lastSeenPos = seenPos;
-    if (hasValidHeading(sample.heading) && !shouldFreezeMotion(tr, sample.gsKt, 0)) {
-      // Confident track while essentially stationary still updates frozen heading only when moving.
-    }
     return false;
   }
   if (arrivalElapsed <= 1e-3) {
@@ -937,6 +931,9 @@ function evalHermiteInterval(
  * Centered zero-phase Gaussian low-pass over irregular buffer timestamps around `playoutT`.
  * Mathematically equivalent to a symmetric FIR / FFT low-pass without uniform-grid Gibbs ringing.
  * Returns smoothed (x,y,z) and velocity from the kernel-weighted local linear trend.
+ *
+ * Kernel weight reaches exactly 0 at `|dt| = halfWindow` via a Hann taper so samples entering
+ * or leaving the window cannot discontinuity-spike the normalised position.
  */
 export function evalZeroPhaseTrajectory(
   buf: readonly BufferedTelemetrySample[],
@@ -971,8 +968,11 @@ export function evalZeroPhaseTrajectory(
 
   for (const s of buf) {
     const dt = s.t - playoutT;
-    if (Math.abs(dt) > hw * 1.35) continue;
-    const w = Math.exp(-dt * dt * inv2s2);
+    const adt = Math.abs(dt);
+    if (!(adt < hw)) continue;
+    // Hann taper → continuous 0 at the cutoff (avoids sparse-feed entry/exit spikes).
+    const taper = 0.5 * (1 + Math.cos((Math.PI * adt) / hw));
+    const w = Math.exp(-dt * dt * inv2s2) * taper;
     if (!(w > 1e-8)) continue;
     wSum += w;
     x += w * s.x;
@@ -1183,6 +1183,18 @@ export function stepContinuousTrack(
           sx = base.x;
           sy = base.y;
           sz = base.z;
+        }
+      }
+      // Rate-limit zero-phase contribution so a newly ingested knot cannot discontinuity-spike
+      // the rendered pose (Hann taper covers playoutT continuity; this covers buffer-set changes).
+      if (tr.hasLastBase && safeDt > 0) {
+        const maxStep = Math.max(0.04, Math.max(spd, gsKtToWorldSpeed(base.gsKt)) * safeDt * 1.65);
+        const jump = Math.hypot(sx - tr.x, sy - tr.y, sz - tr.z);
+        if (jump > maxStep) {
+          const k = maxStep / jump;
+          sx = tr.x + (sx - tr.x) * k;
+          sy = tr.y + (sy - tr.y) * k;
+          sz = tr.z + (sz - tr.z) * k;
         }
       }
       base = {

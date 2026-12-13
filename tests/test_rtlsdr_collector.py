@@ -112,18 +112,27 @@ def test_filter_stale_aircraft_positions(core) -> None:
     assert len(out1) == 1
     assert "aa11" in last
 
-    # Unchanged seenPos / near-identical latlon must not advance.
+    # Near-identical lat/lon must not advance (regardless of seenPos age).
     dup = [
         {"icao": "aa11", "lat": -33.87 + 1e-7, "lon": 151.20, "seenPos": 0.5, "altFt": 8000, "gsKt": 300},
     ]
     out2 = core.filter_stale_aircraft_positions(dup, last)
     assert abs(out2[0]["lat"] - (-33.87)) < 1e-9
 
+    # Equal seenPos age on a DISTINCT position is a legitimate fresh fix — must advance.
+    # (seenPos is age-since-fix, not a fix identifier.)
+    same_age_moved = [
+        {"icao": "aa11", "lat": -33.875, "lon": 151.205, "seenPos": 0.5, "altFt": 8050, "gsKt": 302},
+    ]
+    out_age = core.filter_stale_aircraft_positions(same_age_moved, last)
+    assert abs(out_age[0]["lat"] - (-33.875)) < 1e-9
+    assert last["aa11"][0] == -33.875
+
     stale = [
         {"icao": "aa11", "lat": -33.88, "lon": 151.21, "seenPos": 22.0, "altFt": 8000, "gsKt": 300},
     ]
     out3 = core.filter_stale_aircraft_positions(stale, last)
-    assert abs(out3[0]["lat"] - (-33.87)) < 1e-9
+    assert abs(out3[0]["lat"] - (-33.875)) < 1e-9
 
     moved = [
         {"icao": "aa11", "lat": -33.90, "lon": 151.25, "seenPos": 0.3, "altFt": 8100, "gsKt": 305},

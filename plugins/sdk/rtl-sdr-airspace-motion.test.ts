@@ -4,6 +4,7 @@ import {
   clampPlayoutBufferS,
   createContinuousTrack,
   DEFAULT_PLAYOUT_BUFFER_S,
+  evalZeroPhaseTrajectory,
   getTrackTelemetry,
   gsKtToWorldSpeed,
   ingestContinuousSample,
@@ -986,6 +987,155 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(tel.targetDelayMs).toBeGreaterThan(30_000);
     expect(tel.targetDelayMs).toBeLessThanOrEqual(MAX_PLAYOUT_DELAY_S * 1000 + 50);
     expect(tel.bufferSpanMs).toBeGreaterThan(28_000);
+  });
+
+  it("accepts distinct positions that share the same seenPos age", () => {
+    const horizMetres = 50_000;
+    const vWorld = gsKtToWorldSpeed(400, horizMetres);
+    const track = createContinuousTrack(
+      {
+        t: 0,
+        x: 0,
+        y: 160,
+        z: 0,
+        heading: 90,
+        gsKt: 400,
+        vertRateFpm: 0,
+        lifecycle: 1,
+        seenPos: 0.2,
+      },
+      horizMetres,
+      { targetDelayS: 12 },
+    );
+    // Fresh fix with the same age-since-fix but a real displacement — must ingest.
+    const accepted = ingestContinuousSample(
+      track,
+      {
+        t: 3.2,
+        x: vWorld * 3.2,
+        y: 160,
+        z: 0,
+        heading: 90,
+        gsKt: 400,
+        vertRateFpm: 0,
+        lifecycle: 1,
+        seenPos: 0.2,
+      },
+      horizMetres,
+    );
+    expect(accepted).toBe(true);
+    expect(track.buffer.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("zero-phase kernel reaches 0 at the window edge (no discontinuous sample entry)", () => {
+    const hw = 3.5;
+    // Two samples straddling the half-window; moving playoutT so the outer sample
+    // crosses the cutoff must not discontinuity-jump the smoothed position.
+    const buf = [
+      {
+        t: 0,
+        x: 0,
+        y: 100,
+        z: 0,
+        heading: 90,
+        gsKt: 420,
+        vertRateFpm: 0,
+        speedWorld: 3.5,
+        vx: 3.5,
+        vy: 0,
+        vz: 0,
+        lifecycle: 1,
+      },
+      {
+        t: 3.5,
+        x: 12.25,
+        y: 100,
+        z: 0,
+        heading: 90,
+        gsKt: 420,
+        vertRateFpm: 0,
+        speedWorld: 3.5,
+        vx: 3.5,
+        vy: 0,
+        vz: 0,
+        lifecycle: 1,
+      },
+      {
+        t: 7.0,
+        x: 24.5,
+        y: 100,
+        z: 0,
+        heading: 90,
+        gsKt: 420,
+        vertRateFpm: 0,
+        speedWorld: 3.5,
+        vx: 3.5,
+        vy: 0,
+        vz: 0,
+        lifecycle: 1,
+      },
+    ];
+    let prevX: number | null = null;
+    let maxDx = 0;
+    for (let i = 0; i <= 200; i++) {
+      const t = 1.5 + (i / 200) * 4.0;
+      const smooth = evalZeroPhaseTrajectory(buf, t, hw);
+      expect(smooth).not.toBeNull();
+      if (prevX != null) {
+        maxDx = Math.max(maxDx, Math.abs(smooth!.x - prevX));
+      }
+      prevX = smooth!.x;
+    }
+    // Continuous taper: no single-step jump from sample enter/exit (dt ≈ 0.02s).
+    expect(maxDx).toBeLessThan(0.22);
+  });
+
+  it("sparse 3.5s cruise stays near airspeed after fill (no kernel-edge surge)", () => {
+    const horizMetres = 50_000;
+    const gsKt = 420;
+    const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 200, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 30, seedHistoryS: 30 },
+    );
+    const dt = 1 / 60;
+    let nextPoll = 3.5;
+    let prevX = track.x;
+    const speeds: number[] = [];
+    for (let f = 1; f <= 3600; f++) {
+      const simT = f * dt;
+      if (simT >= nextPoll) {
+        ingestContinuousSample(
+          track,
+          {
+            t: nextPoll,
+            x: vWorld * nextPoll,
+            y: 200,
+            z: 0,
+            heading: 90,
+            gsKt,
+            vertRateFpm: 0,
+            lifecycle: 1,
+            seenPos: 0.2,
+          },
+          horizMetres,
+        );
+        nextPoll += 3.5;
+      }
+      const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
+      if (f > 900 && pose.playoutMode === "interpolating") {
+        speeds.push(Math.abs(pose.x - prevX) / dt);
+      }
+      prevX = pose.x;
+    }
+    expect(speeds.length).toBeGreaterThan(100);
+    const mean = speeds.reduce((s, v) => s + v, 0) / speeds.length;
+    const peak = Math.max(...speeds);
+    expect(mean).toBeGreaterThan(vWorld * 0.7);
+    expect(mean).toBeLessThan(vWorld * 1.3);
+    // Pre-taper spikes were ~3.5× cruise (~12 wu/s); keep peaks well below that band.
+    expect(peak).toBeLessThan(vWorld * 2.5);
   });
 
   it("demo/sim seeded startup has no 27–73 wu/s initial speed jump", () => {

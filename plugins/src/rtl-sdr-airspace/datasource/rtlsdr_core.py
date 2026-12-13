@@ -266,12 +266,9 @@ def filter_stale_aircraft_positions(
             dlat = abs(lat - prev[0])
             dlon = abs(lon - prev[1])
             same_pos = dlat < _POS_DEDUP_DEG and dlon < _POS_DEDUP_DEG
-            same_seen = (
-                seen_f is not None
-                and prev[2] is not None
-                and abs(seen_f - prev[2]) < 1e-3
-            )
-            if same_pos or same_seen:
+            # `seenPos` is age-since-fix (seconds), NOT a fix id — equal ages on distinct
+            # coordinates are legitimate fresh reports. Only hold when position is unchanged.
+            if same_pos:
                 held = dict(row)
                 held["lat"], held["lon"] = prev[0], prev[1]
                 if prev[2] is not None:
