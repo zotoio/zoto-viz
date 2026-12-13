@@ -569,18 +569,18 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     if (feed?.receiver && Number.isFinite(feed.receiver.lat) && Number.isFinite(feed.receiver.lon)) {
       const lat = feed.receiver.lat;
       const lon = feed.receiver.lon;
-      // Live feed origin is authoritative — drop a stale boot pin that disagrees so
-      // terrain / HUD coords move on the first location switch (not after a remount).
-      if (!pinnedOrigin || coordsNear(lat, lon, pinnedOrigin.lat, pinnedOrigin.lon)) {
-        pinnedOrigin = null;
-      } else {
-        pinnedOrigin = null;
-      }
-      lastReceiverLat = lat;
-      lastReceiverLon = lon;
+      // Same rule as resolveSceneryReceiver: hold a non-Sydney boot pin while the
+      // feed still paints the idle Sydney seed. Only follow the feed when it has
+      // caught up or moved to a real different city.
+      const resolved = resolveSceneryReceiver(lat, lon, pinnedOrigin);
+      pinnedOrigin = resolved.pinned;
+      lastReceiverLat = resolved.lat;
+      lastReceiverLon = resolved.lon;
       locationHudReady = true;
       locationGateOpen = true;
-      if (feed.locationName || feed.locationTitle) {
+      const feedIsIdleSydney = coordsNear(lat, lon, AIRSPACE_IDLE_RECEIVER.lat, AIRSPACE_IDLE_RECEIVER.lon);
+      const followingPin = Boolean(resolved.pinned);
+      if ((feed.locationName || feed.locationTitle) && !(followingPin && feedIsIdleSydney)) {
         bootPlace = {
           name: feed.locationName || bootPlace?.name || "",
           title: feed.locationTitle || bootPlace?.title || "",

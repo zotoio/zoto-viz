@@ -60,6 +60,15 @@ describe("rtl-sdr-airspace scenery", () => {
     expect(moved.lon).toBeCloseTo(103.9915, 4);
   });
 
+  it("preserves a non-Sydney boot pin when the live feed is still idle Sydney", () => {
+    // setLiveFeed uses the same helper — an early Sydney collector payload must not
+    // yank terrain back to Sydney after GET /location pinned San Francisco.
+    const pin = { lat: 37.7749, lon: -122.4194 };
+    const held = resolveSceneryReceiver(-33.874, 151.206, pin);
+    expect(held.pinned).toEqual(pin);
+    expect(held.lat).toBeCloseTo(37.7749, 4);
+  });
+
   it("retains distinct sweeps, clearing history on band or source changes", () => {
     const history = new SweepHistory();
     let stamp = 0;
