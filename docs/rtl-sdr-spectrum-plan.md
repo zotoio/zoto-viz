@@ -23,3 +23,17 @@ Use the matching web build and plugin together: the pack supplies the sweep data
 For live measurements, connect an RTL-SDR with a suitable antenna, make `rtl_power` available on the monitor's `PATH`, start the monitor with `ZOTO_VIZ_PLUGIN_SERVICE=1`, and review and approve the plugin. The same dongle switches between `readsb` and spectrum sweeps. Virtual ADS-B locations do not move the physical receiver. Keep `ZOTO_VIZ_RTLSDR_FEED` unset to let the menu control tuning.
 
 **LIVE** means a completed local sweep. **DEMO** means synthetic data, including while waiting for the first sweep. The peak readout is the approximate centre of the strongest displayed bin, not a calibrated frequency or power measurement. Relative power is normalized separately for each sweep.
+
+## ADS-B: pilot and tower audio
+
+1090 MHz ADS-B carries aircraft data, not voices. Civil pilot/tower voice uses a separate VHF airband (roughly 118–137 MHz). A single receiver cannot remain on both. To listen while tracking, use a direct, browser-playable stream you are authorized to hear, such as an airport feed or the audio output of a second receiver. Observe local listening rules and the provider's terms.
+
+1. Choose **ADS-B 1090 MHz**, turn on **Sound** in the header, and open **ATC audio** next to the location badge.
+2. Paste a direct HTTPS media URL (e.g. an MP3 stream, not a player web page) or a local receiver's `http://localhost:…` or `http://127.0.0.1:…` stream. Localhost refers to the browser's machine.
+3. Press **Play** and adjust volume. Close the panel to keep listening. **Stop**, master sound off, leaving ADS-B or changing receiver stops playback. The browser contacts the source directly; the monitor does not proxy or save the URL in a profile.
+
+The audio source is manually selected and may have its own delay. It is not synchronized to a callsign, and virtual locations do not automatically tune a tower.
+
+## ADS-B: lights after dark
+
+**Weather / sky → Night** previews the same lighting that fades in around local sunset in live weather mode. All three curved terrain layers use the [NASA GIBS](https://www.earthdata.nasa.gov/data/tools/gibs) **VIIRS Night Lights** 2016 composite (Suomi NPP, `VIIRS_Night_Lights`). The image indicates historically illuminated areas, not current population, individual lamp positions or live power outages. The warm color and fine highlights are illustrative. Tiles are fetched on demand and cached; missing data stays dark.
