@@ -629,6 +629,12 @@ def test_plugin_location_config_maps_presets_without_clobbering_unset(tmp_path: 
     assert abs(float(sf["lat"]) - 37.7749) < 1e-6
     assert abs(float(sf["lon"]) - (-122.4194)) < 1e-6
 
+    saigon = rtlsdr_location.location_patch_from_plugin_config({"location": "saigon"})
+    assert saigon is not None
+    assert abs(float(saigon["lat"]) - 10.8231) < 1e-6
+    assert abs(float(saigon["lon"]) - 106.6297) < 1e-6
+    assert "Saigon" in str(saigon["name"])
+
     custom = rtlsdr_location.apply_plugin_location_config({
         "location": "custom",
         "locationLat": "40.6413",

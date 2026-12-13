@@ -28,6 +28,13 @@ describe("rtl-sdr-airspace location presets", () => {
       lon: -122.4194,
       name: "San Francisco",
     });
+    expect(resolveAirspaceLocation({ location: "saigon" })).toMatchObject({
+      id: "saigon",
+      source: "virtual",
+      lat: 10.8231,
+      lon: 106.6297,
+      name: "Ho Chi Minh City (Saigon)",
+    });
     const custom = resolveAirspaceLocation({
       location: "custom",
       locationLat: "51.47",

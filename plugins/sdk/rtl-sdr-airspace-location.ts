@@ -5,7 +5,13 @@
 
 export type AirspaceLocationSource = "local" | "virtual";
 
-export type AirspaceLocationId = "local" | "sydney" | "melbourne" | "san-francisco" | "custom";
+export type AirspaceLocationId =
+  | "local"
+  | "sydney"
+  | "melbourne"
+  | "san-francisco"
+  | "saigon"
+  | "custom";
 
 export type ResolvedAirspaceLocation = {
   id: AirspaceLocationId;
@@ -55,9 +61,23 @@ export const AIRSPACE_LOCATION_PRESETS: Readonly<Record<Exclude<AirspaceLocation
     lon: -122.4194,
     name: "San Francisco",
   },
+  saigon: {
+    id: "saigon",
+    source: "virtual",
+    lat: 10.8231,
+    lon: 106.6297,
+    name: "Ho Chi Minh City (Saigon)",
+  },
 };
 
-const LOCATION_IDS = new Set<string>(["local", "sydney", "melbourne", "san-francisco", "custom"]);
+const LOCATION_IDS = new Set<string>([
+  "local",
+  "sydney",
+  "melbourne",
+  "san-francisco",
+  "saigon",
+  "custom",
+]);
 
 export function isAirspaceLocationId(raw: string | undefined | null): raw is AirspaceLocationId {
   return typeof raw === "string" && LOCATION_IDS.has(raw);

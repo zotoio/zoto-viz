@@ -71,6 +71,7 @@ PLUGIN_LOCATION_PRESETS: dict[str, dict[str, Any]] = {
     "sydney": {"source": "virtual", "lat": -33.874, "lon": 151.206, "name": "Sydney"},
     "melbourne": {"source": "virtual", "lat": -37.669, "lon": 144.841, "name": "Melbourne"},
     "san-francisco": {"source": "virtual", "lat": 37.7749, "lon": -122.4194, "name": "San Francisco"},
+    "saigon": {"source": "virtual", "lat": 10.8231, "lon": 106.6297, "name": "Ho Chi Minh City (Saigon)"},
 }
 
 _COORD_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$")
@@ -186,7 +187,7 @@ def location_patch_from_plugin_config(cfg: dict[str, Any] | None) -> dict[str, A
         }
     if loc_id != "custom":
         raise ValueError(
-            f"invalid location preset {loc_id!r}; expected local, sydney, melbourne, san-francisco, or custom"
+            f"invalid location preset {loc_id!r}; expected local, sydney, melbourne, san-francisco, saigon, or custom"
         )
     try:
         lat = float(cfg.get("locationLat", DEFAULT_LAT))
