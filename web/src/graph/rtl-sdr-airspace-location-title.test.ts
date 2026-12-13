@@ -1,35 +1,52 @@
-import { describe, expect, it } from "vitest";
+import * as THREE from "three";
+import { afterEach, describe, expect, it } from "vitest";
 import { createAirspaceOverlay } from "./rtl-sdr-airspace-overlay";
 
 describe("rtl-sdr-airspace location title overlay", () => {
-  it("positions the title below --bar-h and scales for ultrawide readability", () => {
-    document.documentElement.style.setProperty("--bar-h", "76px");
-    const style = document.getElementById("rtl-sdr-airspace-overlay-css") as HTMLStyleElement | null;
-    // Mount once so ensureOverlayStyles injects the stylesheet.
-    const overlay = createAirspaceOverlay();
-    const container = document.createElement("div");
+  let container: HTMLDivElement;
+  let overlay: ReturnType<typeof createAirspaceOverlay>;
+
+  afterEach(() => {
+    overlay?.dispose();
+    container?.remove();
+  });
+
+  function mountHud(hud: Parameters<ReturnType<typeof createAirspaceOverlay>["render"]>[0]["hud"]): void {
+    container = document.createElement("div");
+    Object.defineProperty(container, "clientWidth", { value: 1280 });
+    Object.defineProperty(container, "clientHeight", { value: 720 });
     document.body.appendChild(container);
+    overlay = createAirspaceOverlay();
+    const cam = new THREE.PerspectiveCamera(46, 16 / 9, 2, 32000);
+    cam.position.set(0, 400, 900);
+    cam.lookAt(0, 80, 0);
+    cam.updateMatrixWorld(true);
     overlay.render({
       container,
-      camera: { projectionMatrix: { elements: new Array(16).fill(0) } } as never,
+      camera: cam,
       aircraft: [],
       showAircraftLabels: false,
       showGroundLabels: false,
       isFollowShot: false,
       surfaceYAt: () => 0,
-      hud: {
-        source: "virtual",
-        live: true,
-        simulated: false,
-        locationName: "London",
-        locationTitle: "London Heathrow (LHR) · London, United Kingdom",
-        lat: 51.47,
-        lon: -0.4543,
-        aircraftCount: 0,
-        cameraPhase: "overview",
-        mode: "adsb",
-        rangeKm: 50,
-      },
+      hud,
+    });
+  }
+
+  it("positions the title below --bar-h and scales for ultrawide readability", () => {
+    document.documentElement.style.setProperty("--bar-h", "76px");
+    mountHud({
+      source: "virtual",
+      live: true,
+      simulated: false,
+      locationName: "London",
+      locationTitle: "London Heathrow (LHR) · London, United Kingdom",
+      lat: 51.47,
+      lon: -0.4543,
+      aircraftCount: 0,
+      cameraPhase: "overview",
+      mode: "adsb",
+      rangeKm: 50,
     });
     const css = (document.getElementById("rtl-sdr-airspace-overlay-css") as HTMLStyleElement | null)
       ?.textContent;
@@ -40,36 +57,21 @@ describe("rtl-sdr-airspace location title overlay", () => {
     const title = container.querySelector("[data-airspace-location-title='1']") as HTMLElement | null;
     expect(title?.textContent).toBe("London Heathrow (LHR) · London, United Kingdom");
     expect(title?.hidden).toBe(false);
-    overlay.dispose();
-    container.remove();
-    void style;
   });
 
   it("shows a locating state instead of Sydney / LOCAL·DEMO while pending", () => {
-    const overlay = createAirspaceOverlay();
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    overlay.render({
-      container,
-      camera: { projectionMatrix: { elements: new Array(16).fill(0) } } as never,
-      aircraft: [],
-      showAircraftLabels: false,
-      showGroundLabels: false,
-      isFollowShot: false,
-      surfaceYAt: () => 0,
-      hud: {
-        source: "sim",
-        live: false,
-        simulated: true,
-        locationPending: true,
-        locationName: "",
-        lat: Number.NaN,
-        lon: Number.NaN,
-        aircraftCount: 0,
-        cameraPhase: "overview",
-        mode: "adsb",
-        rangeKm: 50,
-      },
+    mountHud({
+      source: "sim",
+      live: false,
+      simulated: true,
+      locationPending: true,
+      locationName: "",
+      lat: Number.NaN,
+      lon: Number.NaN,
+      aircraftCount: 0,
+      cameraPhase: "overview",
+      mode: "adsb",
+      rangeKm: 50,
     });
     const pill = container.querySelector("[data-airspace-hud-badge='1']") as HTMLElement | null;
     expect(pill?.textContent).toContain("Resolving location");
@@ -78,7 +80,5 @@ describe("rtl-sdr-airspace location title overlay", () => {
     expect(pill?.textContent || "").not.toContain("LOCAL · DEMO");
     const title = container.querySelector("[data-airspace-location-title='1']") as HTMLElement | null;
     expect(title?.hidden).toBe(true);
-    overlay.dispose();
-    container.remove();
   });
 });
