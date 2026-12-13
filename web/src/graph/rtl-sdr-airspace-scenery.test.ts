@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { EarthGroundTextures } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
 import { aircraftBasisFromHeading } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
 import { RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
-import { trackKeyFromHash01 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
+import { LiveryId, packLiverySlot, trackKeyFromHash01 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
 import { instruments, RS_META_INSTRUMENT, RS_META_SWEEP } from "../../../plugins/sdk/rtl-sdr-spectrum";
 import { SweepHistory } from "./rtl-sdr-spectrum";
 import { mockPartial } from "../../test-support/mock-partial";
@@ -279,7 +279,7 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
 
   it("disposes outgoing cloned aircraft materials on livery swap without disposing shared prototype geometries", () => {
     const pool = createAircraftPool(2);
-    const slot0 = syncAircraftVisual(pool, 0, 0.1, 0); // Qantas jet
+    const slot0 = syncAircraftVisual(pool, 0, packLiverySlot(LiveryId.Qantas), 0); // Qantas jet
     const matSpies: ReturnType<typeof vi.spyOn>[] = [];
     const geoSpies: ReturnType<typeof vi.spyOn>[] = [];
     slot0.traverse((o) => {
@@ -295,7 +295,7 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     expect(matSpies.length).toBeGreaterThan(0);
 
     // Swap livery on the same pool index (e.g. RSSI rank swap with Jetstar)
-    syncAircraftVisual(pool, 0, 0.3, 0);
+    syncAircraftVisual(pool, 0, packLiverySlot(LiveryId.Jetstar), 0);
 
     for (const spy of matSpies) expect(spy).toHaveBeenCalledTimes(1);
     for (const spy of geoSpies) expect(spy).not.toHaveBeenCalled();
