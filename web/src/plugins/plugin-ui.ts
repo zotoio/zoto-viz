@@ -11,6 +11,7 @@ import { packScopeNoteText, type PackWallScope } from "./instances";
 import type { PluginField } from "../core/modes";
 import { Select, Slider, TextField, Toggle } from "../ui/ui";
 import { mountNestCamFields } from "./nest-cams-ui";
+import { mountRtlSdrLocationSection } from "./rtl-sdr-airspace-ui";
 import type { SdmDevice } from "./nest-cams-look";
 /** Visible label beside the field caption when the value differs from default. */
 export const FIELD_EDITED_LABEL = "Edited";
@@ -566,6 +567,9 @@ export function fillPluginFields(
     knobs = mountNestCamFields(host, spec, fields, values, opts?.devices ?? [], onPersist);
   } else {
     host.append(head);
+    if (spec.id === "rtl-sdr-airspace") {
+      mountRtlSdrLocationSection(host);
+    }
   }
   if (!knobs.length) {
     if (!opts?.skipEmpty && spec.id !== "nest-cams") {

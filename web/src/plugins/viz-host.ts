@@ -286,6 +286,14 @@ function parseRtlSdrAircraft(raw: unknown): VizRtlSdrFeed["aircraft"][number] | 
   };
   const rssiRaw = row.rssi;
   const rssi = typeof rssiRaw === "number" && Number.isFinite(rssiRaw) ? clamp01(rssiRaw) : clamp01((num("rssiDb", -30) + 35) / 25);
+  const squawk = typeof row.squawk === "string" && row.squawk.trim() ? row.squawk.trim() : undefined;
+  const aircraftType =
+    typeof row.aircraftType === "string" && row.aircraftType.trim()
+      ? row.aircraftType.trim()
+      : typeof row.type === "string" && row.type.trim()
+        ? row.type.trim()
+        : undefined;
+  const reg = typeof row.reg === "string" && row.reg.trim() ? row.reg.trim() : undefined;
   return {
     icao,
     callsign: typeof row.callsign === "string" ? row.callsign.trim() : "",
@@ -296,6 +304,9 @@ function parseRtlSdrAircraft(raw: unknown): VizRtlSdrFeed["aircraft"][number] | 
     gsKt: num("gsKt"),
     vertRateFpm: num("vertRateFpm"),
     rssi,
+    ...(squawk ? { squawk } : {}),
+    ...(aircraftType ? { aircraftType } : {}),
+    ...(reg ? { reg } : {}),
   };
 }
 
@@ -339,12 +350,22 @@ export function parseRtlSdrFeed(raw: unknown): VizRtlSdrFeed | undefined {
       description: typeof w.description === "string" ? w.description : "",
     };
   }
+  const srcRaw = typeof row.source === "string" ? row.source.trim().toLowerCase() : "";
+  const source: VizRtlSdrFeed["source"] =
+    srcRaw === "virtual" || srcRaw === "local" || srcRaw === "sim" ? srcRaw : undefined;
+  const locationName =
+    typeof row.locationName === "string" && row.locationName.trim() ? row.locationName.trim() : undefined;
+  const rangeNmRaw = typeof row.rangeNm === "number" ? row.rangeNm : Number(row.rangeNm);
+  const rangeNm = Number.isFinite(rangeNmRaw) && rangeNmRaw > 0 ? rangeNmRaw : undefined;
   return {
     mode,
     feed: typeof row.feed === "string" ? row.feed : undefined,
     live: row.live === true,
     simulated: row.simulated === true,
     band: row.band === "fm" || row.band === "ism915" ? row.band : undefined,
+    ...(source ? { source } : {}),
+    ...(locationName ? { locationName } : {}),
+    ...(rangeNm !== undefined ? { rangeNm } : {}),
     receiver: { lat, lon },
     weather,
     aircraft: parseSlice(row.aircraft, parseRtlSdrAircraft),

@@ -23,6 +23,7 @@ import { paintSoftwareFractal } from "./software-fractal";
 import { paintSoftwareFluid } from "./software-fluid";
 import { disposeOwnedWebGLRenderer, probeWebGL } from "./webgl";
 import type { MosaicNode } from "./mosaic-layout";
+import { parseRtlSdrFeed } from "../plugins/viz-host";
 import { VIZ_MAX_ACTIVE_TILES } from "../plugins/viz-tile-constants";
 import {
   L_BASE, L_DST, L_K, L_SRC, LINK_STRIDE, N_CHARGE, N_FIXED, N_FX, N_FY, N_FZ, N_KEY, N_RATE, N_RELAX, N_ROLE,
@@ -3303,7 +3304,13 @@ export class NetScene implements HostedView, RenderScalePane {
       currentFov: this.camera.fov,
     });
     if (sceneryPose) {
-      if (sceneryPose.yielded) return true;
+      if (sceneryPose.yielded) {
+        if (sceneryPose.far !== undefined && this.camera.far !== sceneryPose.far) {
+          this.camera.far = sceneryPose.far;
+          this.camera.updateProjectionMatrix();
+        }
+        return true;
+      }
       const [px, py, pz] = sceneryPose.position;
       const [tx, ty, tz] = sceneryPose.target;
       this.camera.position.set(px, py, pz);
@@ -3311,6 +3318,7 @@ export class NetScene implements HostedView, RenderScalePane {
       this.camera.lookAt(this.controls.target);
       if (sceneryPose.fov !== undefined) this.camera.fov = sceneryPose.fov;
       this.camera.near = sceneryPose.near;
+      this.camera.far = sceneryPose.far ?? 12000;
       this.camera.updateProjectionMatrix();
       this.stageMeshCam = true;
       return true;
@@ -3321,6 +3329,7 @@ export class NetScene implements HostedView, RenderScalePane {
     if (!pose) {
       if (this.stageMeshCam) {
         this.camera.near = 1;
+        this.camera.far = 12000;
         this.camera.updateProjectionMatrix();
         this.stageMeshCam = false;
       }
@@ -3623,6 +3632,14 @@ export class NetScene implements HostedView, RenderScalePane {
     if (n) this.select(n);
   }
 
+  resetCameraView(): void {
+    this.lookPinned = false;
+    this.camCoastUntil = 0;
+    this.cameraGoalDir = null;
+    this.manualCamResetSeq += 1;
+    this.hostMeshLane.resetSceneryCamera();
+  }
+
   private beginDrag(n: GNode): void {
     this.dragging = n;
     this.select(n);
@@ -3704,6 +3721,10 @@ export class NetScene implements HostedView, RenderScalePane {
   update(msg: StateMsg): void {
     this.now = msg.ts;
     this.lastMsg = msg;
+    const rawRtlsdr = (msg as StateMsg & { rtlsdr?: unknown }).rtlsdr;
+    if (rawRtlsdr !== undefined) {
+      this.hostMeshLane.setSceneryFeed(parseRtlSdrFeed(rawRtlsdr));
+    }
     if (this.stageOnly) {
       this.clearGraphNodes();
       this.stampPane();
@@ -4384,7 +4405,7 @@ export class NetScene implements HostedView, RenderScalePane {
         this.controls.update();
         this.followUserCameraCoast();
         this.hostMeshLane.tick(dt);
-        this.hostMeshLane.updateScenery((slot, index) => this.backdrop.pluginSlot(slot, index), dt);
+        this.hostMeshLane.updateScenery((slot, index) => this.backdrop.pluginSlot(slot, index), rawDt);
         // Fish GLBs and scenery stages own their camera pose (skipping the level-horizon lock).
         if (!this.applyStageMeshCamera(rawDt) && !this.userOwnsCamera()) {
           const t = this.controls.target;
@@ -4394,6 +4415,8 @@ export class NetScene implements HostedView, RenderScalePane {
           this.camera.position.copy(t).add(_off.setFromSpherical(_sph));
           this.camera.lookAt(t);
         }
+        this.camera.updateMatrixWorld(true);
+        this.hostMeshLane.updateSceneryOverlay(this.camera, this.container);
         if (this.viewMorphT < 1) {
           this.viewMorphT = Math.min(1, this.viewMorphT + dt / VIEW_MORPH_S);
           this.instanceStyleDirty = true;

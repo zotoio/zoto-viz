@@ -54,14 +54,18 @@ float fbm(vec2 p) {
 
 void main() {
   vec3 dir = normalize(vWorld);
-  float elev = clamp(dir.y, -0.35, 1.0);
+  float elev = clamp(dir.y, -0.45, 1.0);
   float h = clamp(elev, 0.0, 1.0);
-  vec3 col = mix(uHorizon, uZenith, pow(h, 0.58));
+  vec3 col = mix(uHorizon, uZenith, pow(h, 0.56));
+
+  // Rayleigh atmospheric limb glow right at Earth's curved horizon line
+  float limb = exp(-pow((dir.y + 0.03) * 7.5, 2.0));
+  col = mix(col, uHorizon * 1.12 + vec3(0.04, 0.07, 0.11), limb * 0.32);
 
   // Soft below-horizon Earth-glow blend so steep pitch angles never see a harsh seam
-  if (dir.y < 0.0) {
-    float below = clamp(-dir.y * 3.5, 0.0, 1.0);
-    col = mix(uHorizon, uHorizon * 0.42 + uZenith * 0.12, below);
+  if (dir.y < -0.02) {
+    float below = clamp((-dir.y - 0.02) * 3.2, 0.0, 1.0);
+    col = mix(uHorizon, uHorizon * 0.45 + uZenith * 0.18, below);
   }
 
   vec3 sdir = normalize(uSunDir);
@@ -158,6 +162,7 @@ export type WeatherSkyScenery = {
   root: THREE.Group;
   fog: THREE.FogExp2;
   skyBrightness(): number;
+  horizonColor(): THREE.Color;
   update(weather: ParsedWeatherMeta, dt: number, reducedMotion: boolean, packClock: number): void;
   dispose(): void;
 };
@@ -166,7 +171,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   const root = new THREE.Group();
   root.name = "rtl-weather-sky";
 
-  const skyGeo = new THREE.SphereGeometry(4200, 48, 32);
+  const skyGeo = new THREE.SphereGeometry(24_000, 48, 32);
   const skyUni = {
     uZenith: { value: new THREE.Color(0x164a8c) },
     uHorizon: { value: new THREE.Color(0x8dbce8) },
@@ -187,11 +192,11 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     depthTest: false,
   });
   const sky = new THREE.Mesh(skyGeo, skyMat);
-  sky.renderOrder = -2;
+  sky.renderOrder = -3;
   sky.frustumCulled = false;
   root.add(sky);
 
-  const cloudGeo = new THREE.SphereGeometry(3600, 36, 18, 0, Math.PI * 2, 0, Math.PI * 0.44);
+  const cloudGeo = new THREE.SphereGeometry(19_500, 36, 18, 0, Math.PI * 2, 0, Math.PI * 0.44);
   const cloudUni = {
     uCloud: { value: 0.2 },
     uTime: { value: 0 },
@@ -207,19 +212,19 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     side: THREE.DoubleSide,
   });
   const clouds = new THREE.Mesh(cloudGeo, cloudMat);
-  clouds.position.y = 220;
+  clouds.position.y = 320;
   clouds.renderOrder = 0;
   clouds.frustumCulled = false;
   root.add(clouds);
 
-  const starCount = 460;
+  const starCount = 520;
   const starPos = new Float32Array(starCount * 3);
   for (let i = 0; i < starCount; i++) {
     const u = hash01(i * 1.13 + 0.7);
     const v = hash01(i * 2.71 + 0.3) * 0.58 + 0.42;
     const theta = 2 * Math.PI * u;
     const phi = Math.acos(1 - v);
-    const r = 4000;
+    const r = 22_000;
     starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
     starPos[i * 3 + 1] = r * Math.cos(phi);
     starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
@@ -230,14 +235,14 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     starGeo,
     new THREE.PointsMaterial({
       color: 0xdde8ff,
-      size: 2.4,
+      size: 2.6,
       transparent: true,
       opacity: 0,
       depthWrite: false,
       depthTest: false,
     }),
   );
-  stars.renderOrder = -1;
+  stars.renderOrder = -2;
   stars.frustumCulled = false;
   root.add(stars);
 
@@ -265,16 +270,17 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   let currentSkyBright = 0.7;
 
   // High-craft 4-point atmospheric light rig synced to live sun/moon & weather
-  const key = new THREE.DirectionalLight(0xfff5e8, 1.85);
+  const key = new THREE.DirectionalLight(0xfff5e8, 1.95);
   key.position.set(520, 1250, 440);
-  const fill = new THREE.DirectionalLight(0x7ca2cc, 0.65);
+  const fill = new THREE.DirectionalLight(0x7ca2cc, 0.7);
   fill.position.set(-620, 440, -520);
-  const rim = new THREE.DirectionalLight(0xa8ccf4, 0.55);
+  const rim = new THREE.DirectionalLight(0xa8ccf4, 0.6);
   rim.position.set(0, 320, -900);
-  const hemi = new THREE.HemisphereLight(0xb8d4f8, 0x263448, 0.72);
+  const hemi = new THREE.HemisphereLight(0xb8d4f8, 0x263448, 0.76);
   root.add(hemi, key, fill, rim);
 
-  const fog = new THREE.FogExp2(0x9ab8d0, 0.00018);
+  // Subtle aerial-perspective fog: crisp over the 50 km basin, gracefully dissolving the 1,000 km horizon
+  const fog = new THREE.FogExp2(0x9ab8d0, 0.000055);
 
   function palette(w: ParsedWeatherMeta, dt: number): void {
     const el = w.solarElevationDeg;
@@ -317,12 +323,11 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     skyUni.uSunDir.value.set(Math.cos(az) * 0.75, elR, Math.sin(az) * 0.75);
     skyUni.uSunStrength.value = el > -10 ? Math.min(1.3, 0.32 + Math.max(0, el + 6) / 36) : 0;
     skyUni.uCloud.value = cloud;
-    skyUni.uHaze.value = isPrecipCode(w.weatherCode) ? 0.5 : overcast ? 0.34 : 0.1 + cloud * 0.22;
+    skyUni.uHaze.value = isPrecipCode(w.weatherCode) ? 0.52 : overcast ? 0.36 : 0.12 + cloud * 0.22;
     cloudUni.uCloud.value = cloud;
     cloudUni.uWind.value = Math.min(1, w.windSpeedKmh / 45);
-    stars.material.opacity = el < -4 ? 0.72 * (1 - cloud * 0.78) : 0;
+    stars.material.opacity = el < -4 ? 0.76 * (1 - cloud * 0.78) : 0;
 
-    // Sync directional key/fill/rim + hemisphere rig with solar/lunar vector
     sunVec.copy(skyUni.uSunDir.value).normalize();
     const lightY = Math.max(0.38, Math.abs(sunVec.y));
     key.position.set(sunVec.x * 1450, lightY * 1450, sunVec.z * 1450);
@@ -331,41 +336,40 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
 
     const stepDt = Math.max(0.016, dt);
     if (night) {
-      // Crisp moonlit blue-silver key so aircraft liveries remain sculpted at night
       key.color.setRGB(0.76, 0.86, 1.0);
-      key.intensity = damp(key.intensity, 0.82, stepDt, 1.2);
+      key.intensity = damp(key.intensity, 0.86, stepDt, 1.2);
       fill.color.setRGB(0.38, 0.5, 0.72);
-      fill.intensity = damp(fill.intensity, 0.48, stepDt, 1.2);
+      fill.intensity = damp(fill.intensity, 0.52, stepDt, 1.2);
       rim.color.setRGB(0.62, 0.78, 1.0);
-      rim.intensity = damp(rim.intensity, 0.58, stepDt, 1.2);
+      rim.intensity = damp(rim.intensity, 0.62, stepDt, 1.2);
       hemi.color.setRGB(0.36, 0.48, 0.72);
       hemi.groundColor.setRGB(0.14, 0.18, 0.26);
-      hemi.intensity = damp(hemi.intensity, 0.54, stepDt, 1.2);
+      hemi.intensity = damp(hemi.intensity, 0.58, stepDt, 1.2);
     } else if (twilight) {
       key.color.setRGB(1.0, 0.78, 0.56);
-      key.intensity = damp(key.intensity, 1.55, stepDt, 1.2);
+      key.intensity = damp(key.intensity, 1.65, stepDt, 1.2);
       fill.color.setRGB(0.55, 0.64, 0.88);
-      fill.intensity = damp(fill.intensity, 0.64, stepDt, 1.2);
+      fill.intensity = damp(fill.intensity, 0.68, stepDt, 1.2);
       rim.color.setRGB(1.0, 0.82, 0.64);
-      rim.intensity = damp(rim.intensity, 0.62, stepDt, 1.2);
+      rim.intensity = damp(rim.intensity, 0.66, stepDt, 1.2);
       hemi.color.setRGB(0.78, 0.72, 0.88);
       hemi.groundColor.setRGB(0.24, 0.22, 0.26);
-      hemi.intensity = damp(hemi.intensity, 0.68, stepDt, 1.2);
+      hemi.intensity = damp(hemi.intensity, 0.72, stepDt, 1.2);
     } else {
       key.color.setRGB(1.0, 0.97, 0.91);
-      key.intensity = damp(key.intensity, overcast ? 1.45 : 1.95, stepDt, 1.2);
+      key.intensity = damp(key.intensity, overcast ? 1.5 : 2.05, stepDt, 1.2);
       fill.color.setRGB(0.64, 0.8, 0.98);
-      fill.intensity = damp(fill.intensity, 0.68, stepDt, 1.2);
+      fill.intensity = damp(fill.intensity, 0.72, stepDt, 1.2);
       rim.color.setRGB(0.86, 0.94, 1.0);
-      rim.intensity = damp(rim.intensity, 0.52, stepDt, 1.2);
+      rim.intensity = damp(rim.intensity, 0.56, stepDt, 1.2);
       hemi.color.setRGB(0.76, 0.88, 1.0);
       hemi.groundColor.setRGB(0.26, 0.34, 0.38);
-      hemi.intensity = damp(hemi.intensity, 0.72 + cloud * 0.16, stepDt, 1.2);
+      hemi.intensity = damp(hemi.intensity, 0.76 + cloud * 0.16, stepDt, 1.2);
     }
 
     fog.color.copy(skyUni.uHorizon.value);
     const targetFog =
-      skyUni.uHaze.value * 0.00024 + (isPrecipCode(w.weatherCode) ? 0.00018 : 0);
+      0.000042 + skyUni.uHaze.value * 0.00012 + (isPrecipCode(w.weatherCode) ? 0.00009 : 0);
     fog.density = damp(fog.density, targetFog, stepDt, 2.2);
   }
 
@@ -437,6 +441,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     root,
     fog,
     skyBrightness: () => currentSkyBright,
+    horizonColor: () => skyUni.uHorizon.value,
     update,
     dispose,
   };
