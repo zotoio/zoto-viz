@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import type { EarthGroundTextures } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
+import { RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import { createAircraftPool, syncAircraftVisual, updateAircraftLighting } from "./rtl-sdr-airspace-aircraft";
 import { createEarthGroundScenery } from "./rtl-sdr-airspace-earth-ground";
@@ -337,5 +338,64 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
       expect(m.renderOrder).toBeGreaterThanOrEqual(5);
     });
     expect(meshCount).toBeGreaterThan(10);
+  });
+
+  it("scales curved satellite ground geometry and elevation sampling to match selected rangeKm", async () => {
+    // Build a synthetic Terrarium elevation canvas with a distinct 800m ridge at u = 0.69 (~+20 km east on a 106 km tile)
+    const size = 64;
+    const ridgeRgba = new Uint8ClampedArray(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const isRidge = Math.abs(x / size - (0.5 + 20_000 / 106_000)) < 0.04;
+        const elevM = isRidge ? 800 : 0;
+        const v = elevM + 32768;
+        const r = Math.floor(v / 256);
+        const g = Math.floor(v - r * 256);
+        const b = Math.floor((v - Math.floor(v)) * 256);
+        const i = (y * size + x) * 4;
+        ridgeRgba[i] = r;
+        ridgeRgba[i + 1] = g;
+        ridgeRgba[i + 2] = b;
+        ridgeRgba[i + 3] = 255;
+      }
+    }
+    const fakeElevCanvas = {
+      width: size,
+      height: size,
+      getContext: () => ({ getImageData: () => ({ data: ridgeRgba }) }),
+    } as unknown as HTMLCanvasElement;
+    const fakeImgCanvas = { width: 4, height: 4 } as unknown as HTMLCanvasElement;
+
+    const earth = createEarthGroundScenery({
+      enabled: true,
+      loader: async () => ({
+        imagery: fakeImgCanvas,
+        elevation: fakeElevCanvas,
+        zoom: 10,
+        lat: -33.874,
+        lon: 151.206,
+        spanM: 106_000,
+      }),
+    });
+
+    earth.updateReceiver(-33.874, 151.206, 30, undefined, 50);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const pos = earth.mesh.geometry.attributes.position as THREE.BufferAttribute;
+    let maxX50 = 0;
+    for (let i = 0; i < pos.count; i++) maxX50 = Math.max(maxX50, Math.abs(pos.getX(i)));
+    const elevAt20kmIn50Range = earth.sampleElevationAt((20_000 / 50_000) * RS_WORLD_SPAN, 0);
+    expect(elevAt20kmIn50Range).toBeGreaterThan(8);
+
+    // Switch to 100 km radar range: 20 km east now maps to half the world X
+    earth.updateReceiver(-33.874, 151.206, 30, undefined, 100);
+    let maxX100 = 0;
+    for (let i = 0; i < pos.count; i++) maxX100 = Math.max(maxX100, Math.abs(pos.getX(i)));
+    expect(maxX100).toBeCloseTo(maxX50 * 0.5, 2);
+
+    const elevAt20kmIn100Range = earth.sampleElevationAt((20_000 / 100_000) * RS_WORLD_SPAN, 0);
+    expect(elevAt20kmIn100Range).toBeCloseTo(elevAt20kmIn50Range, 4);
+    earth.dispose();
   });
 });

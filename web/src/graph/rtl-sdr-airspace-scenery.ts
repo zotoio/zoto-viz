@@ -453,7 +453,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
 
     weatherSky.update(wx, safeDt, reducedMotion, simClock);
     lastSkyBright = weatherSky.skyBrightness();
-    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, wx.solarElevationDeg, weatherSky.horizonColor());
+    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, wx.solarElevationDeg, weatherSky.horizonColor(), wx.rangeKm);
     overlays.updateRange(wx.rangeKm, earthGround.sampleSurfaceYAt);
     airspaceOverlay.syncPlaces(wx.receiverLat, wx.receiverLon, wx.rangeKm);
 

@@ -831,17 +831,28 @@ SET_AIRSPACE_CONTROLS_TOOL: dict[str, Any] = {
     "name": "set_airspace_controls",
     "description": (
         "Configure RTL-SDR Airspace view controls live over the monitor WebSocket patch stream. "
-        "Use to change mode (adsb or spectrum), cameraMode (auto, overview, follow, user), "
+        "Use to change rfFeed / mode (adsb, spectrum, spectrum_fm, spectrum_ism), "
+        "cameraMode (auto, overview, follow), "
         "focusAircraft (callsign or ICAO, empty string to clear), showGroundLabels (town names on stalks), "
         "showAircraftLabels (per-aircraft live telemetry tags), weatherOverride, rangeKm (25-150), "
-        "reducedMotion, harmony, dream camera drift, feed overlay, or optionally switch virtual location."
+        "reducedMotion, harmony (Matsuda palette X, V, Y, T, L), dream camera drift, feed ticker overlay, "
+        "or optionally switch virtual location."
     ),
     "inputSchema": {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "mode": {"type": "string", "enum": ["adsb", "spectrum"]},
-            "cameraMode": {"type": "string", "enum": ["auto", "overview", "follow", "user"]},
+            "mode": {
+                "type": "string",
+                "enum": ["adsb", "spectrum", "spectrum_fm", "spectrum_ism"],
+                "description": "RF display mode ('adsb' or spectrum sweep; 'spectrum' selects 'spectrum_fm')",
+            },
+            "rfFeed": {
+                "type": "string",
+                "enum": ["adsb", "spectrum_fm", "spectrum_ism"],
+                "description": "Explicit plugin RF feed knob value ('adsb', 'spectrum_fm', 'spectrum_ism')",
+            },
+            "cameraMode": {"type": "string", "enum": ["auto", "overview", "follow"]},
             "focusAircraft": {"type": "string", "description": "Callsign or ICAO to follow; empty string clears focus"},
             "showGroundLabels": {"type": "boolean", "description": "Show or hide ground town names on stalks"},
             "showAircraftLabels": {"type": "boolean", "description": "Show or hide per-aircraft live telemetry callout cards"},
@@ -851,7 +862,11 @@ SET_AIRSPACE_CONTROLS_TOOL: dict[str, Any] = {
             },
             "rangeKm": {"type": "number", "minimum": 25, "maximum": 150},
             "reducedMotion": {"type": "boolean"},
-            "harmony": {"type": "string", "enum": ["analogous", "complementary", "triadic", "monochrome"]},
+            "harmony": {
+                "type": "string",
+                "enum": ["X", "V", "Y", "T", "L"],
+                "description": "Matsuda colour harmony template (X, V, Y, T, or L)",
+            },
             "dream": {"type": "boolean", "description": "Enable or disable Dream camera drift"},
             "feed": {"type": "boolean", "description": "Show or hide the ticker/feed overlay"},
             "activate": {"type": "boolean", "default": False, "description": "Switch the active monitor view to plugin:rtl-sdr-airspace"},
@@ -1738,13 +1753,50 @@ def call_tool(name: str, arguments: dict[str, Any] | None, app: web.Application 
             if any(k in args for k in ("source", "query", "lat", "lon", "name")):
                 loc_args = {k: args[k] for k in ("source", "query", "lat", "lon", "name") if k in args}
                 loc_result = _apply_airspace_location(loc_args)
-            knob_keys = (
-                "mode", "cameraMode", "focusAircraft", "showGroundLabels",
-                "showAircraftLabels", "weatherOverride", "rangeKm",
-                "reducedMotion", "harmony",
-            )
             knobs: dict[str, str] = {}
-            for k in knob_keys:
+            # Translate RF feed / mode into the plugin's canonical `feed` knob and persist collector mode.
+            rf_raw = args.get("rfFeed") if "rfFeed" in args else args.get("mode")
+            if rf_raw is not None:
+                rf_map = {
+                    "adsb": "adsb",
+                    "spectrum": "spectrum_fm",
+                    "spectrum_fm": "spectrum_fm",
+                    "spectrum_ism": "spectrum_ism",
+                }
+                rf_key = str(rf_raw).strip().lower()
+                if rf_key not in rf_map:
+                    raise ValueError(f"unsupported airspace RF mode/feed {rf_raw!r}")
+                rf_val = rf_map[rf_key]
+                knobs["feed"] = rf_val
+                from . import rtlsdr_feed
+                rtlsdr_feed.write_feed_mode(rf_val)
+            if "cameraMode" in args:
+                cm = str(args["cameraMode"] or "").strip().lower()
+                if cm not in {"auto", "overview", "follow"}:
+                    raise ValueError("cameraMode must be one of 'auto', 'overview', or 'follow'")
+                knobs["cameraMode"] = cm
+            if "harmony" in args:
+                h_raw = str(args["harmony"] or "").strip()
+                h_alias = {
+                    "X": "X",
+                    "V": "V",
+                    "Y": "Y",
+                    "T": "T",
+                    "L": "L",
+                    "monochrome": "X",
+                    "analogous": "V",
+                    "complementary": "Y",
+                    "triadic": "T",
+                    "split": "L",
+                }
+                h_val = h_alias.get(h_raw.upper()) or h_alias.get(h_raw.lower())
+                if not h_val:
+                    raise ValueError(f"unsupported harmony {h_raw!r}; expected X, V, Y, T, or L")
+                knobs["harmony"] = h_val
+            for k in (
+                "focusAircraft", "showGroundLabels", "showAircraftLabels",
+                "weatherOverride", "rangeKm", "reducedMotion",
+            ):
                 if k in args:
                     knobs[k] = _coerce_knob_value(args[k])
             if "focusAircraft" in args and "cameraMode" not in args:

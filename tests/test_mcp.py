@@ -605,3 +605,40 @@ def test_mcp_universal_core_and_plugin_view_control(tmp_path: Path, monkeypatch:
     )
     assert drm["ok"] is True
     assert drm["applied"]["dream"] is False
+
+
+def test_set_airspace_controls_translates_feed_harmony_and_validates_camera_mode(tmp_path, monkeypatch):
+    from service import rtlsdr_feed
+
+    written_feeds: list[str] = []
+    monkeypatch.setattr(rtlsdr_feed, "write_feed_mode", lambda m: written_feeds.append(m) or m)
+
+    # mode="spectrum" translates to plugin knob feed="spectrum_fm" and persists collector mode
+    res = json.loads(
+        plugin_mcp.call_tool(
+            "set_airspace_controls",
+            {"mode": "spectrum", "harmony": "V", "cameraMode": "overview"},
+        )["content"][0]["text"]
+    )
+    assert res["ok"] is True
+    assert res["controls"]["feed"] == "spectrum_fm"
+    assert "mode" not in res["controls"]
+    assert res["controls"]["harmony"] == "V"
+    assert res["controls"]["cameraMode"] == "overview"
+    assert written_feeds == ["spectrum_fm"]
+
+    # Explicit rfFeed="spectrum_ism" and friendly harmony alias translate cleanly
+    res2 = json.loads(
+        plugin_mcp.call_tool(
+            "set_airspace_controls",
+            {"rfFeed": "spectrum_ism", "harmony": "triadic"},
+        )["content"][0]["text"]
+    )
+    assert res2["ok"] is True
+    assert res2["controls"]["feed"] == "spectrum_ism"
+    assert res2["controls"]["harmony"] == "T"
+    assert written_feeds == ["spectrum_fm", "spectrum_ism"]
+
+    # Unsupported cameraMode="user" returns an explicit error instead of silently succeeding
+    err = plugin_mcp.call_tool("set_airspace_controls", {"cameraMode": "user"})
+    assert err["isError"] is True

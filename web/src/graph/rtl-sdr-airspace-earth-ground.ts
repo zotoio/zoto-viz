@@ -5,7 +5,6 @@ import {
   RS_EARTH_MID_SPAN_METRES,
   RS_EARTH_OUTER_SPAN_METRES,
   RS_EARTH_QUANT_DEG,
-  RS_EARTH_SPAN_FACTOR,
   RS_EARTH_SPAN_METRES,
   stitchEarthGround,
   type EarthGroundTextures,
@@ -65,18 +64,34 @@ function buildRadialAlphaMap(innerFrac: number, outerFrac: number): THREE.Canvas
   return tex;
 }
 
-/** Displace a horizontal plane onto the shared parabolic Earth curvature shell (with optional vertical bias). */
-function applyEarthCurvatureToPlane(geo: THREE.PlaneGeometry, yOffset = 0, elevFn?: (wx: number, wz: number) => number): void {
+/** Displace a horizontal plane onto the shared parabolic Earth curvature shell at a geographic range scale. */
+function applyEarthCurvatureToPlane(
+  geo: THREE.PlaneGeometry,
+  baseXZ: Float32Array,
+  horizScale: number,
+  yOffset = 0,
+  elevFn?: (wx: number, wz: number) => number,
+): void {
   const pos = geo.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
-    const wx = pos.getX(i);
-    const wz = pos.getZ(i);
+    const wx = baseXZ[i * 2]! * horizScale;
+    const wz = baseXZ[i * 2 + 1]! * horizScale;
     const drop = earthCurvatureDropWorld(wx, wz);
     const elev = elevFn ? elevFn(wx, wz) : 0;
-    pos.setY(i, drop + elev + yOffset);
+    pos.setXYZ(i, wx, drop + elev + yOffset, wz);
   }
   pos.needsUpdate = true;
   geo.computeVertexNormals();
+}
+
+function captureBaseXZ(geo: THREE.PlaneGeometry): Float32Array {
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const out = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    out[i * 2] = pos.getX(i);
+    out[i * 2 + 1] = pos.getZ(i);
+  }
+  return out;
 }
 
 export type EarthGroundLoader = (
@@ -99,7 +114,15 @@ export type EarthGroundScenery = {
   /** Group holding all 3 concentric curved Earth layers (inner high-res, mid regional, outer horizon skirt). */
   group: THREE.Group;
   applyDayNight(solarElevationDeg: number, horizonColor?: THREE.Color): void;
-  updateReceiver(lat: number, lon: number, solarElevationDeg: number, horizonColor?: THREE.Color): void;
+  /** Synchronise satellite ground geometry & elevation lookup scale with the active radar range (km). */
+  setRangeKm(rangeKm: number): void;
+  updateReceiver(
+    lat: number,
+    lon: number,
+    solarElevationDeg: number,
+    horizonColor?: THREE.Color,
+    rangeKm?: number,
+  ): void;
   /** Terrain elevation relief only (`>= 0`, world units) at `(worldX, worldZ)`. */
   sampleElevationAt(worldX: number, worldZ: number): number;
   /** Full curved Earth surface Y (`earthCurvatureDropWorld + terrainRelief`) at `(worldX, worldZ)`. */
@@ -108,13 +131,15 @@ export type EarthGroundScenery = {
 };
 
 export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGroundScenery {
-  const spanWorld = RS_WORLD_SPAN * RS_EARTH_SPAN_FACTOR;
+  const spanM = opts?.spanM ?? RS_EARTH_SPAN_METRES;
+  const spanWorld = (spanM / RS_HORIZ_METRES) * RS_WORLD_SPAN;
   const midSpanWorld = (RS_EARTH_MID_SPAN_METRES / RS_HORIZ_METRES) * RS_WORLD_SPAN;
   const outerSpanWorld = (RS_EARTH_OUTER_SPAN_METRES / RS_HORIZ_METRES) * RS_WORLD_SPAN;
-  const spanM = opts?.spanM ?? RS_EARTH_SPAN_METRES;
   const loader: EarthGroundLoader = opts?.loader ?? stitchEarthGround;
   const now = opts?.now ?? (() => Date.now());
   const tilesEnabled = opts?.enabled ?? earthTilesEnabled();
+
+  let activeHorizScale = 1.0;
 
   const group = new THREE.Group();
   group.name = "curved-earth-group";
@@ -127,7 +152,8 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   // Layer 1: Inner high-resolution satellite + Terrarium relief disc (±53 km)
   const geo = new THREE.PlaneGeometry(spanWorld, spanWorld, INNER_SEG, INNER_SEG);
   geo.rotateX(-Math.PI / 2);
-  applyEarthCurvatureToPlane(geo, 0);
+  const innerBaseXZ = captureBaseXZ(geo);
+  applyEarthCurvatureToPlane(geo, innerBaseXZ, activeHorizScale, 0);
 
   const mat = new THREE.MeshStandardMaterial({
     color: 0x1b2d42,
@@ -150,7 +176,8 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   // Layer 2: Mid-regional satellite ring (±230 km, zoom ~7–8) smoothly underlying Layer 1's feathered rim
   const midGeo = new THREE.PlaneGeometry(midSpanWorld, midSpanWorld, MID_SEG, MID_SEG);
   midGeo.rotateX(-Math.PI / 2);
-  applyEarthCurvatureToPlane(midGeo, -1.6);
+  const midBaseXZ = captureBaseXZ(midGeo);
+  applyEarthCurvatureToPlane(midGeo, midBaseXZ, activeHorizScale, -1.6);
 
   const midMat = new THREE.MeshStandardMaterial({
     color: 0x192a3f,
@@ -171,7 +198,8 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   // Layer 3: Outer planetary curvature skirt (±950 km, zoom ~4–5) curving cleanly down into atmospheric haze
   const outerGeo = new THREE.PlaneGeometry(outerSpanWorld, outerSpanWorld, OUTER_SEG, OUTER_SEG);
   outerGeo.rotateX(-Math.PI / 2);
-  applyEarthCurvatureToPlane(outerGeo, -4.5);
+  const outerBaseXZ = captureBaseXZ(outerGeo);
+  applyEarthCurvatureToPlane(outerGeo, outerBaseXZ, activeHorizScale, -4.5);
 
   const outerMat = new THREE.MeshStandardMaterial({
     color: 0x16273c,
@@ -192,7 +220,8 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   // Subtle curved planetary atmospheric limb backdrop beneath the outer skirt so no black gap ever appears
   const limbGeo = new THREE.PlaneGeometry(outerSpanWorld * 1.38, outerSpanWorld * 1.38, 48, 48);
   limbGeo.rotateX(-Math.PI / 2);
-  applyEarthCurvatureToPlane(limbGeo, -14);
+  const limbBaseXZ = captureBaseXZ(limbGeo);
+  applyEarthCurvatureToPlane(limbGeo, limbBaseXZ, 1.0, -14);
   const limbMat = new THREE.MeshBasicMaterial({
     color: 0x4c78a8,
     transparent: true,
@@ -229,10 +258,11 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
 
   function sampleElevRaw(worldX: number, worldZ: number): number {
     if (!elevRgba || elevW <= 0 || elevH <= 0) return 0;
-    const half = spanWorld * 0.5;
-    if (Math.abs(worldX) > half || Math.abs(worldZ) > half) return 0;
-    const u = Math.max(0, Math.min(elevW - 1, Math.floor((worldX / spanWorld + 0.5) * elevW)));
-    const v = Math.max(0, Math.min(elevH - 1, Math.floor((worldZ / spanWorld + 0.5) * elevH)));
+    const activeSpanWorld = spanWorld * activeHorizScale;
+    const half = activeSpanWorld * 0.5;
+    if (half <= 0 || Math.abs(worldX) > half || Math.abs(worldZ) > half) return 0;
+    const u = Math.max(0, Math.min(elevW - 1, Math.floor((worldX / activeSpanWorld + 0.5) * elevW)));
+    const v = Math.max(0, Math.min(elevH - 1, Math.floor((worldZ / activeSpanWorld + 0.5) * elevH)));
     const idx = (v * elevW + u) * 4;
     const hM = terrariumHeightM(elevRgba[idx]!, elevRgba[idx + 1]!, elevRgba[idx + 2]!);
     const clamped = Math.max(0, Math.min(MAX_TERRAIN_DISP_M, hM));
@@ -244,6 +274,21 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
 
   function sampleSurfaceYAt(worldX: number, worldZ: number): number {
     return earthCurvatureDropWorld(worldX, worldZ) + sampleElevRaw(worldX, worldZ);
+  }
+
+  function rebuildRangeGeometry(): void {
+    applyEarthCurvatureToPlane(geo, innerBaseXZ, activeHorizScale, 0, sampleElevRaw);
+    applyEarthCurvatureToPlane(midGeo, midBaseXZ, activeHorizScale, -1.6);
+    applyEarthCurvatureToPlane(outerGeo, outerBaseXZ, activeHorizScale, -4.5);
+    applyEarthCurvatureToPlane(limbGeo, limbBaseXZ, Math.max(1.0, activeHorizScale), -14);
+  }
+
+  function setRangeKm(rangeKm: number): void {
+    const horizMetres = Math.max(25_000, Math.min(180_000, (Number.isFinite(rangeKm) ? rangeKm : 50) * 1000));
+    const nextScale = RS_HORIZ_METRES / horizMetres;
+    if (Math.abs(nextScale - activeHorizScale) < 1e-4) return;
+    activeHorizScale = nextScale;
+    rebuildRangeGeometry();
   }
 
   function applyHeights(elev: HTMLCanvasElement): void {
@@ -260,7 +305,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
         elevRgba = null;
       }
     }
-    applyEarthCurvatureToPlane(geo, 0, sampleElevRaw);
+    applyEarthCurvatureToPlane(geo, innerBaseXZ, activeHorizScale, 0, sampleElevRaw);
   }
 
   function applyImageryTo(targetMat: THREE.MeshStandardMaterial, canvas: HTMLCanvasElement, anisotropy = 8): void {
@@ -347,7 +392,14 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     }
   }
 
-  function updateReceiver(lat: number, lon: number, solarElevationDeg: number, horizonColor?: THREE.Color): void {
+  function updateReceiver(
+    lat: number,
+    lon: number,
+    solarElevationDeg: number,
+    horizonColor?: THREE.Color,
+    rangeKm?: number,
+  ): void {
+    if (rangeKm !== undefined) setRangeKm(rangeKm);
     applyDayNight(solarElevationDeg, horizonColor);
     if (!tilesEnabled || disposed) return;
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
@@ -398,7 +450,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     outerAlpha?.dispose();
   }
 
-  return { mesh, group, applyDayNight, updateReceiver, sampleElevationAt, sampleSurfaceYAt, dispose };
+  return { mesh, group, applyDayNight, setRangeKm, updateReceiver, sampleElevationAt, sampleSurfaceYAt, dispose };
 }
 
 /**
