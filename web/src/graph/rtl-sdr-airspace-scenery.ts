@@ -350,7 +350,13 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const dist = Math.hypot(rs.x - camPos[0], rs.y - camPos[1], rs.z - camPos[2]);
       const targetScale = distanceAwareAircraftScale(dist, rs.rssi, rs.airframe);
       const prevS = displayScale[rs.index] ?? 0;
-      const s = prevS > 0.001 && dt > 0 ? dampEase(prevS, targetScale, dt, 0.28) : targetScale;
+      // dt===0 is the cameraPose refine pass: keep prior scale (never snap to a new target).
+      const s =
+        prevS > 0.001
+          ? dt > 0
+            ? dampEase(prevS, targetScale, dt, 0.42)
+            : prevS
+          : targetScale;
       displayScale[rs.index] = s;
 
       const sEff = s * (0.4 + rs.opacity * 0.6);
@@ -822,8 +828,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     const cameraMode = decodeCameraMode(ctx.read(SLOT_META, RS_META_CAMERA_MODE));
     const focusHash = lastFocusHash > 0 ? trackKeyFromHash01(lastFocusHash) : null;
 
+    // Cap camera dt like aircraft motion so hitch frames never whip the follow cam.
+    const camDt = Math.max(0, Math.min(0.1, Number.isFinite(ctx.dt) ? ctx.dt : 1 / 60));
     const out = director.step({
-      dt: ctx.dt,
+      dt: camDt,
       aspect: ctx.aspect,
       mode,
       cameraMode,

@@ -141,7 +141,7 @@ const INTERVAL_EWMA_ALPHA = 0.22;
 const JITTER_EWMA_ALPHA = 0.2;
 const DELAY_EXPAND_SLEW_PER_S = 0.14;
 const DELAY_SHRINK_SLEW_PER_S = 0.06;
-const RESIDUAL_DECAY_TAU_S = 0.65;
+const RESIDUAL_DECAY_TAU_S = 0.85;
 
 export function wrapRadians(r: number): number {
   let a = r % TWO_PI;
@@ -673,9 +673,10 @@ export function stepContinuousTrack(
   tr.vy = base.vy;
   tr.vz = base.vz;
 
-  // Smooth attitude (heading, pitch, realistic turn bank)
+  // Smooth attitude (heading, pitch, realistic turn bank) with longer taus so
+  // discrete ADS-B heading/vert-rate steps never twitch the airframe or follow-cam.
   const hUnwrapped = unwrapHeadingDeg(tr.heading, base.heading);
-  const hBlend = safeDt > 0 ? 1 - Math.exp(-safeDt / 0.22) : 1;
+  const hBlend = safeDt > 0 ? 1 - Math.exp(-safeDt / 0.38) : 1;
   tr.heading = normalizeHeadingDeg(tr.heading + (hUnwrapped - tr.heading) * hBlend);
 
   const horizSpeed = Math.hypot(base.vx, base.vz);
@@ -684,8 +685,8 @@ export function stepContinuousTrack(
     ? 0
     : Math.max(-MAX_BANK_DEG, Math.min(MAX_BANK_DEG, base.turnRateDegS * 5.2));
 
-  tr.pitch = dampEase(tr.pitch, targetPitch, safeDt, 0.35);
-  tr.roll = dampEase(tr.roll, targetRoll, safeDt, 0.4);
+  tr.pitch = dampEase(tr.pitch, targetPitch, safeDt, 0.48);
+  tr.roll = dampEase(tr.roll, targetRoll, safeDt, 0.55);
   tr.lifecycle = dampEase(tr.lifecycle, tr.targetLifecycle, safeDt, 0.45);
   tr.lastUpdateT = nowT;
 

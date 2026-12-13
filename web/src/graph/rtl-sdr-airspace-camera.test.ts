@@ -514,4 +514,53 @@ describe("rtl-sdr-airspace camera director", () => {
     expect(smootherstep(0.5)).toBe(0.5);
     expect(smootherstep(1)).toBe(1);
   });
+
+  it("keeps follow-cam eye velocity continuous across to-follow → follow (no spring-zero hitch)", () => {
+    const dir = new AirspaceCameraDirector({
+      overviewHoldS: 1,
+      followHoldS: 8,
+      transitionS: 2.0,
+    });
+    const dt = 1 / 60;
+    const frames: Array<{ phase: string; pos: [number, number, number] }> = [];
+    for (let i = 0; i < 420; i++) {
+      const t = i * dt;
+      const out = dir.step({
+        dt,
+        mode: 0,
+        cameraMode: "follow",
+        reducedMotion: false,
+        yaw: t * 0.03,
+        aspect: 16 / 9,
+        aircraft: makeDemoAircraft(t),
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+      });
+      frames.push({ phase: out.phase, pos: out.position });
+    }
+
+    // Find the first to-follow → follow handoff and compare eye speeds either side.
+    let handoff = -1;
+    for (let i = 1; i < frames.length; i++) {
+      if (frames[i - 1]!.phase === "to-follow" && frames[i]!.phase === "follow") {
+        handoff = i;
+        break;
+      }
+    }
+    expect(handoff).toBeGreaterThan(2);
+    const speedAt = (i: number): number => {
+      const a = frames[i - 1]!.pos;
+      const b = frames[i]!.pos;
+      return Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) / dt;
+    };
+    const before = speedAt(handoff - 1);
+    const after = speedAt(handoff);
+    const after2 = speedAt(Math.min(frames.length - 1, handoff + 1));
+    // Soft springs preserve momentum: post-handoff speed stays within ~2.5× of pre-handoff
+    // (hard-assign + zeroed velocities historically collapsed then spiked).
+    expect(after).toBeGreaterThan(before * 0.25);
+    expect(after).toBeLessThan(before * 2.5 + 40);
+    expect(after2).toBeLessThan(before * 2.8 + 60);
+  });
 });
