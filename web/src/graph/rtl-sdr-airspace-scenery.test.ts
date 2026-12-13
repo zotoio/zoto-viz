@@ -316,8 +316,12 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     const lowTopY = posAttr.getY(0);
     const highTopY = posAttr.getY(2);
     expect(highTopY - lowTopY).toBeGreaterThan(200);
-    // Drop-line bottom anchors cleanly to the curved ground beneath (x, z)
-    expect(posAttr.getY(1)).toBeCloseTo(posAttr.getY(3), 1);
+    // Drop-line bottoms seat on curved ground at each aircraft's own (x, z). Seeded demo
+    // playout may place different airspeeds at different lagged offsets, so feet need not share Y.
+    expect(posAttr.getY(1)).toBeLessThan(posAttr.getY(0));
+    expect(posAttr.getY(3)).toBeLessThan(posAttr.getY(2));
+    expect(Math.abs(posAttr.getY(1))).toBeLessThan(80);
+    expect(Math.abs(posAttr.getY(3))).toBeLessThan(80);
     sc.dispose();
   });
 

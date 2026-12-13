@@ -1,20 +1,26 @@
 /**
  * Per-aircraft ~30s playout buffer with normalised timeline, overshoot-safe Hermite tweening,
- * and airspeed-matched dead-reckoning tail.
+ * centered zero-phase trajectory smoothing, and airspeed-matched dead-reckoning tail.
  *
  * Works like a delayed media playout / NetEQ-style jitter buffer:
- *  - Keeps a rolling ~30s (configurable) sample history per aircraft from live ADS-B / virtual /
- *    demo feeds, with kinematic re-timing so irregular arrivals, duplicates, and micro-bursts do
- *    not stretch chord speed.
+ *  - Keeps a rolling ~30s (configurable, adaptive up to ~60s on sparse feeds) sample history per
+ *    aircraft from live ADS-B / virtual / demo feeds, with kinematic re-timing so irregular
+ *    arrivals, duplicates, and micro-bursts do not stretch chord speed.
  *  - Fast-start ramp-in: `adaptiveDelayS` tracks available buffer span up to the configured target
  *    so newly seen aircraft appear immediately instead of waiting for a full 30s fill. Demo / sim
  *    tracks can seed synthetic history for an instantly silky sky.
- *  - Evaluates velocity-matched cubic Hermite splines (shortest-arc heading, gated tangent blend)
- *    across buffered keyframes for position, speed, climb, yaw, pitch, and bank; circular-arc
- *    dead-reckoning covers late packets with residual-offset blending on recovery.
+ *  - Evaluates velocity-matched cubic Hermite splines, then a centered zero-phase Gaussian /
+ *    local-polynomial low-pass over the buffered window around `playoutT` for (x,y,z). Heading
+ *    follows the smoothed velocity tangent when moving, freezes when slow/ground, and never
+ *    chases missing/null ADS-B track. Circular-arc dead-reckoning covers late packets.
  */
 
-import { RS_HORIZ_METRES, RS_VERT_SCENE_METRES, RS_WORLD_SPAN } from "./rtl-sdr-airspace-geo";
+import {
+  RS_HORIZ_METRES,
+  RS_METRES_PER_WORLD_UNIT,
+  RS_VERT_SCENE_METRES,
+  RS_WORLD_SPAN,
+} from "./rtl-sdr-airspace-geo";
 
 export type MotionSample = {
   t: number;
@@ -121,7 +127,7 @@ export type ContinuousTrackState = {
   ewmaJitterS: number;
   /** Operator-configured playout window (seconds), default {@link DEFAULT_PLAYOUT_BUFFER_S}. */
   configuredTargetDelayS: number;
-  /** Active target delay = configured window + tiny jitter cushion (seconds). */
+  /** Active target delay = configured window + sparse/jitter extension (seconds). */
   targetDelayS: number;
   /** Slewing active playout delay (seconds); ramps with available span up to target. */
   adaptiveDelayS: number;
@@ -157,6 +163,21 @@ export type ContinuousTrackState = {
   gsKt: number;
   vertRateFpm: number;
   lastUpdateT: number;
+  /** Last ADS-B `seenPos` accepted into the buffer (seconds); used for dedup. */
+  lastSeenPos: number | null;
+  /** True when the last confident heading came from a valid track or tangent. */
+  headingConfident: boolean;
+  /** Frozen heading while parked / slow taxi / missing track. */
+  frozenHeading: number;
+  /** True when the aircraft is reported on the ground. */
+  onGround: boolean;
+  /** Recent horizontal displacement (wu) over ~3s for slow-motion gating. */
+  recentDisplaceWu: number;
+  /** Timestamp of the displacement window start. */
+  recentDisplaceT0: number;
+  /** Position at the start of the recent-displacement window. */
+  recentDisplaceX0: number;
+  recentDisplaceZ0: number;
 };
 
 /** Legacy helper default for {@link sampleDelayedPose}. */
@@ -165,15 +186,15 @@ export const DEFAULT_RENDER_DELAY_S = 1.4;
 export const DEFAULT_PLAYOUT_BUFFER_S = 30.0;
 /** Hard floor while interpolating once ≥2 samples exist (warmup may sit at 0). */
 export const MIN_PLAYOUT_DELAY_S = 0.35;
-/** Absolute max configurable playout delay. */
-export const MAX_PLAYOUT_DELAY_S = 45.0;
+/** Absolute max configurable / adaptive playout delay (sparse-cadence extension). */
+export const MAX_PLAYOUT_DELAY_S = 60.0;
 export const MAX_EXTRAPOLATION_S = 6.0;
 export const MAX_BANK_DEG = 22;
 
-/** Sample count ceiling (~1 Hz × 45s + micro-burst headroom). */
-const BUFFER_CAPACITY = 128;
-/** Retain a few seconds past the target window for bracket stability. */
-const BUFFER_HISTORY_MARGIN_S = 6.0;
+/** Sample count ceiling (~1 Hz × 60s + micro-burst headroom). */
+const BUFFER_CAPACITY = 160;
+/** Retain a few seconds past the target window for bracket stability + zero-phase half-window. */
+const BUFFER_HISTORY_MARGIN_S = 10.0;
 const TWO_PI = Math.PI * 2;
 const KNOTS_TO_MPS = 0.514444;
 const MAX_TURN_RATE_DEG_S = 3.6;
@@ -189,6 +210,22 @@ const DELAY_EXPAND_SLEW_PER_S = 0.2;
 const DELAY_RAMP_EXPAND_SLEW_PER_S = 0.5;
 const DELAY_SHRINK_SLEW_PER_S = 0.08;
 const RESIDUAL_DECAY_TAU_S = 0.85;
+
+/** ~4.5 m dead-band so heading-only jitter never injects zero-displacement knots (~0.072 wu). */
+export const POSITION_DEDUP_WU = 4.5 / RS_METRES_PER_WORLD_UNIT;
+/** Groundspeed below this → freeze heading / hold when also barely displacing. */
+export const SLOW_GS_KT = 5.0;
+/** Net displacement over {@link SLOW_DISPLACE_WINDOW_S} below this (~15 m) → treat as stationary. */
+export const SLOW_DISPLACE_WU = 15.0 / RS_METRES_PER_WORLD_UNIT;
+export const SLOW_DISPLACE_WINDOW_S = 3.0;
+/** Prefer smoothed trajectory tangent heading above this airspeed (~18 kt). */
+export const TANGENT_HEADING_MIN_KT = 18.0;
+/** ADS-B interval above this triggers sparse capture-window extension. */
+const SPARSE_INTERVAL_S = 2.6;
+/** Half-width (seconds) of the centered zero-phase Gaussian smoother around playoutT. */
+const ZERO_PHASE_HALF_WINDOW_S = 3.5;
+/** Gaussian σ as a fraction of the half-window. */
+const ZERO_PHASE_SIGMA_FRAC = 0.45;
 
 export function wrapRadians(r: number): number {
   let a = r % TWO_PI;
@@ -263,19 +300,52 @@ export function clampPlayoutBufferS(raw: number | undefined, fallback = DEFAULT_
 }
 
 /**
- * Target delay is the configured playout window (default 30s). Interval/jitter EWMA still drive
- * diagnostics and a tiny safety margin so chronic late packets widen slightly without undoing
- * the long normalised timeline.
+ * Target delay is the configured playout window (default 30s), plus a sparse-cadence extension
+ * that ramps toward 45–60s when arrivals are infrequent so the zero-phase smoother always has
+ * enough distinct knots. Interval/jitter EWMA still add a tiny cushion.
  */
 function computeTargetPlayoutDelay(
   configuredTargetS: number,
   intervalS: number,
   jitterS: number,
+  bufferSpanS = 0,
 ): number {
   const base = clampPlayoutBufferS(configuredTargetS);
   // Tiny jitter cushion (capped) — never the primary delay driver at 30s scale.
   const cushion = Math.min(2.5, Math.max(0, jitterS * 1.5 + Math.max(0, intervalS - 2) * 0.15));
-  return Math.max(MIN_PLAYOUT_DELAY_S, Math.min(MAX_PLAYOUT_DELAY_S, base + cushion));
+  // Sparse feeds (virtual web ADS-B ~2.5–3.5s): extend capture so the centered smoother has room.
+  let sparseExtra = 0;
+  if (intervalS > SPARSE_INTERVAL_S) {
+    const sparseWant = Math.min(
+      MAX_PLAYOUT_DELAY_S,
+      base + Math.min(30, (intervalS - SPARSE_INTERVAL_S) * 10),
+    );
+    // Only grow as real history accumulates — never claim a 60s window with 10s of samples.
+    const spanCap = Math.max(base, bufferSpanS * 0.98);
+    sparseExtra = Math.max(0, Math.min(sparseWant, spanCap) - base);
+  }
+  return Math.max(
+    MIN_PLAYOUT_DELAY_S,
+    Math.min(MAX_PLAYOUT_DELAY_S, base + cushion + sparseExtra),
+  );
+}
+
+export type IngestTelemetrySample = {
+  t: number;
+  x: number;
+  y: number;
+  z: number;
+  /** ADS-B track degrees; null/undefined = missing — never treated as 0° North. */
+  heading?: number | null;
+  gsKt: number;
+  vertRateFpm: number;
+  lifecycle: number;
+  onGround?: boolean;
+  seenPos?: number | null;
+};
+
+function hasValidHeading(heading: number | null | undefined): heading is number {
+  return typeof heading === "number" && Number.isFinite(heading);
 }
 
 function buildBufferedSample(
@@ -315,24 +385,30 @@ function buildBufferedSample(
 
 /** Create a per-aircraft timestamped telemetry playout buffer initialized with the first fix. */
 export function createContinuousTrack(
-  sample: {
-    t: number;
-    x: number;
-    y: number;
-    z: number;
-    heading: number;
-    gsKt: number;
-    vertRateFpm: number;
-    lifecycle: number;
-  },
+  sample: IngestTelemetrySample,
   horizMetres: number = RS_HORIZ_METRES,
   opts?: ContinuousTrackOptions,
 ): ContinuousTrackState {
-  const first = buildBufferedSample(sample, horizMetres);
+  const headingValid = hasValidHeading(sample.heading);
+  const heading = headingValid ? normalizeHeadingDeg(Number(sample.heading)) : 0;
+  const first = buildBufferedSample(
+    {
+      t: sample.t,
+      x: sample.x,
+      y: sample.y,
+      z: sample.z,
+      heading,
+      gsKt: sample.gsKt,
+      vertRateFpm: sample.vertRateFpm,
+      lifecycle: sample.lifecycle,
+    },
+    horizMetres,
+  );
   const initInterval = 1.0;
   const initJitter = 0.04;
   const configured = clampPlayoutBufferS(opts?.targetDelayS);
-  const targetDelayS = computeTargetPlayoutDelay(configured, initInterval, initJitter);
+  const targetDelayS = computeTargetPlayoutDelay(configured, initInterval, initJitter, 0);
+  const onGround = Boolean(sample.onGround);
   const tr: ContinuousTrackState = {
     buffer: [first],
     ewmaIntervalS: initInterval,
@@ -367,6 +443,15 @@ export function createContinuousTrack(
     gsKt: first.gsKt,
     vertRateFpm: first.vertRateFpm,
     lastUpdateT: sample.t,
+    lastSeenPos:
+      sample.seenPos != null && Number.isFinite(sample.seenPos) ? Number(sample.seenPos) : null,
+    headingConfident: headingValid,
+    frozenHeading: first.heading,
+    onGround,
+    recentDisplaceWu: 0,
+    recentDisplaceT0: sample.t,
+    recentDisplaceX0: first.x,
+    recentDisplaceZ0: first.z,
   };
   const seedS = Math.max(0, Number.isFinite(opts?.seedHistoryS) ? Number(opts!.seedHistoryS) : 0);
   if (seedS > 0.5) {
@@ -378,6 +463,9 @@ export function createContinuousTrack(
 /**
  * Backfill synthetic history behind the newest fix along constant heading / airspeed / climb.
  * Used for demo & virtual fast-start so the sky is populated and Hermite-smooth immediately.
+ *
+ * After seeding, the rendered pose is snapped to the playout sample so the first animation
+ * frame does not surge from the newest fix back to a 30s-lagged position.
  */
 export function seedContinuousTrackHistory(
   tr: ContinuousTrackState,
@@ -392,10 +480,14 @@ export function seedContinuousTrackHistory(
   const step = Math.max(0.5, Math.min(2.5, stepS));
   const steps = Math.max(1, Math.min(Math.floor(span / step), BUFFER_CAPACITY - 1));
   const seeded: BufferedTelemetrySample[] = [];
+  // Mild circular arc using a tiny bounded turn rate keeps seeded chords closer to demo
+  // elliptical orbits than a pure straight line (reduces first-live-sample Hermite shock).
+  const turnRate = Math.max(-1.2, Math.min(1.2, tr.turnRateDegPerS || 0));
   for (let i = steps; i >= 1; i--) {
     const dtBack = i * step;
     const t = newest.t - dtBack;
-    const [ux, uz] = headingToUnitXZ(newest.heading);
+    const hdg = normalizeHeadingDeg(newest.heading - turnRate * dtBack);
+    const [ux, uz] = headingToUnitXZ(hdg);
     seeded.push(
       buildBufferedSample(
         {
@@ -403,7 +495,7 @@ export function seedContinuousTrackHistory(
           x: newest.x - ux * newest.speedWorld * dtBack,
           y: Math.max(6, newest.y - newest.vy * dtBack),
           z: newest.z - uz * newest.speedWorld * dtBack,
-          heading: newest.heading,
+          heading: hdg,
           gsKt: newest.gsKt,
           vertRateFpm: newest.vertRateFpm,
           lifecycle: newest.lifecycle,
@@ -419,28 +511,128 @@ export function seedContinuousTrackHistory(
   tr.playoutT = newest.t - tr.adaptiveDelayS;
   tr.playoutMode = tr.buffer.length >= 2 ? "interpolating" : "warmup";
   tr.ewmaIntervalS = step;
+
+  // Sync rendered / residual state to the same evaluator step() will use — no startup surge.
+  syncTrackPoseToPlayout(tr);
+}
+
+/** Snap rendered state to the current playout sample (Hermite ± centered zero-phase). */
+function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
+  const buf = tr.buffer;
+  if (buf.length < 2) {
+    const s = buf[0];
+    if (!s) return;
+    tr.x = s.x;
+    tr.y = s.y;
+    tr.z = s.z;
+    tr.vx = s.vx;
+    tr.vy = s.vy;
+    tr.vz = s.vz;
+    tr.heading = s.heading;
+    tr.frozenHeading = s.heading;
+    tr.gsKt = s.gsKt;
+    tr.vertRateFpm = s.vertRateFpm;
+    tr.lastBaseX = s.x;
+    tr.lastBaseY = s.y;
+    tr.lastBaseZ = s.z;
+    tr.hasLastBase = true;
+    tr.residualX = 0;
+    tr.residualY = 0;
+    tr.residualZ = 0;
+    return;
+  }
+  const [s0, s1] = findBracket(buf, tr.playoutT);
+  let pose = evalHermiteInterval(s0, s1, tr.playoutT);
+  const smooth = evalZeroPhaseTrajectory(buf, tr.playoutT);
+  if (smooth && zeroPhaseWindowBalanced(buf, tr.playoutT)) {
+    pose = {
+      ...pose,
+      x: smooth.x,
+      y: smooth.y,
+      z: smooth.z,
+      vx: smooth.vx,
+      vy: smooth.vy,
+      vz: smooth.vz,
+    };
+  }
+  tr.x = pose.x;
+  tr.y = pose.y;
+  tr.z = pose.z;
+  tr.vx = pose.vx;
+  tr.vy = pose.vy;
+  tr.vz = pose.vz;
+  tr.heading = pose.heading;
+  tr.frozenHeading = pose.heading;
+  tr.gsKt = pose.gsKt;
+  tr.vertRateFpm = pose.vertRateFpm;
+  tr.pitch = pitchFromVy(pose.vy, Math.hypot(pose.vx, pose.vz));
+  tr.roll = 0;
+  tr.lastBaseX = pose.x;
+  tr.lastBaseY = pose.y;
+  tr.lastBaseZ = pose.z;
+  tr.hasLastBase = true;
+  tr.residualX = 0;
+  tr.residualY = 0;
+  tr.residualZ = 0;
+  tr.recentDisplaceX0 = pose.x;
+  tr.recentDisplaceZ0 = pose.z;
+  tr.recentDisplaceT0 = tr.playoutT;
+  tr.recentDisplaceWu = 0;
+}
+
+/** True when the centered smoother has support on both sides of playoutT (avoids edge bias). */
+function zeroPhaseWindowBalanced(
+  buf: readonly BufferedTelemetrySample[],
+  playoutT: number,
+  halfWindowS: number = ZERO_PHASE_HALF_WINDOW_S,
+): boolean {
+  let past = false;
+  let future = false;
+  const minPast = playoutT - Math.min(1.2, halfWindowS * 0.35);
+  const minFuture = playoutT + Math.min(1.2, halfWindowS * 0.35);
+  for (const s of buf) {
+    if (s.t <= minPast) past = true;
+    if (s.t >= minFuture) future = true;
+    if (past && future) return true;
+  }
+  return false;
+}
+
+/** Locate Hermite bracket [s0, s1] for time `t` inside a sorted buffer. */
+function findBracket(
+  buf: BufferedTelemetrySample[],
+  t: number,
+): [BufferedTelemetrySample, BufferedTelemetrySample] {
+  if (buf.length < 2) {
+    const s = buf[0]!;
+    return [s, s];
+  }
+  if (t <= buf[0]!.t) return [buf[0]!, buf[1]!];
+  if (t >= buf[buf.length - 1]!.t) {
+    return [buf[buf.length - 2]!, buf[buf.length - 1]!];
+  }
+  let idx = buf.length - 2;
+  for (let i = buf.length - 2; i >= 0; i--) {
+    if (buf[i]!.t <= t) {
+      idx = i;
+      break;
+    }
+  }
+  return [buf[idx]!, buf[idx + 1]!];
 }
 
 /**
  * Ingest a discrete ADS-B sample into the per-aircraft jitter buffer.
- * Duplicate unchanged frames (re-read at 60 Hz between 1 Hz ticks) are ignored so
+ * Metre-scale position dedup + unchanged `seenPos` ignore heading-only jitter so
  * interval/jitter EWMA and spline knot timestamps remain strictly accurate.
  */
 export function ingestContinuousSample(
   tr: ContinuousTrackState,
-  sample: {
-    t: number;
-    x: number;
-    y: number;
-    z: number;
-    heading: number;
-    gsKt: number;
-    vertRateFpm: number;
-    lifecycle: number;
-  },
+  sample: IngestTelemetrySample,
   horizMetres: number = RS_HORIZ_METRES,
 ): boolean {
   tr.targetLifecycle = sample.lifecycle;
+  tr.onGround = Boolean(sample.onGround);
   const prev = tr.buffer[tr.buffer.length - 1];
   if (!prev) {
     Object.assign(tr, createContinuousTrack(sample, horizMetres));
@@ -448,11 +640,14 @@ export function ingestContinuousSample(
   }
 
   const posDelta = Math.hypot(sample.x - prev.x, sample.z - prev.z, sample.y - prev.y);
-  const hdgDelta = Math.abs(unwrapHeadingDeg(prev.heading, sample.heading) - prev.heading);
   const arrivalElapsed = sample.t - prev.t;
-
-  // Ignore identical repeated frames from the 60 Hz slot buffer while telemetry hasn't updated.
-  if (posDelta < 1e-4 && hdgDelta < 0.05) {
+  const seenPos =
+    sample.seenPos != null && Number.isFinite(sample.seenPos) ? Number(sample.seenPos) : null;
+  // `seenPos` is age-since-fix (seconds), not a fix id — equal ages on distinct coordinates
+  // are legitimate. Only skip when the position itself is inside the metre-scale dead-band.
+  if (posDelta < POSITION_DEDUP_WU) {
+    // Still refresh lifecycle / ground / last-seen metadata without advancing the buffer.
+    if (seenPos != null) tr.lastSeenPos = seenPos;
     return false;
   }
   if (arrivalElapsed <= 1e-3) {
@@ -465,20 +660,71 @@ export function ingestContinuousSample(
     return true;
   }
 
+  // Track recent net displacement for slow/taxi freeze gating.
+  if (sample.t - tr.recentDisplaceT0 >= SLOW_DISPLACE_WINDOW_S) {
+    tr.recentDisplaceWu = Math.hypot(sample.x - tr.recentDisplaceX0, sample.z - tr.recentDisplaceZ0);
+    tr.recentDisplaceT0 = sample.t;
+    tr.recentDisplaceX0 = sample.x;
+    tr.recentDisplaceZ0 = sample.z;
+  } else {
+    tr.recentDisplaceWu = Math.hypot(sample.x - tr.recentDisplaceX0, sample.z - tr.recentDisplaceZ0);
+  }
+
+  const freeze = shouldFreezeMotion(tr, sample.gsKt, posDelta);
+  if (freeze) {
+    // Hold position & freeze heading — do not push a knot that would spin the nose.
+    tr.gsKt = Math.max(0, Number.isFinite(sample.gsKt) ? sample.gsKt : tr.gsKt);
+    tr.vertRateFpm = Number.isFinite(sample.vertRateFpm) ? sample.vertRateFpm : tr.vertRateFpm;
+    if (seenPos != null) tr.lastSeenPos = seenPos;
+    return false;
+  }
+
+  // Resolve heading: never feed missing/null track into the spline (keep last confident).
+  let resolvedHeading = tr.frozenHeading;
+  let headingValid = false;
+  if (hasValidHeading(sample.heading)) {
+    resolvedHeading = normalizeHeadingDeg(Number(sample.heading));
+    headingValid = true;
+    tr.headingConfident = true;
+    tr.frozenHeading = resolvedHeading;
+  } else if (tr.headingConfident) {
+    resolvedHeading = tr.frozenHeading;
+  } else {
+    // Bootstrap from chord when we have never seen a valid track.
+    const chordHdg = normalizeHeadingDeg((Math.atan2(sample.x - prev.x, -(sample.z - prev.z)) * 180) / Math.PI);
+    if (posDelta > POSITION_DEDUP_WU * 2) {
+      resolvedHeading = chordHdg;
+      tr.frozenHeading = chordHdg;
+      tr.headingConfident = true;
+      headingValid = true;
+    } else {
+      resolvedHeading = prev.heading;
+    }
+  }
+
   // Kinematic knot re-timing: place the new sample at prev.t + d/v (reported airspeed)
   // so arrival jitter stretches the adaptive playout delay EWMA, not Hermite chord speed.
-  // Stronger drift correction (35% arrival) keeps the media timeline anchored to wall clock
-  // so playoutT = nowT - delay stays inside the buffer under typical ADS-B jitter.
   const provisionalSpeed = gsKtToWorldSpeed(sample.gsKt, horizMetres);
   let kinematicDt = arrivalElapsed;
-  if (provisionalSpeed > 0.05 && posDelta > 0.05) {
+  if (provisionalSpeed > 0.05 && posDelta > POSITION_DEDUP_WU) {
     kinematicDt = posDelta / provisionalSpeed;
   }
   // Clamp kinematic dt so a GPS glitch can't collapse or explode the media timeline.
   kinematicDt = Math.max(arrivalElapsed * 0.55, Math.min(arrivalElapsed * 1.65, kinematicDt));
   const blendedDt = Math.max(0.18, Math.min(12.0, kinematicDt * 0.65 + arrivalElapsed * 0.35));
-  const retimedSample = { ...sample, t: prev.t + blendedDt };
-  const next = buildBufferedSample(retimedSample, horizMetres);
+  const next = buildBufferedSample(
+    {
+      t: prev.t + blendedDt,
+      x: sample.x,
+      y: sample.y,
+      z: sample.z,
+      heading: resolvedHeading,
+      gsKt: sample.gsKt,
+      vertRateFpm: sample.vertRateFpm,
+      lifecycle: sample.lifecycle,
+    },
+    horizMetres,
+  );
   const elapsed = Math.max(1e-3, next.t - prev.t);
 
   // If reported gsKt is missing or zero while the aircraft clearly moved, infer speed from chord.
@@ -492,8 +738,7 @@ export function ingestContinuousSample(
     next.vz = uz * chordSpeed;
   }
 
-  // Update inter-arrival interval & RFC 3550-style jitter EWMA from *arrival* spacing
-  // (the playout delay should track packet jitter, not the retimed knot spacing).
+  // Update inter-arrival interval & RFC 3550-style jitter EWMA from *arrival* spacing.
   const dtStat = Math.max(0.15, Math.min(15.0, arrivalElapsed));
   if (tr.intervalCount === 0) {
     tr.ewmaIntervalS = dtStat;
@@ -504,32 +749,37 @@ export function ingestContinuousSample(
     tr.ewmaIntervalS = (1 - INTERVAL_EWMA_ALPHA) * tr.ewmaIntervalS + INTERVAL_EWMA_ALPHA * dtStat;
   }
   tr.intervalCount += 1;
+  const spanNow = Math.max(0, next.t - (tr.buffer[0]?.t ?? next.t));
   tr.targetDelayS = computeTargetPlayoutDelay(
     tr.configuredTargetDelayS,
     tr.ewmaIntervalS,
     tr.ewmaJitterS,
+    spanNow,
   );
 
-  // Update smoothed turn rate for bank visualization & bounded dead-reckoning tail.
-  const hUnwrapped = unwrapHeadingDeg(prev.heading, next.heading);
-  const rawTurn = (hUnwrapped - prev.heading) / Math.max(0.15, elapsed);
-  const clampedTurn = Math.max(-MAX_TURN_RATE_DEG_S, Math.min(MAX_TURN_RATE_DEG_S, rawTurn));
-  tr.turnRateDegPerS =
-    tr.intervalCount > 1 ? tr.turnRateDegPerS * 0.45 + clampedTurn * 0.55 : clampedTurn;
+  // Update smoothed turn rate only when heading was confidently sourced (not frozen noise).
+  if (headingValid) {
+    const hUnwrapped = unwrapHeadingDeg(prev.heading, next.heading);
+    const rawTurn = (hUnwrapped - prev.heading) / Math.max(0.15, elapsed);
+    const clampedTurn = Math.max(-MAX_TURN_RATE_DEG_S, Math.min(MAX_TURN_RATE_DEG_S, rawTurn));
+    tr.turnRateDegPerS =
+      tr.intervalCount > 1 ? tr.turnRateDegPerS * 0.45 + clampedTurn * 0.55 : clampedTurn;
+  } else {
+    tr.turnRateDegPerS *= 0.85;
+  }
 
-  // Keep last-ingested kinematics as fallback; playout step overwrites with tweened values.
   tr.gsKt = next.gsKt;
   tr.vertRateFpm = next.vertRateFpm;
+  if (seenPos != null) tr.lastSeenPos = seenPos;
 
   tr.buffer.push(next);
-  // Retain enough history for BOTH the configured target and the still-active playout clock.
-  // When the operator lowers playoutBufferSec, adaptiveDelayS / playoutT slew down slowly —
-  // pruning only to the new smaller target would delete the active Hermite bracket.
+  // Retain enough history for BOTH the configured/adaptive target and the still-active playout clock.
   const activeDelayS = Math.max(
     tr.configuredTargetDelayS,
     tr.targetDelayS,
     tr.adaptiveDelayS,
     Math.max(0, next.t - tr.playoutT),
+    ZERO_PHASE_HALF_WINDOW_S * 2,
   );
   const retainSpan = activeDelayS + BUFFER_HISTORY_MARGIN_S;
   while (
@@ -540,7 +790,6 @@ export function ingestContinuousSample(
     tr.buffer.shift();
   }
   if (tr.buffer.length > BUFFER_CAPACITY) {
-    // Capacity clamp still refuses to drop the active playout bracket.
     while (tr.buffer.length > BUFFER_CAPACITY && tr.buffer[0]!.t < tr.playoutT - 1.0) {
       tr.buffer.shift();
     }
@@ -549,6 +798,23 @@ export function ingestContinuousSample(
     }
   }
   return true;
+}
+
+/** Parked / slow taxi / near-stationary: freeze pose & heading (never spin in place). */
+export function shouldFreezeMotion(
+  tr: Pick<ContinuousTrackState, "onGround" | "recentDisplaceWu">,
+  gsKt: number,
+  posDeltaWu: number,
+): boolean {
+  const gs = Number.isFinite(gsKt) ? gsKt : 0;
+  // Meaningful displacement wins over a bogus low gs report (keep airborne gliding).
+  if (posDeltaWu > SLOW_DISPLACE_WU) return false;
+  if (tr.onGround && gs < 35) return true;
+  if (gs < SLOW_GS_KT && tr.recentDisplaceWu < SLOW_DISPLACE_WU) return true;
+  if (gs < 15 && tr.recentDisplaceWu < SLOW_DISPLACE_WU && posDeltaWu < POSITION_DEDUP_WU * 2.5) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -647,15 +913,97 @@ function evalHermiteInterval(
   );
   const interpHdg = normalizeHeadingDeg(s0.heading + (h1Unwrapped - s0.heading) * u);
   const horizSpeed = Math.hypot(vx, vz);
+  const tangentMinWu = gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT);
   const tangentHdg =
-    horizSpeed > 0.12 ? normalizeHeadingDeg((Math.atan2(vx, -vz) * 180) / Math.PI) : interpHdg;
+    horizSpeed > tangentMinWu
+      ? normalizeHeadingDeg((Math.atan2(vx, -vz) * 180) / Math.PI)
+      : interpHdg;
   // Gate tangent blend so Hermite cusps / velocity reversals cannot snap the nose 180°.
-  const heading = blendTrackAndTangentHeading(interpHdg, tangentHdg, horizSpeed);
+  const heading = blendTrackAndTangentHeading(interpHdg, tangentHdg, horizSpeed, 0.55, 70);
 
   const lifecycle = s0.lifecycle + (s1.lifecycle - s0.lifecycle) * u;
   const gsKt = s0.gsKt + (s1.gsKt - s0.gsKt) * u;
   const vertRateFpm = s0.vertRateFpm + (s1.vertRateFpm - s0.vertRateFpm) * u;
   return { x, y, z, vx, vy, vz, heading, turnRateDegS, lifecycle, gsKt, vertRateFpm };
+}
+
+/**
+ * Centered zero-phase Gaussian low-pass over irregular buffer timestamps around `playoutT`.
+ * Mathematically equivalent to a symmetric FIR / FFT low-pass without uniform-grid Gibbs ringing.
+ * Returns smoothed (x,y,z) and velocity from the kernel-weighted local linear trend.
+ *
+ * Kernel weight reaches exactly 0 at `|dt| = halfWindow` via a Hann taper so samples entering
+ * or leaving the window cannot discontinuity-spike the normalised position.
+ */
+export function evalZeroPhaseTrajectory(
+  buf: readonly BufferedTelemetrySample[],
+  playoutT: number,
+  halfWindowS: number = ZERO_PHASE_HALF_WINDOW_S,
+): {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+} | null {
+  if (buf.length < 2) return null;
+  const hw = Math.max(0.75, halfWindowS);
+  const sigma = Math.max(0.35, hw * ZERO_PHASE_SIGMA_FRAC);
+  const inv2s2 = 1 / (2 * sigma * sigma);
+
+  let wSum = 0;
+  let x = 0;
+  let y = 0;
+  let z = 0;
+  // Weighted linear regression t→position for zero-phase velocity (centered at playoutT).
+  let wt = 0;
+  let wt2 = 0;
+  let wx = 0;
+  let wy = 0;
+  let wz = 0;
+  let wtx = 0;
+  let wty = 0;
+  let wtz = 0;
+
+  for (const s of buf) {
+    const dt = s.t - playoutT;
+    const adt = Math.abs(dt);
+    if (!(adt < hw)) continue;
+    // Hann taper → continuous 0 at the cutoff (avoids sparse-feed entry/exit spikes).
+    const taper = 0.5 * (1 + Math.cos((Math.PI * adt) / hw));
+    const w = Math.exp(-dt * dt * inv2s2) * taper;
+    if (!(w > 1e-8)) continue;
+    wSum += w;
+    x += w * s.x;
+    y += w * s.y;
+    z += w * s.z;
+    wt += w * dt;
+    wt2 += w * dt * dt;
+    wx += w * s.x;
+    wy += w * s.y;
+    wz += w * s.z;
+    wtx += w * dt * s.x;
+    wty += w * dt * s.y;
+    wtz += w * dt * s.z;
+  }
+  if (!(wSum > 1e-6)) return null;
+
+  x /= wSum;
+  y /= wSum;
+  z /= wSum;
+
+  // Slope = Cov(t,p) / Var(t); when variance collapses fall back to Hermite later.
+  const det = wSum * wt2 - wt * wt;
+  let vx = 0;
+  let vy = 0;
+  let vz = 0;
+  if (Math.abs(det) > 1e-8) {
+    vx = (wSum * wtx - wt * wx) / det;
+    vy = (wSum * wty - wt * wy) / det;
+    vz = (wSum * wtz - wt * wz) / det;
+  }
+  return { x, y, z, vx, vy, vz };
 }
 
 function evalCircularDeadReckon(
@@ -725,11 +1073,6 @@ export function stepContinuousTrack(
   const safeDt = Math.max(0, Math.min(0.2, Number.isFinite(dt) ? dt : 1 / 60));
   if (opts?.targetDelayS != null) {
     tr.configuredTargetDelayS = clampPlayoutBufferS(opts.targetDelayS);
-    tr.targetDelayS = computeTargetPlayoutDelay(
-      tr.configuredTargetDelayS,
-      tr.ewmaIntervalS,
-      tr.ewmaJitterS,
-    );
   }
   const buf = tr.buffer;
   if (buf.length === 0) {
@@ -756,6 +1099,12 @@ export function stepContinuousTrack(
   const newest = buf[buf.length - 1]!;
   const oldest = buf[0]!;
   const spanAvailable = Math.max(0, newest.t - oldest.t);
+  tr.targetDelayS = computeTargetPlayoutDelay(
+    tr.configuredTargetDelayS,
+    tr.ewmaIntervalS,
+    tr.ewmaJitterS,
+    spanAvailable,
+  );
 
   // Grow/shrink delay in lockstep with the playout clock (Codex P2):
   //   playoutAdvance = dt − delayDelta  ⇒  adaptiveDelayS === nowT − playoutT always.
@@ -804,18 +1153,81 @@ export function stepContinuousTrack(
     base = evalHermiteInterval(buf[0]!, buf[1]!, oldest.t);
   } else if (tr.playoutT <= newest.t) {
     tr.playoutMode = "interpolating";
-    // Locate bracketing interval [buf[i], buf[i+1]]
-    let idx = buf.length - 2;
-    for (let i = buf.length - 2; i >= 0; i--) {
-      if (buf[i]!.t <= tr.playoutT) {
-        idx = i;
-        break;
+    const [s0, s1] = findBracket(buf, tr.playoutT);
+    base = evalHermiteInterval(s0, s1, tr.playoutT);
+    // Centered zero-phase low-pass over the playout buffer for silky (x,y,z).
+    // Skip when the window is one-sided (near buffer edges) to avoid forward/back bias surges.
+    const smooth = evalZeroPhaseTrajectory(buf, tr.playoutT);
+    if (smooth && zeroPhaseWindowBalanced(buf, tr.playoutT)) {
+      const horiz = Math.hypot(smooth.vx, smooth.vz);
+      const tangentMin = gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT);
+      let heading = base.heading;
+      if (horiz > tangentMin) {
+        heading = normalizeHeadingDeg((Math.atan2(smooth.vx, -smooth.vz) * 180) / Math.PI);
+        tr.frozenHeading = heading;
+        tr.headingConfident = true;
+      } else if (tr.headingConfident) {
+        heading = tr.frozenHeading;
       }
+      // Softly blend Hermite ↔ zero-phase. Reject position blends that would rubber-band
+      // backwards along the current track (Gaussian mean can lag when a new knot arrives).
+      const blend = Math.min(0.85, (buf.length - 2) / 12);
+      let sx = base.x * (1 - blend) + smooth.x * blend;
+      let sy = base.y * (1 - blend) + smooth.y * blend;
+      let sz = base.z * (1 - blend) + smooth.z * blend;
+      const spd = Math.hypot(base.vx, base.vz);
+      if (spd > 0.08 && tr.hasLastBase) {
+        const stepDot = (sx - tr.x) * base.vx + (sz - tr.z) * base.vz;
+        const hermiteDot = (base.x - tr.x) * base.vx + (base.z - tr.z) * base.vz;
+        if (stepDot < -1e-4 && hermiteDot >= -1e-4) {
+          sx = base.x;
+          sy = base.y;
+          sz = base.z;
+        }
+      }
+      // Rate-limit zero-phase contribution so a newly ingested knot cannot discontinuity-spike
+      // the rendered pose (Hann taper covers playoutT continuity; this covers buffer-set changes).
+      if (tr.hasLastBase && safeDt > 0) {
+        const maxStep = Math.max(0.04, Math.max(spd, gsKtToWorldSpeed(base.gsKt)) * safeDt * 1.65);
+        const jump = Math.hypot(sx - tr.x, sy - tr.y, sz - tr.z);
+        if (jump > maxStep) {
+          const k = maxStep / jump;
+          sx = tr.x + (sx - tr.x) * k;
+          sy = tr.y + (sy - tr.y) * k;
+          sz = tr.z + (sz - tr.z) * k;
+        }
+      }
+      base = {
+        ...base,
+        x: sx,
+        y: sy,
+        z: sz,
+        vx: base.vx * (1 - blend) + smooth.vx * blend,
+        vy: base.vy * (1 - blend) + smooth.vy * blend,
+        vz: base.vz * (1 - blend) + smooth.vz * blend,
+        heading,
+        turnRateDegS: horiz > tangentMin ? base.turnRateDegS * 0.5 : 0,
+      };
     }
-    base = evalHermiteInterval(buf[idx]!, buf[idx + 1]!, tr.playoutT);
   } else {
     tr.playoutMode = "dead-reckoning";
     base = evalCircularDeadReckon(newest, tr.turnRateDegPerS, tr.playoutT - newest.t);
+  }
+
+  // Slow / ground guard at playout time: freeze heading & kill phantom horizontal velocity.
+  const freezeNow =
+    tr.onGround ||
+    base.gsKt < SLOW_GS_KT ||
+    (tr.recentDisplaceWu < SLOW_DISPLACE_WU && base.gsKt < 15);
+  if (freezeNow) {
+    base = {
+      ...base,
+      vx: 0,
+      vz: 0,
+      heading: tr.frozenHeading,
+      turnRateDegS: 0,
+      gsKt: Math.min(base.gsKt, SLOW_GS_KT),
+    };
   }
 
   // On any mode transition (e.g., warmup -> interpolating, or dead-reckoning -> interpolating
@@ -863,15 +1275,22 @@ export function stepContinuousTrack(
   tr.gsKt = base.gsKt;
   tr.vertRateFpm = base.vertRateFpm;
 
-  // Smooth attitude (heading, pitch, realistic turn bank) with longer taus so
-  // discrete ADS-B heading/vert-rate steps never twitch the airframe or follow-cam.
-  const hUnwrapped = unwrapHeadingDeg(tr.heading, base.heading);
-  const hBlend = safeDt > 0 ? 1 - Math.exp(-safeDt / 0.38) : 1;
-  tr.heading = normalizeHeadingDeg(tr.heading + (hUnwrapped - tr.heading) * hBlend);
+  // Smooth attitude (heading, pitch, realistic turn bank). Slow/ground freezes heading
+  // hard; airborne uses a longer tau so discrete ADS-B track steps never twitch.
+  if (freezeNow) {
+    tr.heading = tr.frozenHeading;
+    tr.turnRateDegPerS = 0;
+  } else {
+    const hUnwrapped = unwrapHeadingDeg(tr.heading, base.heading);
+    const hTau = Math.hypot(base.vx, base.vz) > gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT) ? 0.55 : 1.1;
+    const hBlend = safeDt > 0 ? 1 - Math.exp(-safeDt / hTau) : 1;
+    tr.heading = normalizeHeadingDeg(tr.heading + (hUnwrapped - tr.heading) * hBlend);
+    tr.frozenHeading = tr.heading;
+  }
 
   const horizSpeed = Math.hypot(base.vx, base.vz);
-  const targetPitch = pitchFromVy(base.vy, horizSpeed);
-  const targetRoll = reducedMotion
+  const targetPitch = freezeNow ? 0 : pitchFromVy(base.vy, horizSpeed);
+  const targetRoll = reducedMotion || freezeNow
     ? 0
     : Math.max(-MAX_BANK_DEG, Math.min(MAX_BANK_DEG, base.turnRateDegS * 5.2));
 
@@ -880,10 +1299,9 @@ export function stepContinuousTrack(
   tr.lifecycle = dampEase(tr.lifecycle, tr.targetLifecycle, safeDt, 0.45);
   tr.lastUpdateT = nowT;
 
-  // Retain the configured ~30s (+margin) window. Only drop samples that are both
-  // behind playout and outside the target span — otherwise ramp-in trim collapses
-  // available span and caps adaptiveDelay far below the 30s target.
-  const oldestAllowed = newest.t - (tr.configuredTargetDelayS + BUFFER_HISTORY_MARGIN_S);
+  // Retain the adaptive capture window (+margin + zero-phase half-window).
+  const retainTarget = Math.max(tr.configuredTargetDelayS, tr.targetDelayS);
+  const oldestAllowed = newest.t - (retainTarget + BUFFER_HISTORY_MARGIN_S);
   while (
     buf.length > 4 &&
     buf[0]!.t < oldestAllowed &&

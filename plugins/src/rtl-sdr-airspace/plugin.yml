@@ -147,12 +147,13 @@ config:
     type: number
     default: 30
     min: 5
-    max: 45
+    max: 60
     step: 1
     hint: >-
-      Normalised aircraft animation delay window (default 30s). Telemetry is tweened/eased
-      across this rolling buffer so irregular ADS-B arrivals never jerk the airframe, camera,
-      or labels. Newly seen aircraft ramp in from available samples (demo feeds seed history).
+      Normalised aircraft animation delay window (default 30s; sparse feeds adaptively extend
+      toward 60s). Telemetry is zero-phase-smoothed across this rolling buffer so irregular
+      ADS-B arrivals never jerk the airframe, camera, or labels. Newly seen aircraft ramp in
+      from available samples (demo feeds seed history).
   - key: reducedMotion
     label: reduced motion
     type: boolean

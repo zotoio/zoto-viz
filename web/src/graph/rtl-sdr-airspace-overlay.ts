@@ -774,20 +774,23 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
       hud.cameraPhase === "follow" && hud.followedCallsign
         ? `FOLLOW ${hud.followedCallsign}`
         : hud.cameraPhase.toUpperCase();
-    const bufTag =
-      hud.bufferDelayMs && hud.bufferDelayMs > 0
-        ? ` · buf ${(hud.bufferDelayMs / 1000).toFixed(1)}s`
-        : "";
     const targetS =
       hud.bufferTargetMs && hud.bufferTargetMs > 0 ? (hud.bufferTargetMs / 1000).toFixed(1) : "30.0";
     const spanS =
       hud.bufferSpanMs && hud.bufferSpanMs > 0 ? (hud.bufferSpanMs / 1000).toFixed(1) : undefined;
+    // Show active capture depth (span) when it differs from delay — adaptive sparse extension.
+    const bufTag =
+      hud.bufferDelayMs && hud.bufferDelayMs > 0
+        ? spanS
+          ? ` · buf ${spanS}s/${(hud.bufferDelayMs / 1000).toFixed(1)}s`
+          : ` · buf ${(hud.bufferDelayMs / 1000).toFixed(1)}s`
+        : "";
     hudPillEl.title =
       `Click to switch Local RTL-SDR / Virtual ADS-B location` +
       (hud.bufferDelayMs !== undefined
         ? ` · Playout buffer: ${(hud.bufferDelayMs / 1000).toFixed(1)}s` +
           ` (target ${targetS}s` +
-          (spanS ? `, span ${spanS}s` : "") +
+          (spanS ? `, capture ${spanS}s` : "") +
           `, jitter ±${hud.bufferJitterMs ?? 0} ms, ${hud.interpolatingCount ?? 0}/${hud.aircraftCount} spline-buffered)`
         : "");
 

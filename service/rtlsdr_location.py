@@ -308,6 +308,15 @@ def _float(v: Any, default: float = 0.0) -> float:
         return default
 
 
+def _optional_float(v: Any) -> float | None:
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def _parse_adsbx_v2(doc: dict[str, Any], *, max_aircraft: int = 24) -> list[dict[str, Any]]:
     rows = doc.get("ac") or doc.get("aircraft")
     if not isinstance(rows, list):
@@ -327,7 +336,8 @@ def _parse_adsbx_v2(doc: dict[str, Any], *, max_aircraft: int = 24) -> list[dict
         except (TypeError, ValueError):
             continue
         alt_raw = row.get("alt_baro")
-        if alt_raw == "ground":
+        on_ground = alt_raw == "ground" or bool(row.get("ground") or row.get("on_ground"))
+        if on_ground:
             alt_ft = 0.0
         elif alt_raw is not None:
             alt_ft = _float(alt_raw, _float(row.get("alt_geom"), 0.0))
@@ -335,25 +345,35 @@ def _parse_adsbx_v2(doc: dict[str, Any], *, max_aircraft: int = 24) -> list[dict
             alt_ft = _float(row.get("alt_geom"), 0.0)
         # Skip stationary ground vehicles / parked aircraft with zero speed & altitude
         gs = _float(row.get("gs"), _float(row.get("tas"), 0.0))
-        if alt_ft <= 50.0 and gs < 35.0:
+        if (on_ground or alt_ft <= 50.0) and gs < 35.0:
             continue
         callsign = str(row.get("flight") or row.get("r") or "").strip()
-        track = _float(row.get("track"), _float(row.get("true_heading"), 0.0)) % 360.0
+        # Preserve missing track as absent — never snap to 0° North.
+        track = _optional_float(row.get("track"))
+        if track is None:
+            track = _optional_float(row.get("true_heading"))
         vr = _float(row.get("baro_rate"), _float(row.get("geom_rate"), 0.0))
         rssi_db = _float(row.get("rssi"), -18.0)
         rssi = max(0.35, min(1.0, (rssi_db + 35.0) / 28.0))
+        seen_pos = _optional_float(row.get("seen_pos"))
+        if seen_pos is None:
+            seen_pos = _optional_float(row.get("seen"))
         item: dict[str, Any] = {
             "icao": hex_id,
             "callsign": callsign,
             "lat": lat_f,
             "lon": lon_f,
             "altFt": max(0.0, alt_ft),
-            "track": track,
             "gsKt": max(0.0, gs),
             "vertRateFpm": vr,
             "rssiDb": rssi_db,
             "rssi": rssi,
+            "onGround": on_ground,
         }
+        if track is not None:
+            item["track"] = track % 360.0
+        if seen_pos is not None:
+            item["seenPos"] = max(0.0, seen_pos)
         squawk = str(row.get("squawk") or "").strip()
         if squawk:
             item["squawk"] = squawk
@@ -390,7 +410,7 @@ def _parse_opensky(doc: dict[str, Any], *, max_aircraft: int = 24) -> list[dict[
         if on_ground and gs_kt < 35.0:
             continue
         callsign = str(st[1] or "").strip()
-        track = _float(st[10], 0.0) % 360.0
+        track = _optional_float(st[10])
         vr_fpm = _float(st[11], 0.0) * 196.85
         item: dict[str, Any] = {
             "icao": hex_id,
@@ -398,12 +418,14 @@ def _parse_opensky(doc: dict[str, Any], *, max_aircraft: int = 24) -> list[dict[
             "lat": float(lat),
             "lon": float(lon),
             "altFt": alt_ft,
-            "track": track,
             "gsKt": gs_kt,
             "vertRateFpm": vr_fpm,
             "rssiDb": -16.0,
             "rssi": 0.78,
+            "onGround": on_ground,
         }
+        if track is not None:
+            item["track"] = track % 360.0
         if len(st) > 14 and st[14]:
             item["squawk"] = str(st[14]).strip()
         out.append(item)

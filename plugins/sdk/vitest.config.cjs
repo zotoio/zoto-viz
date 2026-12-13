@@ -11,6 +11,9 @@ module.exports = {
       "talker-slots.test.ts",
       "rtl-sdr-airspace-motion.test.ts",
       "rtl-sdr-airspace-geo.test.ts",
+      "rtl-sdr-airspace-astro.test.ts",
+      "rtl-sdr-airspace-weather-meta.test.ts",
+      "rtl-sdr-airspace-livery.test.ts",
     ],
   },
   esbuild: {

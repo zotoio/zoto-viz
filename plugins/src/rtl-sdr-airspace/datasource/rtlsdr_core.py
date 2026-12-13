@@ -131,6 +131,30 @@ def dongle_available() -> bool:
     return proc.returncode == 0 and "Found" in out
 
 
+def _optional_float(v: Any) -> float | None:
+    """Parse a numeric ADS-B field, preserving missing / non-numeric as None."""
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_on_ground(row: dict[str, Any], alt_baro: Any) -> bool:
+    if alt_baro == "ground":
+        return True
+    for key in ("ground", "on_ground", "onground"):
+        raw = row.get(key)
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return bool(raw)
+        if isinstance(raw, str) and raw.strip().lower() in ("1", "true", "yes", "ground"):
+            return True
+    return False
+
+
 def parse_aircraft_json(text: str) -> list[dict[str, Any]]:
     try:
         doc = json.loads(text)
@@ -156,27 +180,39 @@ def parse_aircraft_json(text: str) -> list[dict[str, Any]]:
         flight = row.get("flight")
         callsign = str(flight).strip() if flight is not None else ""
         alt_baro = row.get("alt_baro")
-        alt_geom = row.get("geom_alt")
-        alt = alt_geom if alt_geom is not None else alt_baro
-        try:
-            alt_ft = float(alt) if alt is not None else 0.0
-        except (TypeError, ValueError):
+        alt_geom = row.get("geom_alt") if "geom_alt" in row else row.get("alt_geom")
+        on_ground = _parse_on_ground(row, alt_baro)
+        if on_ground:
             alt_ft = 0.0
-        track = _float(row.get("track"), 0.0)
+        else:
+            alt = alt_geom if alt_geom is not None else alt_baro
+            try:
+                alt_ft = float(alt) if alt is not None else 0.0
+            except (TypeError, ValueError):
+                alt_ft = 0.0
+        # Never default missing track to 0° (North) — omit so the client freezes last heading.
+        track = _optional_float(row.get("track"))
         gs = _float(row.get("gs"), _float(row.get("speed"), 0.0))
         vr = _float(row.get("baro_rate"), _float(row.get("geom_rate"), 0.0))
         rssi_db = _float(row.get("rssi"), -30.0)
+        seen_pos = _optional_float(row.get("seen_pos"))
+        if seen_pos is None:
+            seen_pos = _optional_float(row.get("seen"))
         item: dict[str, Any] = {
             "icao": hex_id,
             "callsign": callsign,
             "lat": lat_f,
             "lon": lon_f,
             "altFt": alt_ft,
-            "track": track,
             "gsKt": gs,
             "vertRateFpm": vr,
             "rssiDb": rssi_db,
+            "onGround": on_ground,
         }
+        if track is not None:
+            item["track"] = track % 360.0
+        if seen_pos is not None:
+            item["seenPos"] = max(0.0, seen_pos)
         squawk = str(row.get("squawk") or "").strip()
         if squawk:
             item["squawk"] = squawk
@@ -187,6 +223,72 @@ def parse_aircraft_json(text: str) -> list[dict[str, Any]]:
         if reg:
             item["reg"] = reg
         out.append(item)
+    return out
+
+
+# Drop position reports older than this (readsb `seen_pos` seconds since last fix).
+STALE_SEEN_POS_S = 15.0
+# Treat lat/lon as unchanged below ~4 m (≈ 3.6e-5°).
+_POS_DEDUP_DEG = 3.6e-5
+
+
+def filter_stale_aircraft_positions(
+    rows: list[dict[str, Any]],
+    last_accepted: dict[str, tuple[float, float, float | None]],
+    *,
+    stale_seen_pos_s: float = STALE_SEEN_POS_S,
+) -> list[dict[str, Any]]:
+    """
+    Drop or hold stale / duplicate ADS-B positions so re-polled unchanged frames never
+    re-advance the client trajectory. Mutates `last_accepted` in place keyed by ICAO.
+    """
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        icao = str(row.get("icao") or "").strip().lower()
+        if not icao:
+            continue
+        try:
+            lat = float(row["lat"])
+            lon = float(row["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        seen_pos = row.get("seenPos")
+        try:
+            seen_f = float(seen_pos) if seen_pos is not None else None
+        except (TypeError, ValueError):
+            seen_f = None
+        if seen_f is not None and seen_f > stale_seen_pos_s:
+            # Keep last accepted coordinates if we have them; otherwise skip entirely.
+            prev = last_accepted.get(icao)
+            if prev is None:
+                continue
+            held = dict(row)
+            held["lat"], held["lon"] = prev[0], prev[1]
+            if prev[2] is not None:
+                held["seenPos"] = prev[2]
+            out.append(held)
+            continue
+        prev = last_accepted.get(icao)
+        if prev is not None:
+            dlat = abs(lat - prev[0])
+            dlon = abs(lon - prev[1])
+            same_pos = dlat < _POS_DEDUP_DEG and dlon < _POS_DEDUP_DEG
+            # `seenPos` is age-since-fix (seconds), NOT a fix id — equal ages on distinct
+            # coordinates are legitimate fresh reports. Only hold when position is unchanged.
+            if same_pos:
+                held = dict(row)
+                held["lat"], held["lon"] = prev[0], prev[1]
+                if prev[2] is not None:
+                    held["seenPos"] = prev[2]
+                out.append(held)
+                continue
+        last_accepted[icao] = (lat, lon, seen_f)
+        out.append(row)
+    # Drop ICAOs that disappeared so a later reappearance is treated as fresh.
+    live = {str(r.get("icao") or "").strip().lower() for r in out}
+    for key in list(last_accepted.keys()):
+        if key not in live:
+            del last_accepted[key]
     return out
 
 
@@ -445,11 +547,17 @@ def _serialise_aircraft(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "lat": float(row.get("lat") or 0),
             "lon": float(row.get("lon") or 0),
             "altFt": float(row.get("altFt") or 0),
-            "track": float(row.get("track") or 0),
             "gsKt": float(row.get("gsKt") or 0),
             "vertRateFpm": float(row.get("vertRateFpm") or 0),
             "rssi": float(row.get("rssi")) if row.get("rssi") is not None else _rssi_norm(rssi_db),
+            "onGround": bool(row.get("onGround")),
         }
+        track = _optional_float(row.get("track"))
+        if track is not None:
+            item["track"] = track % 360.0
+        seen_pos = _optional_float(row.get("seenPos"))
+        if seen_pos is not None:
+            item["seenPos"] = max(0.0, seen_pos)
         if row.get("squawk"):
             item["squawk"] = str(row["squawk"])
         if row.get("aircraftType"):
@@ -538,6 +646,8 @@ class RtlSdrService:
         self._sweep_started = 0.0
         self._last_sweep: dict[str, Any] | None = None
         self._peak_mhz: float | None = None
+        # ICAO → (lat, lon, seenPos) of last accepted position advance.
+        self._accepted_pos: dict[str, tuple[float, float, float | None]] = {}
 
     def _readsb_cmd(self, out_dir: Path) -> list[str]:
         readsb = _tool("readsb")
@@ -676,6 +786,7 @@ class RtlSdrService:
                 self._stop_locked()
             web_ac, provider = rtlsdr_location.poll_virtual_adsb(loc_lat, loc_lon, range_nm)
             if web_ac:
+                web_ac = filter_stale_aircraft_positions(web_ac, self._accepted_pos)
                 return build_payload(
                     mode=want,
                     live=True,
@@ -688,6 +799,7 @@ class RtlSdrService:
                     location_name=loc_name,
                     range_nm=range_nm,
                 )
+            self._accepted_pos.clear()
             return build_payload(
                 mode=want,
                 live=False,
@@ -722,17 +834,36 @@ class RtlSdrService:
         if not self._live:
             return build_payload(
                 mode=want, live=False, simulated=True,
-                aircraft=self._sim.aircraft(), source="local", range_nm=range_nm,
+                aircraft=self._sim.aircraft(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON),
+                receiver_lat=DEFAULT_RECEIVER_LAT,
+                receiver_lon=DEFAULT_RECEIVER_LON,
+                source="local",
+                location_name=rtlsdr_location.DEFAULT_NAME,
+                range_nm=range_nm,
             )
         ac, stats = self._read_adsb()
-        if ac:
-            self._last_stats = stats
+        if not ac:
+            self._accepted_pos.clear()
+            return build_payload(
+                mode=want,
+                live=True,
+                simulated=True,
+                aircraft=self._sim.aircraft(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON),
+                stats={**stats, "warmup": True},
+                receiver_lat=DEFAULT_RECEIVER_LAT,
+                receiver_lon=DEFAULT_RECEIVER_LON,
+                source="local",
+                location_name=rtlsdr_location.DEFAULT_NAME,
+                range_nm=range_nm,
+            )
+        ac = filter_stale_aircraft_positions(ac, self._accepted_pos)
+        self._last_stats = stats
         return build_payload(
             mode=want,
             live=True,
-            simulated=not ac,
-            aircraft=ac or self._sim.aircraft(),
-            stats=stats if ac else {**stats, "warmup": True},
+            simulated=False,
+            aircraft=ac,
+            stats=stats,
             receiver_lat=DEFAULT_RECEIVER_LAT,
             receiver_lon=DEFAULT_RECEIVER_LON,
             source="local",
