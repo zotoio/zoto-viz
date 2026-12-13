@@ -15,6 +15,7 @@ import {
   followCharacteristicSizeWu,
   followChaseDistanceWu,
   followChaseFillFractions,
+  followNearPlaneWu,
   smootherstep,
   type CameraDirectorInput,
   type TrackedAircraft,
@@ -630,6 +631,74 @@ describe("rtl-sdr-airspace camera director", () => {
     const nose = FOLLOW_SHOTS.find((s) => s.kind === "nose-three-quarter")!;
     expect(nose.back).toBeGreaterThan(0.7);
     expect(Math.abs(nose.side)).toBeLessThan(nose.back);
+  });
+
+  it("director propagates size-aware near so ultrawide follow does not clip the aircraft", () => {
+    const aircraft = makeDemoAircraft(0);
+    const target = aircraft[0]!;
+    const size = followCharacteristicSizeWu(target.visualScale);
+    const expectedNear = followNearPlaneWu(size);
+    expect(expectedNear).toBeLessThan(0.5);
+
+    const dir = new AirspaceCameraDirector({
+      overviewHoldS: 0.2,
+      followHoldS: 8,
+      transitionS: 0.4,
+    });
+    const aspect = 32 / 9;
+    let last = dir.step({
+      dt: 0,
+      mode: 0,
+      cameraMode: "follow",
+      reducedMotion: true,
+      yaw: 0,
+      aspect,
+      aircraft,
+      userActive: false,
+      userInputSeq: 0,
+      userResetSeq: 0,
+      focusHash: target.hash,
+    });
+    const stepFollow = (dt: number) =>
+      dir.step({
+        dt,
+        mode: 0,
+        cameraMode: "follow",
+        reducedMotion: true,
+        yaw: 0,
+        aspect,
+        aircraft,
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+        focusHash: target.hash,
+      });
+
+    for (let i = 0; i < 40; i++) {
+      last = stepFollow(0.1);
+      if (last.phase === "follow" && last.followWeight >= 0.999) break;
+    }
+    expect(last.phase).toBe("follow");
+    expect(last.followWeight).toBe(1);
+    expect(last.followedHash).toBe(target.hash);
+
+    // Let follow springs settle onto the close chase pose.
+    for (let i = 0; i < 60; i++) last = stepFollow(0.1);
+
+    const depth = Math.hypot(
+      last.position[0] - target.x,
+      last.position[1] - target.y,
+      last.position[2] - target.z,
+    );
+    // Close chase on 32:9 — well under the old overview-scale stand-off.
+    expect(depth).toBeLessThan(size * FOLLOW_CHASE_DIST_MAX_MUL * 1.5);
+    expect(depth).toBeLessThan(2.5);
+    // Production path used to emit near≈1.2, which sits beyond this depth on 32:9.
+    expect(last.near).toBeLessThan(depth * 0.5);
+    expect(last.near).toBeLessThanOrEqual(expectedNear + 1e-6);
+    expect(last.near).toBeGreaterThanOrEqual(0.04);
+    // Must not keep the old followWeight lerp floor of 1.2 wu.
+    expect(last.near).toBeLessThan(0.5);
   });
 
   it("frames all 4 Sydney demo aircraft cleanly inside the overview frustum across aspect ratios", () => {

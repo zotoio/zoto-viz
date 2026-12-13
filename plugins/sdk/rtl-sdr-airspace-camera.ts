@@ -171,6 +171,12 @@ export function followCharacteristicSizeWu(
   return Math.max(0.12, s * ext);
 }
 
+/** Size-aware follow near clip (world units) — must stay below chase stand-off. */
+export function followNearPlaneWu(sizeWu: number): number {
+  const size = Math.max(1e-4, Number.isFinite(sizeWu) ? sizeWu : 1e-4);
+  return Math.max(0.04, Math.min(0.8, size * 0.2));
+}
+
 /**
  * Projected fill fractions (width / height / min) for a characteristic size at a
  * chase distance, given vertical FOV and viewport aspect.
@@ -214,7 +220,7 @@ export function followChaseDistanceWu(
   const fill = Math.max(0.15, Math.min(0.5, FOLLOW_CHASE_TARGET_FILL));
   const ideal = size / (2 * refHalf * fill);
   // Near-plane safety: keep stand-off beyond the follow near clip (~0.2× size).
-  const nearClearance = Math.max(0.04, Math.min(0.8, size * 0.2)) * 3;
+  const nearClearance = followNearPlaneWu(size) * 3;
   const lo = Math.max(size * FOLLOW_CHASE_DIST_MIN_MUL, nearClearance);
   const hi = Math.max(lo, size * FOLLOW_CHASE_DIST_MAX_MUL);
   return Math.max(lo, Math.min(hi, ideal));
@@ -436,7 +442,7 @@ export function computeFollowPose(
     position: [ex, ey, ez],
     target: [ax, ay, az],
     fov,
-    near: Math.max(0.04, Math.min(0.8, sizeWu * 0.2)),
+    near: followNearPlaneWu(sizeWu),
   };
 }
 
@@ -540,6 +546,33 @@ export class AirspaceCameraDirector {
       aim: [t[0], t[1], t[2]],
       fov: f,
     };
+  }
+
+  /**
+   * Blend overview vs size-aware follow near planes, and keep the clip behind the
+   * followed subject so close ultrawide chases are not eaten by a 1.2 wu floor.
+   */
+  private resolveNear(
+    overviewNear: number,
+    followedAc: TrackedAircraft | undefined,
+  ): number {
+    const followNear =
+      followedAc !== undefined
+        ? followNearPlaneWu(followCharacteristicSizeWu(followedAc.visualScale))
+        : 0.12;
+    const w = Math.max(0, Math.min(1, this.followWeight));
+    let near = lerp(overviewNear, followNear, w);
+    if (followedAc && w > 0.05) {
+      const subjectDist = Math.hypot(
+        this.eye[0] - followedAc.x,
+        this.eye[1] - followedAc.y,
+        this.eye[2] - followedAc.z,
+      );
+      if (Number.isFinite(subjectDist) && subjectDist > 1e-4) {
+        near = Math.min(near, Math.max(0.04, subjectDist * 0.25));
+      }
+    }
+    return near;
   }
 
   private setCurrentFromSnap(snap: PoseSnap): void {
@@ -653,6 +686,11 @@ export class AirspaceCameraDirector {
     this.lastUserInputSeq = input.userInputSeq;
     this.lastUserResetSeq = input.userResetSeq;
 
+    const yieldFollowed =
+      this.followedHash !== null
+        ? input.aircraft.find((c) => c.hash === this.followedHash)
+        : undefined;
+
     const beginUserResume = (): void => {
       this.cooldownRemaining = 0;
       this.transFrom = this.snapFromLive(input);
@@ -692,7 +730,7 @@ export class AirspaceCameraDirector {
         position: [this.eye[0], this.eye[1], this.eye[2]],
         target: [this.aim[0], this.aim[1], this.aim[2]],
         fov: this.fov,
-        near: 1.5,
+        near: this.resolveNear(overviewPose.near, yieldFollowed),
         far: 32_000,
         userYielded: true,
         phase: this.phase,
@@ -711,7 +749,7 @@ export class AirspaceCameraDirector {
           position: [this.eye[0], this.eye[1], this.eye[2]],
           target: [this.aim[0], this.aim[1], this.aim[2]],
           fov: this.fov,
-          near: 1.5,
+          near: this.resolveNear(overviewPose.near, yieldFollowed),
           far: 32_000,
           userYielded: true,
           phase: this.phase,
@@ -892,7 +930,7 @@ export class AirspaceCameraDirector {
       position: [this.eye[0], this.eye[1], this.eye[2]],
       target: [this.aim[0], this.aim[1], this.aim[2]],
       fov: this.fov,
-      near: lerp(2.0, 1.2, this.followWeight),
+      near: this.resolveNear(overviewPose.near, followedAc),
       far: 32_000,
       userYielded: false,
       phase: this.phase,
