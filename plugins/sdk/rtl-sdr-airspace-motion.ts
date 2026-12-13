@@ -16,9 +16,11 @@
  */
 
 import {
+  metresToWorldUnits as metresToWorldUnitsGeo,
+  RS_FT_TO_METRES,
   RS_HORIZ_METRES,
   RS_METRES_PER_WORLD_UNIT,
-  RS_VERT_SCENE_METRES,
+  RS_VERTICAL_SCALE,
   RS_WORLD_SPAN,
 } from "./rtl-sdr-airspace-geo";
 
@@ -149,6 +151,10 @@ export type ContinuousTrackState = {
   residualX: number;
   residualY: number;
   residualZ: number;
+  /** Critically-damped residual velocities (world units / second). */
+  residualVX: number;
+  residualVY: number;
+  residualVZ: number;
   /** Previous raw (pre-residual) pose for seamless transition offset computation. */
   lastBaseX: number;
   lastBaseY: number;
@@ -219,7 +225,37 @@ const DELAY_EXPAND_SLEW_PER_S = 0.2;
  */
 const DELAY_RAMP_EXPAND_SLEW_PER_S = 0.5;
 const DELAY_SHRINK_SLEW_PER_S = 0.08;
-const RESIDUAL_DECAY_TAU_S = 0.85;
+/**
+ * Critically-damped residual spring angular frequency (rad/s).
+ * ω ≈ 4 → ~1 s settle for large corrections without overshoot (half-life ≈ 0.35 s).
+ */
+export const RESIDUAL_SPRING_OMEGA = 4.0;
+/** Heading yaw spring ω (rad/s) while airborne — calm, non-twitchy. */
+export const HEADING_SPRING_OMEGA = 3.2;
+/** Pitch / roll spring ω (rad/s). */
+export const ATTITUDE_SPRING_OMEGA = 4.5;
+
+/**
+ * Exact critically-damped spring step (frame-rate independent).
+ * Same analytical form as the camera director spring — no overshoot, composes over dt.
+ */
+export function criticalSpringStep(
+  x: number,
+  v: number,
+  to: number,
+  omega: number,
+  dt: number,
+): [number, number] {
+  const h = Math.max(0, Number.isFinite(dt) ? dt : 0);
+  const w = Math.max(0, Number.isFinite(omega) ? omega : 0);
+  if (h === 0 || w <= 0) return [x, v];
+  const d = x - to;
+  const e = Math.exp(-w * h);
+  const c = v + w * d;
+  const nx = to + (d + c * h) * e;
+  const nv = (v - w * c * h) * e;
+  return [nx, nv];
+}
 
 /** ~4.5 m dead-band at the default 50 km radar span (see {@link positionDedupWu}). */
 export const POSITION_DEDUP_WU = 4.5 / RS_METRES_PER_WORLD_UNIT;
@@ -235,8 +271,7 @@ const YAW_RATE_FILTER_TAU_S = 1.2;
 
 /** Convert a physical length (metres) into world units for the active radar span. */
 export function metresToWorldUnits(metres: number, horizMetres: number = RS_HORIZ_METRES): number {
-  const span = Math.max(10_000, Number.isFinite(horizMetres) ? horizMetres : RS_HORIZ_METRES);
-  return metres * (RS_WORLD_SPAN / span);
+  return metresToWorldUnitsGeo(metres, horizMetres);
 }
 
 /** Position dedup dead-band in world units (~4.5 m), scaled to `horizMetres`. */
@@ -328,12 +363,17 @@ export function gsKtToWorldSpeed(gsKt: number, horizMetres: number = RS_HORIZ_ME
   return kt * KNOTS_TO_MPS * (RS_WORLD_SPAN / span);
 }
 
-/** Convert vertical rate (ft/min) into world Y units per second matching `altFtToSceneMetres`. */
-export function vertRateFpmToWorldVy(vertRateFpm: number): number {
+/**
+ * Convert vertical rate (ft/min) into world Y units per second using the same
+ * metres-per-world-unit × {@link RS_VERTICAL_SCALE} mapping as altitude.
+ */
+export function vertRateFpmToWorldVy(
+  vertRateFpm: number,
+  horizMetres: number = RS_HORIZ_METRES,
+): number {
   const fpm = Number.isFinite(vertRateFpm) ? vertRateFpm : 0;
-  const ftPerSec = fpm / 60;
-  const sceneMPerSec = ftPerSec * 0.0245;
-  return (sceneMPerSec / RS_VERT_SCENE_METRES) * RS_WORLD_SPAN;
+  const metresPerSec = (fpm * RS_FT_TO_METRES) / 60;
+  return metresToWorldUnits(metresPerSec, horizMetres) * RS_VERTICAL_SCALE;
 }
 
 function headingToUnitXZ(headingDeg: number): [number, number] {
@@ -496,6 +536,9 @@ export function createContinuousTrack(
     residualX: 0,
     residualY: 0,
     residualZ: 0,
+    residualVX: 0,
+    residualVY: 0,
+    residualVZ: 0,
     lastBaseX: first.x,
     lastBaseY: first.y,
     lastBaseZ: first.z,
@@ -566,7 +609,7 @@ export function seedContinuousTrackHistory(
         {
           t,
           x: newest.x - ux * newest.speedWorld * dtBack,
-          y: Math.max(6, newest.y - newest.vy * dtBack),
+          y: Math.max(0, newest.y - newest.vy * dtBack),
           z: newest.z - uz * newest.speedWorld * dtBack,
           heading: hdg,
           headingKnown: newest.headingKnown,
@@ -613,6 +656,9 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
     tr.residualX = 0;
     tr.residualY = 0;
     tr.residualZ = 0;
+    tr.residualVX = 0;
+    tr.residualVY = 0;
+    tr.residualVZ = 0;
     return;
   }
   const [s0, s1] = findBracket(buf, tr.playoutT);
@@ -649,6 +695,9 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
   tr.residualX = 0;
   tr.residualY = 0;
   tr.residualZ = 0;
+  tr.residualVX = 0;
+  tr.residualVY = 0;
+  tr.residualVZ = 0;
   tr.recentDisplaceX0 = pose.x;
   tr.recentDisplaceZ0 = pose.z;
   tr.recentDisplaceT0 = tr.playoutT;
@@ -1165,7 +1214,7 @@ function evalCircularDeadReckon(
   const vy = anchor.vy;
   return {
     x: anchor.x + dx,
-    y: Math.max(6, anchor.y + vy * dt),
+    y: Math.max(0, anchor.y + vy * dt),
     z: anchor.z + dz,
     vx: ux * v,
     vy,
@@ -1355,8 +1404,7 @@ export function stepContinuousTrack(
   // On any mode transition (e.g., warmup -> interpolating, or dead-reckoning -> interpolating
   // when a late packet arrives), compare against the constant-velocity predicted continuation
   // (`prevRendered + prevV * dt`) so true discontinuities blend smoothly without canceling `v * dt`.
-  // Absorb predicted→base discontinuities into residual (cap magnitude so huge teleports
-  // still hard-reset via ingest). Previously jumps ≥120 snapped with no blend.
+  // Absorb predicted→base discontinuities into a critically-damped residual spring (~1 s settle).
   if (tr.hasLastBase) {
     const predX = tr.lastBaseX + tr.residualX + tr.vx * safeDt;
     const predY = tr.lastBaseY + tr.residualY + tr.vy * safeDt;
@@ -1371,6 +1419,7 @@ export function stepContinuousTrack(
       tr.residualX = jumpX * scale;
       tr.residualY = jumpY * scale;
       tr.residualZ = jumpZ * scale;
+      // Preserve continuity of residual velocity (no impulse) so the spring does not kick.
     }
   }
   tr.lastBaseX = base.x;
@@ -1378,17 +1427,22 @@ export function stepContinuousTrack(
   tr.lastBaseZ = base.z;
   tr.hasLastBase = true;
 
-  // Exponentially decay any residual transition offset smoothly toward zero
-  const decay = Math.exp(-safeDt / RESIDUAL_DECAY_TAU_S);
-  tr.residualX *= decay;
-  tr.residualY *= decay;
-  tr.residualZ *= decay;
-  if (Math.abs(tr.residualX) < 1e-4) tr.residualX = 0;
-  if (Math.abs(tr.residualY) < 1e-4) tr.residualY = 0;
-  if (Math.abs(tr.residualZ) < 1e-4) tr.residualZ = 0;
+  // Critically-damped residual → 0 (frame-rate independent, no overshoot).
+  {
+    const [nx, nvx] = criticalSpringStep(tr.residualX, tr.residualVX, 0, RESIDUAL_SPRING_OMEGA, safeDt);
+    const [ny, nvy] = criticalSpringStep(tr.residualY, tr.residualVY, 0, RESIDUAL_SPRING_OMEGA, safeDt);
+    const [nz, nvz] = criticalSpringStep(tr.residualZ, tr.residualVZ, 0, RESIDUAL_SPRING_OMEGA, safeDt);
+    tr.residualX = Math.abs(nx) < 1e-5 ? 0 : nx;
+    tr.residualY = Math.abs(ny) < 1e-5 ? 0 : ny;
+    tr.residualZ = Math.abs(nz) < 1e-5 ? 0 : nz;
+    tr.residualVX = Math.abs(nvx) < 1e-6 ? 0 : nvx;
+    tr.residualVY = Math.abs(nvy) < 1e-6 ? 0 : nvy;
+    tr.residualVZ = Math.abs(nvz) < 1e-6 ? 0 : nvz;
+  }
 
   tr.x = base.x + tr.residualX;
-  tr.y = Math.max(6, base.y + tr.residualY);
+  // Floor only for airborne clearance; ground seating is applied in scenery against DEM.
+  tr.y = Math.max(0, base.y + tr.residualY);
   tr.z = base.z + tr.residualZ;
   tr.vx = base.vx;
   tr.vy = base.vy;
@@ -1397,8 +1451,7 @@ export function stepContinuousTrack(
   tr.gsKt = base.gsKt;
   tr.vertRateFpm = base.vertRateFpm;
 
-  // Smooth attitude (heading, pitch, realistic turn bank). Slow/ground freezes heading
-  // hard; airborne uses a longer tau so discrete ADS-B track steps never twitch.
+  // Smooth attitude with critically-damped springs (heading / pitch) + filtered yaw→bank.
   const headingOld = tr.heading;
   if (freezeNow) {
     tr.heading = tr.frozenHeading;
@@ -1406,11 +1459,17 @@ export function stepContinuousTrack(
     tr.yawRateDegPerS = dampEase(tr.yawRateDegPerS, 0, safeDt, YAW_RATE_FILTER_TAU_S);
   } else {
     const hUnwrapped = unwrapHeadingDeg(tr.heading, base.heading);
-    const hTau = Math.hypot(base.vx, base.vz) > gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT) ? 0.55 : 1.1;
-    const hBlend = safeDt > 0 ? 1 - Math.exp(-safeDt / hTau) : 1;
-    tr.heading = normalizeHeadingDeg(tr.heading + (hUnwrapped - tr.heading) * hBlend);
+    // Represent heading as a 1-D spring on the unwrapped branch (yaw slerp equivalent for scalars).
+    const hOmega =
+      Math.hypot(base.vx, base.vz) > gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT)
+        ? HEADING_SPRING_OMEGA
+        : HEADING_SPRING_OMEGA * 0.55;
+    // Instantaneous heading rate as spring velocity proxy (deg/s).
+    const hVel =
+      safeDt > 1e-6 ? shortestHeadingDeltaDeg(tr.heading - headingOld) / safeDt : 0;
+    const [nh] = criticalSpringStep(tr.heading, hVel, hUnwrapped, hOmega, safeDt);
+    tr.heading = normalizeHeadingDeg(nh);
     tr.frozenHeading = tr.heading;
-    // Bank from filtered *rendered* yaw rate (not raw knot-to-knot ADS-B track diffs).
     const yawInstant =
       safeDt > 1e-6 ? shortestHeadingDeltaDeg(tr.heading - headingOld) / safeDt : 0;
     tr.yawRateDegPerS = dampEase(tr.yawRateDegPerS, yawInstant, safeDt, YAW_RATE_FILTER_TAU_S);
@@ -1422,8 +1481,12 @@ export function stepContinuousTrack(
       ? 0
       : Math.max(-MAX_BANK_DEG, Math.min(MAX_BANK_DEG, tr.yawRateDegPerS * BANK_PER_YAW_RATE));
 
-  tr.pitch = dampEase(tr.pitch, targetPitch, safeDt, 0.48);
-  tr.roll = dampEase(tr.roll, targetRoll, safeDt, 0.55);
+  {
+    const [np] = criticalSpringStep(tr.pitch, 0, targetPitch, ATTITUDE_SPRING_OMEGA, safeDt);
+    const [nr] = criticalSpringStep(tr.roll, 0, targetRoll, ATTITUDE_SPRING_OMEGA * 0.9, safeDt);
+    tr.pitch = np;
+    tr.roll = nr;
+  }
   tr.lifecycle = dampEase(tr.lifecycle, tr.targetLifecycle, safeDt, 0.45);
   tr.lastUpdateT = nowT;
 
@@ -1614,7 +1677,7 @@ export function sampleDelayedPose(
     const lead = Math.min(4.0, renderT - last.t);
     return {
       x: last.x + vx * lead,
-      y: Math.max(10, last.y + vy * lead),
+      y: Math.max(0, last.y + vy * lead),
       z: last.z + vz * lead,
       heading: last.heading,
       pitch: pitchFromVertRate(last.vertRate),

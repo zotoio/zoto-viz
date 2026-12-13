@@ -3,6 +3,7 @@ import {
   blendTrackAndTangentHeading,
   clampPlayoutBufferS,
   createContinuousTrack,
+  criticalSpringStep,
   DEFAULT_PLAYOUT_BUFFER_S,
   evalHermiteInterval,
   evalZeroPhaseTrajectory,
@@ -13,13 +14,20 @@ import {
   MAX_PLAYOUT_DELAY_S,
   pitchFromPhysical,
   POSITION_DEDUP_WU,
+  RESIDUAL_SPRING_OMEGA,
   seedContinuousTrackHistory,
   shortestHeadingDeltaDeg,
   stepContinuousTrack,
   summarizeMotionTelemetry,
   unwrapHeadingDeg,
+  vertRateFpmToWorldVy,
 } from "./rtl-sdr-airspace-motion";
-import { RS_WORLD_SPAN, altFtToSceneMetres, RS_VERT_SCENE_METRES } from "./rtl-sdr-airspace-geo";
+import {
+  altFtToWorldHeight,
+  RS_FT_TO_METRES,
+  RS_VERTICAL_SCALE,
+  RS_WORLD_SPAN,
+} from "./rtl-sdr-airspace-geo";
 
 describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
   it("clamps playout buffer config into the supported range", () => {
@@ -521,7 +529,7 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
       const vertRateFpm = alt_amp * alt_freq * Math.cos(t * alt_freq + p0) * 60;
       const x = (east_m / horizMetres) * RS_WORLD_SPAN;
       const z = (-north_m / horizMetres) * RS_WORLD_SPAN;
-      const y = (altFtToSceneMetres(altFt) / RS_VERT_SCENE_METRES) * RS_WORLD_SPAN;
+      const y = altFtToWorldHeight(altFt);
       return { t, x, y, z, heading: trackHdg, gsKt, vertRateFpm, lifecycle: 1 };
     }
 
@@ -1326,5 +1334,101 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(peak).toBeLessThan(10);
     expect(mean).toBeGreaterThan(vWorld * 0.45);
     expect(mean).toBeLessThan(vWorld * 1.35);
+  });
+
+  it("criticalSpringStep has no overshoot, converges, and is frame-rate independent", () => {
+    // No overshoot from rest toward a step target.
+    let x = 0;
+    let v = 0;
+    let maxX = 0;
+    const target = 10;
+    for (let i = 0; i < 600; i++) {
+      [x, v] = criticalSpringStep(x, v, target, RESIDUAL_SPRING_OMEGA, 1 / 60);
+      maxX = Math.max(maxX, x);
+    }
+    expect(maxX).toBeLessThanOrEqual(target + 1e-6);
+    expect(x).toBeCloseTo(target, 3);
+    expect(Math.abs(v)).toBeLessThan(1e-3);
+
+    // 60 fps vs 144 fps over the same wall time → same state (within float noise).
+    let x60 = 0;
+    let v60 = 0;
+    let x144 = 0;
+    let v144 = 0;
+    const wall = 1.0;
+    const steps60 = Math.round(wall * 60);
+    const steps144 = Math.round(wall * 144);
+    for (let i = 0; i < steps60; i++) {
+      [x60, v60] = criticalSpringStep(x60, v60, target, RESIDUAL_SPRING_OMEGA, wall / steps60);
+    }
+    for (let i = 0; i < steps144; i++) {
+      [x144, v144] = criticalSpringStep(x144, v144, target, RESIDUAL_SPRING_OMEGA, wall / steps144);
+    }
+    expect(Math.abs(x60 - x144)).toBeLessThan(1e-4);
+    expect(Math.abs(v60 - v144)).toBeLessThan(1e-3);
+  });
+
+  it("blends stale / jumped updates through the residual spring without popping", () => {
+    const horizMetres = 50_000;
+    const gsKt = 300;
+    const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 80, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 12, seedHistoryS: 12 },
+    );
+    const dt = 1 / 60;
+    let last = stepContinuousTrack(track, 0, dt, false, { targetDelayS: 12 });
+    for (let f = 1; f <= 300; f++) {
+      const simT = f * dt;
+      if (f % 60 === 0) {
+        ingestContinuousSample(
+          track,
+          {
+            t: simT,
+            x: vWorld * (f / 60),
+            y: 80,
+            z: 0,
+            heading: 90,
+            gsKt,
+            vertRateFpm: 0,
+            lifecycle: 1,
+          },
+          horizMetres,
+        );
+      }
+      last = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 12 });
+    }
+    const beforeX = last.x;
+    // Medium discontinuity (~100 wu) — must not teleport in one frame.
+    ingestContinuousSample(
+      track,
+      {
+        t: 6,
+        x: beforeX + 100,
+        y: 80,
+        z: 0,
+        heading: 90,
+        gsKt,
+        vertRateFpm: 0,
+        lifecycle: 1,
+      },
+      horizMetres,
+    );
+    const after = stepContinuousTrack(track, 6 + dt, dt, false, { targetDelayS: 12 });
+    expect(Math.abs(after.x - beforeX)).toBeLessThan(50);
+    // After ~1 s of spring settle the residual should be nearly gone.
+    for (let f = 0; f < 90; f++) {
+      stepContinuousTrack(track, 6 + dt * (f + 2), dt, false, { targetDelayS: 12 });
+    }
+    expect(Math.hypot(track.residualX, track.residualY, track.residualZ)).toBeLessThan(5);
+  });
+
+  it("vertRateFpmToWorldVy matches shared altitude vertical scale", () => {
+    const fpm = 1800;
+    const metresPerSec = (fpm * RS_FT_TO_METRES) / 60;
+    const expected = (metresPerSec / 62.5) * RS_VERTICAL_SCALE;
+    expect(vertRateFpmToWorldVy(fpm)).toBeCloseTo(expected, 6);
+    expect(vertRateFpmToWorldVy(0)).toBe(0);
   });
 });

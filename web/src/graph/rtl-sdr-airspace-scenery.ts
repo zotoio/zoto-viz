@@ -11,6 +11,7 @@ import {
 import {
   altFtToWorldHeight,
   earthCurvatureNormal,
+  gearClearanceWu,
   horizRangeOpacity,
   localToLatLon,
   RS_HORIZ_METRES,
@@ -57,7 +58,8 @@ const MAX_AIR = AIR_SLOTS * AIR_PER_SLOT;
 const WORLD_SPAN = RS_WORLD_SPAN;
 const MAX_SPEC_BINS = 64;
 const TRAIL_LEN = 32;
-const TRAIL_MIN_STEP_DIST = 6;
+/** Minimum trail commit distance (~90 m at default span); kept modest vs true-scale airframes. */
+const TRAIL_MIN_STEP_DIST = 1.45;
 const TRAIL_MAX_STEP_S = 0.2;
 const MAX_STALKS = 48;
 
@@ -87,9 +89,11 @@ type RenderedSlot = {
   rssi: number;
   liverySlot: number;
   airframe: number;
+  aircraftType: string;
   gsKt: number;
   altFt: number;
   vertRateFpm: number;
+  onGround: boolean;
   opacity: number;
   cr: number;
   cg: number;
@@ -392,7 +396,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     let activeRibbonCount = 0;
     for (const rs of renderedSlots) {
       const dist = Math.hypot(rs.x - camPos[0], rs.y - camPos[1], rs.z - camPos[2]);
-      const targetScale = distanceAwareAircraftScale(dist, rs.rssi, rs.airframe);
+      const targetScale = distanceAwareAircraftScale(dist, rs.rssi, rs.airframe, {
+        aircraftType: rs.aircraftType || undefined,
+      });
       const prevS = displayScale[rs.index] ?? 0;
       // dt===0 is the cameraPose refine pass: keep prior scale (never snap to a new target).
       const s =
@@ -403,8 +409,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
           : targetScale;
       displayScale[rs.index] = s;
 
-      const sEff = s * (0.4 + rs.opacity * 0.6);
-      rs.mesh.scale.setScalar(sEff);
+      // Opacity only affects material alpha — never shrink true-scale geometry with lifecycle fade.
+      rs.mesh.scale.setScalar(s);
 
       // `rs.index` is the stable pool slot, not the RSSI-rank position in `activeAircraft`.
       for (const tAc of activeAircraft) {
@@ -627,11 +633,14 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       rssi: number;
       livery: number;
       airframe: number;
+      aircraftType: string;
+      onGround: boolean;
       cr: number;
       cg: number;
       cb: number;
     };
     const rows: Row[] = [];
+    const gearWu = gearClearanceWu(horizMetres);
 
     for (let s = 0; s < AIR_SLOTS; s++) {
       for (let j = 0; j < AIR_PER_SLOT; j++) {
@@ -670,9 +679,20 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         // Prefer live feed / packed gs; default 0 so Hermite uses chord inference instead of a fake 280 kt cruise.
         const gsKt = liveAc ? liveAc.gsKt : gsSlot > 0 ? gsSlot * 600 : 0;
         const altFt = liveAc ? liveAc.altFt : altFtSlot > 0 ? altFtSlot * 50_000 : rawAltSlot * 25_000;
-        // True calibrated height above the local curved terrain surface!
-        const altHeightWorld = altFtSlot > 0 || liveAc ? altFtToWorldHeight(altFt) : Math.max(12, rawAltSlot * WORLD_SPAN);
-        const onGround = Boolean(liveAc?.onGround) || altFt <= 0;
+        const airframe = read(slot, base + 6);
+        const aircraftType =
+          (liveAc?.aircraftType && String(liveAc.aircraftType)) ||
+          getLiverySpec(liveryIdFromSlot(read(slot, base + 5))).defaultType ||
+          "";
+        const onGround =
+          Boolean(liveAc?.onGround) || altFt <= 0 || (altFt < 50 && gsKt < 40);
+        // True geometric altitude above local DEM, shared vertical scale with terrain.
+        // Ground / taxi traffic sits at gear clearance (not an arbitrary airborne floor).
+        let altHeightWorld =
+          altFtSlot > 0 || liveAc
+            ? altFtToWorldHeight(altFt, horizMetres)
+            : Math.max(0, rawAltSlot * WORLD_SPAN);
+        if (onGround) altHeightWorld = gearWu;
         const seenPos =
           liveAc?.seenPos != null && Number.isFinite(liveAc.seenPos) ? Number(liveAc.seenPos) : null;
 
@@ -688,7 +708,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
           lifecycle,
           rssi,
           livery: read(slot, base + 5),
-          airframe: read(slot, base + 6),
+          airframe,
+          aircraftType,
+          onGround,
           cr: read(slot, base + 10),
           cg: read(slot, base + 11),
           cb: read(slot, base + 12),
@@ -771,9 +793,11 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         targetDelayS: lastPlayoutBufferS,
       });
 
-      // Requirement 5: seat aircraft strictly at `curvedGroundSurfaceY(x, z) + calibratedAltHeight`
+      // Seat aircraft at DEM surface + true altitude (gear clearance when on ground / taxi).
       const surfaceY = earthGround.sampleSurfaceYAt(pose.x, pose.z);
-      const worldY = surfaceY + Math.max(8, pose.y);
+      const heightAbove =
+        row.onGround || trState.onGround ? gearWu : Math.max(gearWu, pose.y);
+      const worldY = surfaceY + heightAbove;
 
       const rangeFade = horizRangeOpacity(pose.x, pose.z, WORLD_SPAN);
       const targetOp = row.lifecycle * rangeFade;
@@ -830,16 +854,17 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       // Distance/time-spaced 32-segment contrail spine anchored strictly behind tail exhaust
       const basis = aircraftBasisFromHeading(pose.heading, pose.pitch);
       const estScale =
-        displayScale[poolIdx] && displayScale[poolIdx]! > 1
+        displayScale[poolIdx] && displayScale[poolIdx]! > 1e-4
           ? displayScale[poolIdx]!
           : distanceAwareAircraftScale(
               Math.hypot(pose.x - lastCamPos[0], worldY - lastCamPos[1], pose.z - lastCamPos[2]),
               row.rssi,
               row.airframe,
+              { aircraftType: row.aircraftType },
             );
       // Camera-independent world-space trail anchor so zooming between Overview and Follow
       // never shifts or kinks the recorded 3D contrail spine.
-      const tailBack = 9.0;
+      const tailBack = Math.max(0.15, estScale * 1.75);
       const exX = pose.x - basis.fwd3[0] * tailBack;
       const exY = worldY - basis.fwd3[1] * tailBack;
       const exZ = pose.z - basis.fwd3[2] * tailBack;
@@ -872,9 +897,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       }
 
       // Vertical altitude drop-line strictly from aircraft down to curved Earth surface beneath it
-      const groundAnchorY = surfaceY + 1.0;
+      const groundAnchorY = surfaceY + gearWu * 0.25;
       dropVerts[dropI++] = pose.x;
-      dropVerts[dropI++] = Math.max(groundAnchorY + 2, worldY - 5);
+      dropVerts[dropI++] = Math.max(groundAnchorY + gearWu, worldY - Math.max(gearWu, estScale * 0.8));
       dropVerts[dropI++] = pose.z;
       dropVerts[dropI++] = pose.x;
       dropVerts[dropI++] = groundAnchorY;
@@ -885,8 +910,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const [nx, ny, nz] = earthCurvatureNormal(pose.x, pose.z);
       surfNorm.set(nx, ny, nz);
       surfQuat.setFromUnitVectors(upVec, surfNorm);
-      pos.set(pose.x, groundAnchorY + 0.5, pose.z);
-      const ringS = 1.05 + row.rssi * 0.55 * pulse;
+      pos.set(pose.x, groundAnchorY + gearWu * 0.15, pose.z);
+      const ringS = Math.max(0.35, estScale * 2.2) * (0.9 + 0.2 * row.rssi * pulse);
       scale.set(ringS, 1, ringS);
       m.compose(pos, surfQuat, scale);
       groundRings.setMatrixAt(ringCount, m);
@@ -916,10 +941,12 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         rssi: row.rssi,
         liverySlot: row.livery,
         airframe: row.airframe,
+        aircraftType: row.aircraftType,
         // Labels share the same tweened playout state as the airframe / follow-cam.
         gsKt: pose.gsKt ?? trState.gsKt ?? row.gsKt,
         altFt: row.altFt,
         vertRateFpm: pose.vertRateFpm ?? trState.vertRateFpm ?? row.vertFpm,
+        onGround: row.onGround,
         opacity: nextOp,
         cr: row.cr,
         cg: row.cg,

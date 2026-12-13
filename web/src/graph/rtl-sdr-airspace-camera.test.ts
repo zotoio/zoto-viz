@@ -14,14 +14,13 @@ import {
   type TrackedAircraft,
 } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
 import {
-  altFtToSceneMetres,
+  altFtToWorldHeight,
   clampHorizRange,
   llToLocal,
-  RS_ALT_BASE_Y,
   RS_HORIZ_METRES,
-  RS_VERT_SCENE_METRES,
   RS_WORLD_SPAN,
 } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import { trueScaleForAircraft } from "../../../plugins/sdk/rtl-sdr-airspace-scale";
 
 function makeDemoAircraft(t = 0): TrackedAircraft[] {
   const origin = { lat: -33.874, lon: 151.206 };
@@ -31,6 +30,7 @@ function makeDemoAircraft(t = 0): TrackedAircraft[] {
     { hash: 303, p0: 3.3, drift: 0.04, alt: 22000, rssi: 0.71 },
     { hash: 404, p0: 4.8, drift: -0.04, alt: 4500, rssi: 0.64 },
   ];
+  const visualScale = trueScaleForAircraft("A320");
   return specs.map((s) => {
     const ang = s.p0 + t * 0.05;
     const lat = origin.lat + Math.sin(ang) * 0.35 + s.drift * Math.sin(t * 0.11);
@@ -41,18 +41,17 @@ function makeDemoAircraft(t = 0): TrackedAircraft[] {
       ((Math.atan2(dlon * Math.cos((origin.lat * Math.PI) / 180), dlat) * 180) / Math.PI + 360) % 360;
     const [rawX, , rawZ] = llToLocal(lat, lon, origin);
     const [xM, zM] = clampHorizRange(rawX, rawZ);
-    const yM = altFtToSceneMetres(s.alt);
     return {
       hash: s.hash,
       x: (xM / RS_HORIZ_METRES) * RS_WORLD_SPAN,
-      y: (yM / RS_VERT_SCENE_METRES) * RS_WORLD_SPAN + RS_ALT_BASE_Y,
+      y: altFtToWorldHeight(s.alt),
       z: (zM / RS_HORIZ_METRES) * RS_WORLD_SPAN,
       heading,
       pitch: 1.5,
       roll: 6,
       rssi: s.rssi,
       lifecycle: 1,
-      visualScale: 14,
+      visualScale,
     };
   });
 }
@@ -502,14 +501,18 @@ describe("rtl-sdr-airspace camera director", () => {
     }
   });
 
-  it("scales aircraft smoothly with camera distance (crisp up close, readable in overview)", () => {
-    const nearJet = distanceAwareAircraftScale(95, 0.8, 0);
-    const midJet = distanceAwareAircraftScale(650, 0.8, 0);
-    const farJet = distanceAwareAircraftScale(1800, 0.8, 0);
-    expect(nearJet).toBeLessThan(midJet);
-    expect(midJet).toBeLessThan(farJet);
-    expect(nearJet).toBeGreaterThan(10);
-    expect(farJet).toBeLessThan(28);
+  it("scales aircraft smoothly with camera distance (true scale up close, min pixels far away)", () => {
+    const nearJet = distanceAwareAircraftScale(2, 0.8, 0, { aircraftType: "A320" });
+    const midJet = distanceAwareAircraftScale(200, 0.8, 0, { aircraftType: "A320" });
+    const farJet = distanceAwareAircraftScale(1800, 0.8, 0, { aircraftType: "A320" });
+    expect(nearJet).toBeLessThanOrEqual(midJet + 1e-9);
+    expect(midJet).toBeLessThanOrEqual(farJet + 1e-9);
+    // Near: true physical scale (≪ old arbitrary 11–22).
+    expect(nearJet).toBeGreaterThan(0.05);
+    expect(nearJet).toBeLessThan(0.25);
+    // Far: boosted but clamped (never balloons).
+    expect(farJet).toBeGreaterThan(nearJet);
+    expect(farJet).toBeLessThan(nearJet * 12.5);
     expect(smootherstep(0)).toBe(0);
     expect(smootherstep(0.5)).toBe(0.5);
     expect(smootherstep(1)).toBe(1);

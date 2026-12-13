@@ -5,6 +5,11 @@
  * manual user orbit/zoom interaction.
  */
 
+import {
+  distanceAwareAircraftScale as physicalDistanceAwareAircraftScale,
+  MODEL_JET_LENGTH,
+} from "./rtl-sdr-airspace-scale";
+
 /** Meta slot index for camera mode (`0 = auto`, `1 = overview`, `2 = follow`). */
 export const RS_META_CAMERA_MODE = 21;
 
@@ -62,7 +67,8 @@ export const DEFAULT_DIRECTOR_CONFIG: Readonly<CameraDirectorConfig> = {
   userCooldownS: 18,
   userResumeS: 2.8,
   reducedMotionTimeScale: 1.35,
-  minCamAltY: 42,
+  /** ~25 m above sea-level origin; scenery also clamps against DEM. */
+  minCamAltY: 0.4,
 };
 
 export type CameraDirectorInput = {
@@ -111,24 +117,33 @@ export type CameraDirectorPose = {
 
 type FollowShotSpec = {
   kind: FollowShotKind;
-  /** Distance behind aircraft along flight path (negative = ahead for 3/4 nose shot). */
+  /** Stand-off behind aircraft along flight path, in body-lengths (negative = ahead). */
   back: number;
-  /** Lateral starboard (+right) or port (-left) stand-off distance. */
+  /** Lateral starboard (+right) / port (−left) stand-off, in body-lengths. */
   side: number;
-  /** Vertical offset relative to aircraft altitude. */
+  /** Vertical offset relative to aircraft, in body-lengths. */
   up: number;
-  /** LookAt lead distance ahead of aircraft nose. */
+  /** LookAt lead ahead of nose, in body-lengths. */
   lead: number;
   /** Vertical FOV in degrees for this shot. */
   fov: number;
 };
 
+/**
+ * Follow framing in aircraft body-lengths so true-scale models stay cinematic
+ * (≈8–16 lengths ≈ 300–600 m for an A320).
+ */
 export const FOLLOW_SHOTS: readonly FollowShotSpec[] = [
-  { kind: "rear-quarter", back: 108, side: 66, up: 34, lead: 26, fov: 41 },
-  { kind: "high-wingman", back: 78, side: -96, up: 56, lead: 22, fov: 40 },
-  { kind: "nose-three-quarter", back: -98, side: 84, up: 24, lead: -8, fov: 39 },
-  { kind: "low-flank", back: 68, side: -102, up: -6, lead: 22, fov: 42 },
+  { kind: "rear-quarter", back: 14, side: 8.5, up: 4.4, lead: 3.4, fov: 41 },
+  { kind: "high-wingman", back: 10, side: -12.5, up: 7.2, lead: 2.8, fov: 40 },
+  { kind: "nose-three-quarter", back: -12.5, side: 11, up: 3.1, lead: -1.0, fov: 39 },
+  { kind: "low-flank", back: 9, side: -13, up: -0.8, lead: 2.8, fov: 42 },
 ];
+
+/** Critically-damped follow eye spring ω (rad/s) — calm lag, not bolted-on. */
+export const FOLLOW_CAM_EYE_OMEGA = 2.4;
+/** Critically-damped follow aim spring ω (rad/s). */
+export const FOLLOW_CAM_AIM_OMEGA = 3.0;
 
 export function encodeCameraMode(mode: AirspaceCameraMode): number {
   if (mode === "overview") return 1;
@@ -193,21 +208,23 @@ export function aircraftBasisFromHeading(
 }
 
 /**
- * Distance-aware aircraft visual scale: realistic crisp proportions up close in follow-cam,
- * gently enlarged at overview distances so liveried aircraft stay clearly readable over 100 km terrain.
+ * Distance-aware aircraft visual scale: true wingspan scale up close, gentle screen-space
+ * minimum far away so traffic stays a few pixels without ballooning.
+ *
+ * Re-exported from {@link ./rtl-sdr-airspace-scale} with a camera-module-friendly signature.
  */
 export function distanceAwareAircraftScale(
   camDist: number,
   rssi: number,
   airframe: number,
+  opts?: {
+    aircraftType?: string | null;
+    fovDeg?: number;
+    viewportHeightPx?: number;
+    horizMetres?: number;
+  },
 ): number {
-  const d = Math.max(0, Number.isFinite(camDist) ? camDist : 1500);
-  const t = smootherstep((d - 180) / 920);
-  const sig = Math.max(0, Math.min(1, Number.isFinite(rssi) ? rssi : 0.5));
-  const classMul = airframe >= 0.5 ? 0.88 : 1.0;
-  const closeScale = (11.5 + sig * 1.6) * classMul;
-  const farScale = (22.0 + sig * 3.8) * classMul;
-  return closeScale + (farScale - closeScale) * t;
+  return physicalDistanceAwareAircraftScale(camDist, rssi, airframe, opts);
 }
 
 /**
@@ -300,29 +317,34 @@ export function computeFollowPose(
   const aspect =
     viewAspect !== undefined && Number.isFinite(viewAspect) && viewAspect > 0.1 ? viewAspect : 16 / 9;
 
+  // Body length in world units from current visual scale (true near camera, perceptually boosted far).
+  const bodyLen = Math.max(
+    0.2,
+    (Number.isFinite(ac.visualScale) && ac.visualScale > 0 ? ac.visualScale : 0.12) * MODEL_JET_LENGTH,
+  );
+
   // Subtle breathing so the aerial camera feels alive without injecting follow-cam jitter.
   const breathScale = reducedMotion ? 0.2 : 1.0;
   const swayAngle = Math.sin(holdElapsed * 0.2) * 0.055 * breathScale;
-  const vertFloat = Math.sin(holdElapsed * 0.27 + 0.7) * 2.0 * breathScale;
-  const rollSympathy = ((ac.roll * Math.PI) / 180) * 4.0 * (reducedMotion ? 0.35 : 1.0);
+  const vertFloat = Math.sin(holdElapsed * 0.27 + 0.7) * 0.25 * bodyLen * breathScale;
+  const rollSympathy = ((ac.roll * Math.PI) / 180) * 0.55 * bodyLen * (reducedMotion ? 0.35 : 1.0);
 
-  const sizeFactor = Math.max(0.85, Math.min(1.45, (ac.visualScale || 12.5) / 12.5));
   const cosS = Math.cos(swayAngle);
   const sinS = Math.sin(swayAngle);
-  const rawBack = spec.back * sizeFactor;
-  const rawSide = spec.side * sizeFactor;
+  const rawBack = spec.back * bodyLen;
+  const rawSide = spec.side * bodyLen;
   const rotBack = rawBack * cosS - rawSide * sinS;
   const rotSide = rawBack * sinS + rawSide * cosS;
 
   const { fwdHoriz, fwd3, right } = aircraftBasisFromHeading(ac.heading, ac.pitch);
 
   const ex = ac.x - fwdHoriz[0] * rotBack + right[0] * rotSide;
-  const ey = Math.max(minCamAltY, ac.y + spec.up * sizeFactor + vertFloat + rollSympathy);
+  const ey = Math.max(minCamAltY, ac.y + spec.up * bodyLen + vertFloat + rollSympathy);
   const ez = ac.z - fwdHoriz[2] * rotBack + right[2] * rotSide;
 
-  const lead = spec.lead * sizeFactor;
+  const lead = spec.lead * bodyLen;
   const ax = ac.x + fwd3[0] * lead;
-  const ay = Math.max(12, ac.y + fwd3[1] * lead + 1.5);
+  const ay = Math.max(minCamAltY * 0.5, ac.y + fwd3[1] * lead + 0.05 * bodyLen);
   const az = ac.z + fwd3[2] * lead;
 
   const narrowBoost = aspect < 1.35 ? Math.min(14, (1.35 - Math.max(0.55, aspect)) * 18) : 0;
@@ -332,7 +354,8 @@ export function computeFollowPose(
     position: [ex, ey, ez],
     target: [ax, ay, az],
     fov,
-    near: 1.2,
+    // Near plane tight enough for true-scale follow without z-fighting the airframe.
+    near: Math.max(0.05, Math.min(1.2, bodyLen * 0.15)),
   };
 }
 
@@ -739,13 +762,13 @@ export class AirspaceCameraDirector {
         input.aspect,
         minAltAt(followedAc.x, followedAc.z),
       );
-      // Soft follow springs: lag the airframe just enough to read as cinematic, not bolted-on.
+      // Soft critically-damped follow springs: calm lag, frame-rate independent.
       this.stepSprings(
         desired.position,
         desired.target,
         desired.fov,
-        1.55 * motionDamp,
-        2.15 * motionDamp,
+        FOLLOW_CAM_EYE_OMEGA * motionDamp,
+        FOLLOW_CAM_AIM_OMEGA * motionDamp,
         dt,
       );
       const floorY = minAltAt(this.eye[0], this.eye[2]);
