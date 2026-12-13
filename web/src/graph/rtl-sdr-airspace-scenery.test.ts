@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
+import { mockPartial } from "../../test-support/mock-partial";
 import type { EarthGroundTextures } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
 import { RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
@@ -359,12 +360,17 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
         ridgeRgba[i + 3] = 255;
       }
     }
-    const fakeElevCanvas = {
-      width: size,
-      height: size,
-      getContext: () => ({ getImageData: () => ({ data: ridgeRgba }) }),
-    } as unknown as HTMLCanvasElement;
-    const fakeImgCanvas = { width: 4, height: 4 } as unknown as HTMLCanvasElement;
+    const fakeElevCanvas = document.createElement("canvas");
+    fakeElevCanvas.width = size;
+    fakeElevCanvas.height = size;
+    vi.spyOn(fakeElevCanvas, "getContext").mockReturnValue(
+      mockPartial<CanvasRenderingContext2D>({
+        getImageData: () => mockPartial<ImageData>({ data: ridgeRgba }),
+      }),
+    );
+    const fakeImgCanvas = document.createElement("canvas");
+    fakeImgCanvas.width = 4;
+    fakeImgCanvas.height = 4;
 
     const earth = createEarthGroundScenery({
       enabled: true,
