@@ -54,9 +54,9 @@ function text(c: Pen, s: string, x: number, y: number, size: number, color: stri
 }
 
 function prism(c: Pen, w: number, h: number, rows: number[][], bins: number[], t: number): void {
-  const r = Math.min(w * 0.43, h * 0.39);
+  const r = Math.min(w * 0.415, h * 0.38);
   c.save();
-  c.translate(w / 2, h * 0.51);
+  c.translate(w / 2, h * 0.52);
   halo(c, 0, 0, r * 1.65, "#31378e");
   const step = TAU / bins.length;
   for (let k = 1; k <= 10; k++) {
@@ -115,7 +115,7 @@ function range(c: Pen, w: number, h: number, rows: number[][], bins: number[]): 
   sky.addColorStop(0.55, "#60205d");
   sky.addColorStop(1, "#ff8469");
   c.fillStyle = sky;
-  c.fillRect(0, 0, w, h);
+  c.fillRect(0, -h, w, h * 2);
   const r = Math.min(w * 0.21, h * 0.18);
   const y = h * 0.38;
   halo(c, w / 2, y, r * 2.3, "#ff7030b0");
@@ -148,8 +148,8 @@ function range(c: Pen, w: number, h: number, rows: number[][], bins: number[]): 
     c.lineWidth = j === 0 ? 3 : 1.6;
     c.strokeStyle = j === 0 ? "#99fcff" : `hsl(${251 + z * 110}, 98%, 76%)`;
     c.stroke(path);
-    path.lineTo(w + 2, h);
-    path.lineTo(-2, h);
+    path.lineTo(w + 2, h * 2);
+    path.lineTo(-2, h * 2);
     const mountain = c.createLinearGradient(0, base - amp, 0, base + h * 0.08);
     mountain.addColorStop(0, j ? `hsl(${261 + z * 72}, 64%, ${23 + z * 25}%)` : "#156587");
     mountain.addColorStop(1, "#100f2a");
@@ -187,7 +187,7 @@ function loom(c: Pen, w: number, h: number, rows: number[][], bins: number[], t:
       const v0 = a === 0 ? level : rows[a]![i]!;
       const v = v0 + ((rows[a + 1]?.[i] ?? v0) - v0) * (age - a);
       const weave = Math.sin(10 * u - t * 0.52 + f * 8) * Math.sin(u * Math.PI);
-      const py = y + h * (0.18 * weave + 0.06 * (v - 0.5) * Math.sin(24 * u - t) * Math.sin(u * Math.PI));
+      const py = y + h * (0.12 * weave + 0.06 * (v - 0.5) * Math.sin(24 * u - t) * Math.sin(u * Math.PI));
       path.lineTo(x, py);
       if (j === Math.floor((t * 16 + i * 67) % 120) && v > 0.3) {
         halo(c, x, py, 14, ink);
@@ -236,51 +236,68 @@ export function createSpectrumStage() {
   const history = new SweepHistory();
   let lastPaint = -1;
   let changedAt = 0;
-  let lastAspect = 0;
+  let lastLayout = "";
   function update(view: Instrument, read: SlotReader, time: number): void {
     const live = read(0, 1) === 1 && read(0, 2) === 0;
     const reduced = read(0, 3) === 1;
     const aspect = Math.max(0.4, Math.min(4, read(0, 7) || 16 / 9));
     const changed = history.push(view, live, read);
     if (changed) changedAt = time;
-    if (!changed && aspect === lastAspect && (reduced || time - lastPaint < 0.05)) return;
+    // Solo stages extend *behind* the monitor's wrapping header. Mosaic tiles
+    // already start below it. Keep the source badge and frequency axes visible.
+    const style = document.documentElement.style;
+    const solo = !document.body.classList.contains("mosaic");
+    const bar = solo ? parseFloat(style.getPropertyValue("--bar-h")) || 0 : 0;
+    const side = solo ? parseFloat(style.getPropertyValue("--bar-w")) || 0 : 0;
+    const layout = `${aspect}:${bar}:${side}:${window.innerHeight}:${reduced}`;
+    const settled = reduced || (view.band === "tv" && lastPaint - changedAt >= 0.4);
+    if (!changed && layout === lastLayout && (settled || time - lastPaint < 0.05)) return;
     lastPaint = time;
-    lastAspect = aspect;
+    lastLayout = layout;
     const c = canvas.getContext("2d");
     if (!c) return;
-    const w = Math.min(1800, Math.round(1000 * aspect));
-    const h = Math.round(w / aspect);
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
+    const width = Math.min(1600, Math.round(960 * aspect));
+    const height = Math.round(width / aspect);
+    if (canvas.width !== width || canvas.height !== height) {
+      texture.dispose();
+      canvas.width = width;
+      canvas.height = height;
     }
+    const scale = height / Math.max(1, window.innerHeight);
+    const top = Math.min(height * 0.32, bar * scale);
+    const left = Math.min(width * 0.35, side * scale);
+    const w = width - left;
+    const h = height - top - (solo ? Math.min(height * 0.1, 44 * scale) : 0);
     const rows = history.rows;
     const current = rows[0]!;
     const blend = reduced ? 1 : Math.min(1, (time - changedAt) * 2.5);
     const bins = current.map((v, i) => v + ((rows[1]?.[i] ?? v) - v) * (1 - blend));
     const t = reduced ? 0 : time;
+    c.save();
     c.fillStyle = "#090e23";
-    c.fillRect(0, 0, w, h);
+    c.fillRect(0, 0, width, height);
+    c.translate(document.body.dataset.chrome === "left" ? left : 0, top);
     c.lineWidth = 1;
     if (view.band === "dab") prism(c, w, h, rows, bins, t);
     else if (view.band === "tv") range(c, w, h, rows, bins);
     else loom(c, w, h, rows, bins, t);
 
     const pad = w * 0.05;
-    const size = Math.min(18, w / 48, h / 44);
+    const size = Math.min(19, w / 43, h / 35);
     const accent = view.band === "tv" ? "#ffc299" : "#81ece2";
-    text(c, `${view.label}   /   ${view.low}–${view.high} MHz`, pad, h * 0.09, size, accent);
+    text(c, `${view.label}   /   ${view.low}–${view.high} MHz`, pad, h * 0.065, size, accent);
     c.font = `600 ${size * 2.4}px system-ui, sans-serif`;
     c.fillStyle = "#f6f8ff";
-    c.fillText(view.title, pad, h * 0.09 + size * 3);
-    text(c, live ? "●  LIVE  /  RTL-SDR" : "○  DEMO  /  SIMULATED", w - pad, h * 0.09, size, live ? "#79ffbd" : "#ffd18e", "right");
+    c.fillText(view.title, pad, h * 0.065 + size * 3);
+    text(c, live ? "●  LIVE  /  RTL-SDR" : "○  DEMO  /  SIMULATED", w - pad, h * 0.065, size, live ? "#79ffbd" : "#ffd18e", "right");
     const peak = Math.max(...current);
     const freq = view.low + (current.indexOf(peak) + 0.5) / current.length * (view.high - view.low);
-    text(c, peak > 0 ? `PEAK  ≈ ${freq.toFixed(1)} MHz` : "QUIET", w - pad, h * 0.09 + size * 1.9, size, "#e7efff", "right");
+    text(c, peak > 0 ? `PEAK  ≈ ${freq.toFixed(1)} MHz` : "QUIET", w - pad, h * 0.065 + size * 1.9, size, "#e7efff", "right");
     const guide = view.band === "dab" ? "CLOCKWISE  /  8-SWEEP PEAK HOLD"
       : view.band === "tv" ? "FRONT RIDGE  /  LATEST SWEEP" : "LOW → HIGH  /  BOTTOM TO TOP";
     text(c, guide, pad, h * 0.95, size * 0.86, accent);
     text(c, "RELATIVE POWER", w - pad, h * 0.95, size * 0.86, "#c2cbe5", "right");
+    c.restore();
     texture.needsUpdate = true;
   }
   return {
