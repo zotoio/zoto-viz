@@ -466,8 +466,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     lastSourceMode = wx.sourceMode;
 
     // Reset continuous tracks & contrails cleanly when receiver location moves to a new city
+    // or when rangeKm rescales world XZ (otherwise Hermite rubber-bands the rescale).
     const recvKey = `${wx.receiverLat.toFixed(2)},${wx.receiverLon.toFixed(2)}`;
-    if (lastRecvKey && lastRecvKey !== recvKey) {
+    const rangeKey = Math.round(wx.rangeKm);
+    if ((lastRecvKey && lastRecvKey !== recvKey) || (lastOverlayRangeKey >= 0 && rangeKey !== lastOverlayRangeKey)) {
       tracks.clear();
       trailRings.clear();
     }
@@ -476,7 +478,6 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     weatherSky.update(wx, safeDt, reducedMotion, simClock);
     lastSkyBright = weatherSky.skyBrightness();
     earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, wx.solarElevationDeg, weatherSky.horizonColor(), wx.rangeKm);
-    const rangeKey = Math.round(wx.rangeKm);
     const surfaceRev = earthGround.surfaceRevision;
     if (rangeKey !== lastOverlayRangeKey || surfaceRev !== lastOverlaySurfaceRev) {
       // Rebuild rings/spokes only when rangeKm or elevation surface actually changes.
@@ -576,7 +577,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         const lifecycle = read(slot, base + 9);
         const gsSlot = read(slot, base + 14);
         const altFtSlot = read(slot, base + 15);
-        const gsKt = liveAc ? liveAc.gsKt : gsSlot > 0 ? gsSlot * 600 : 280;
+        // Prefer live feed / packed gs; default 0 so Hermite uses chord inference instead of a fake 280 kt cruise.
+        const gsKt = liveAc ? liveAc.gsKt : gsSlot > 0 ? gsSlot * 600 : 0;
         const altFt = liveAc ? liveAc.altFt : altFtSlot > 0 ? altFtSlot * 50_000 : rawAltSlot * 25_000;
         // True calibrated height above the local curved terrain surface!
         const altHeightWorld = altFtSlot > 0 || liveAc ? altFtToWorldHeight(altFt) : Math.max(12, rawAltSlot * WORLD_SPAN);
@@ -876,7 +878,12 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const spec = getLiverySpec(liveryIdFromSlot(rs.liverySlot));
       const xM = (rs.x / WORLD_SPAN) * horizMetres;
       const zM = (rs.z / WORLD_SPAN) * horizMetres;
-      const ll = localToLatLon(xM, zM, origin);
+      // Prefer true ADS-B lat/lon; inverse-project only when the live feed has no fix
+      // (range-compressed world coords would otherwise skew labels near the radar rim).
+      const ll =
+        liveAc && Number.isFinite(liveAc.lat) && Number.isFinite(liveAc.lon)
+          ? { lat: liveAc.lat, lon: liveAc.lon }
+          : localToLatLon(xM, zM, origin);
       const callsign = liveAc?.callsign || `${spec.airlineName.split(" ")[0]!.toUpperCase().slice(0, 3)}${(rs.hash % 899) + 100}`;
       const isFollowed = lastFollowedHash !== null && rs.hash === lastFollowedHash;
       if (isFollowed) followedCallsign = callsign;

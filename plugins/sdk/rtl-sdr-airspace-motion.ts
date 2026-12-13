@@ -572,8 +572,11 @@ export function stepContinuousTrack(
   // (or gently ramp up during warmup so we transition into full buffered playout without freezing).
   if (buf.length >= 2) {
     const spanAvailable = Math.max(0, newest.t - oldest.t);
-    // Never request more delay than the span we've accumulated + a tiny margin during startup
-    const desiredDelay = Math.min(tr.targetDelayS, Math.max(tr.adaptiveDelayS, spanAvailable * 0.95));
+    // Cap delay by buffer span so a collapsing buffer can shrink delay (avoids chronic DR).
+    const desiredDelay = Math.min(
+      tr.targetDelayS,
+      Math.max(MIN_PLAYOUT_DELAY_S, spanAvailable * 0.95),
+    );
     const delta = desiredDelay - tr.adaptiveDelayS;
     if (delta > 0) {
       tr.adaptiveDelayS = Math.min(desiredDelay, tr.adaptiveDelayS + DELAY_EXPAND_SLEW_PER_S * safeDt);
@@ -631,17 +634,22 @@ export function stepContinuousTrack(
   // On any mode transition (e.g., warmup -> interpolating, or dead-reckoning -> interpolating
   // when a late packet arrives), compare against the constant-velocity predicted continuation
   // (`prevRendered + prevV * dt`) so true discontinuities blend smoothly without canceling `v * dt`.
-  if (tr.hasLastBase && prevMode !== tr.playoutMode) {
+  // Absorb predicted→base discontinuities into residual (cap magnitude so huge teleports
+  // still hard-reset via ingest). Previously jumps ≥120 snapped with no blend.
+  if (tr.hasLastBase) {
     const predX = tr.lastBaseX + tr.residualX + tr.vx * safeDt;
     const predY = tr.lastBaseY + tr.residualY + tr.vy * safeDt;
     const predZ = tr.lastBaseZ + tr.residualZ + tr.vz * safeDt;
     const jumpX = predX - base.x;
     const jumpY = predY - base.y;
     const jumpZ = predZ - base.z;
-    if (Math.hypot(jumpX, jumpY, jumpZ) < 120) {
-      tr.residualX = jumpX;
-      tr.residualY = jumpY;
-      tr.residualZ = jumpZ;
+    const jump = Math.hypot(jumpX, jumpY, jumpZ);
+    const shouldBlend = prevMode !== tr.playoutMode || jump > 2.5;
+    if (shouldBlend && jump < 280) {
+      const scale = jump > 160 ? 160 / jump : 1;
+      tr.residualX = jumpX * scale;
+      tr.residualY = jumpY * scale;
+      tr.residualZ = jumpZ * scale;
     }
   }
   tr.lastBaseX = base.x;

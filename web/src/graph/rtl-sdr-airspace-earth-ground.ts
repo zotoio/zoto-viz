@@ -165,6 +165,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     emissiveIntensity: 0.08,
     alphaMap: innerAlpha,
     transparent: true,
+    alphaTest: 0.04,
     depthWrite: true,
     depthTest: true,
   });
@@ -189,7 +190,9 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     emissiveIntensity: 0.1,
     alphaMap: midAlpha,
     transparent: true,
-    depthWrite: true,
+    alphaTest: 0.04,
+    // Mid feather must not write depth — near-zero alpha corners were punching the outer skirt.
+    depthWrite: false,
     depthTest: true,
   });
   const midMesh = new THREE.Mesh(midGeo, midMat);
@@ -359,6 +362,33 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     }
   }
 
+  function clearStaleImagery(): void {
+    // Drop previous city's satellite/elevation immediately so virtual location switches
+    // never leave Sydney tiles under London aircraft while the next stitch is in flight.
+    if (mat.map) {
+      mat.map.dispose();
+      mat.map = null;
+    }
+    if (midMat.map) {
+      midMat.map.dispose();
+      midMat.map = null;
+    }
+    if (outerMat.map) {
+      outerMat.map.dispose();
+      outerMat.map = null;
+    }
+    elevRgba = null;
+    elevW = 0;
+    elevH = 0;
+    textures = null;
+    loadedKey = null;
+    applyEarthCurvatureToPlane(geo, innerBaseXZ, activeHorizScale, 0);
+    surfaceRevision += 1;
+    mat.needsUpdate = true;
+    midMat.needsUpdate = true;
+    outerMat.needsUpdate = true;
+  }
+
   async function loadGround(lat: number, lon: number, key: string): Promise<void> {
     const gen = ++loadGen;
     abort?.abort();
@@ -367,6 +397,10 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     inflightKey = key;
     inflightLat = lat;
     inflightLon = lon;
+    // Clear previous city tiles only when the receiver key actually changes.
+    if (loadedKey !== null && loadedKey !== key) {
+      clearStaleImagery();
+    }
     try {
       const stitched = await loader(lat, lon, spanM, { signal: ctrl.signal });
       if (disposed || gen !== loadGen || ctrl.signal.aborted) return;

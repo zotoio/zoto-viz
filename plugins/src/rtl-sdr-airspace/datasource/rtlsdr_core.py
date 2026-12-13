@@ -570,8 +570,11 @@ class RtlSdrService:
 
         self._sim.step()
 
-        # Virtual ADS-B Location mode (real-world public web ADS-B + localized sim fallback)
+        # Virtual ADS-B Location mode (real-world public web ADS-B + localized sim fallback).
+        # Always release the local RTL-SDR dongle so virtual mode never holds the USB device.
         if want == "adsb" and loc_source == "virtual":
+            if self._mode is not None or self._live or self._proc is not None:
+                self._stop_locked()
             web_ac, provider = rtlsdr_location.poll_virtual_adsb(loc_lat, loc_lon, range_nm)
             if web_ac:
                 return build_payload(

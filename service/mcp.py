@@ -1809,6 +1809,10 @@ def call_tool(name: str, arguments: dict[str, Any] | None, app: web.Application 
                 if not math.isfinite(rk) or rk < 25 or rk > 150:
                     raise ValueError("rangeKm must be a finite number between 25 and 150")
                 knobs["rangeKm"] = _coerce_knob_value(rk)
+                # Keep virtual ADS-B fetch radius in lockstep with the visual radar range.
+                from . import rtlsdr_location
+
+                rtlsdr_location.write_location_config({"rangeNm": max(10.0, min(150.0, rk / 1.852))})
             if "weatherOverride" in args:
                 wo = str(args["weatherOverride"] or "").strip().lower()
                 if wo not in {"live", "clear-day", "sunset", "overcast", "storm", "night"}:

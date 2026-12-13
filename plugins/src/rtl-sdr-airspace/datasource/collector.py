@@ -34,8 +34,14 @@ def start(host) -> None:
     dongle = core.usb_rtlsdr_present() or core.dongle_available()
     _SERVICE = core.RtlSdrService()
     mode = core.read_feed_mode()
-    _SERVICE.set_mode(mode)
-    host.log(f"rtl-sdr-airspace collector started (feed={mode}, dongle={dongle})")
+    # Only claim the local RTL-SDR when not in Virtual ADS-B Location mode.
+    from service import rtlsdr_location as _loc_mod
+
+    loc = _loc_mod.read_location_config()
+    source = str(loc.get("source") or "local")
+    if source != "virtual":
+        _SERVICE.set_mode(mode)
+    host.log(f"rtl-sdr-airspace collector started (feed={mode}, dongle={dongle}, source={source})")
 
 
 def stop(host) -> None:

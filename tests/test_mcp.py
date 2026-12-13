@@ -497,6 +497,7 @@ def test_mcp_airspace_controls_and_virtual_location(tmp_path: Path, monkeypatch:
     assert ctrl["controls"]["showGroundLabels"] == "0"
     assert ctrl["controls"]["showAircraftLabels"] == "1"
     assert ctrl["controls"]["weatherOverride"] == "sunset"
+    assert ctrl["controls"]["rangeKm"] == "80"
     assert ctrl["applied"]["dream"] is False
     assert ctrl["applied"]["feed"]["on"] is False
 
@@ -504,6 +505,8 @@ def test_mcp_airspace_controls_and_virtual_location(tmp_path: Path, monkeypatch:
     state = json.loads(plugin_mcp.call_tool("get_airspace_state", {})["content"][0]["text"])
     assert state["ok"] is True
     assert state["location"]["source"] == "virtual"
+    # Visual rangeKm must keep the virtual ADS-B fetch radius (rangeNm) in lockstep.
+    assert abs(float(state["location"]["rangeNm"]) - 80 / 1.852) < 0.2
     assert state["controls"]["focusAircraft"] == "QFA547"
     assert state["controls"]["showGroundLabels"] == "0"
     assert state["groundPlacesCount"] >= 1

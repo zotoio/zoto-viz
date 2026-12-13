@@ -540,8 +540,15 @@ def poll_virtual_adsb(lat: float, lon: float, range_nm: float = DEFAULT_RANGE_NM
             _VIRTUAL_STATE["inflight"] = True
             _VIRTUAL_STATE["lastAttemptAt"] = now
             should_spawn = True
+        # Serve last-good aircraft during an in-flight refresh even past VIRTUAL_STALE_S
+        # so the view never flickers to empty/sim while a provider is still responding.
         age = now - _VIRTUAL_STATE["fetchedAt"]
-        ac = list(_VIRTUAL_STATE["aircraft"]) if age <= VIRTUAL_STALE_S else []
+        inflight = bool(_VIRTUAL_STATE["inflight"])
+        cached = list(_VIRTUAL_STATE["aircraft"])
+        if age <= VIRTUAL_STALE_S or (inflight and cached):
+            ac = cached
+        else:
+            ac = []
         provider = str(_VIRTUAL_STATE["provider"] or "")
     if should_spawn:
         t = threading.Thread(target=_refresh_virtual_worker, args=(key, lat, lon, range_nm), daemon=True)

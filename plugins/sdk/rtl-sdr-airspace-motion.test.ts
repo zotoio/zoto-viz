@@ -261,6 +261,64 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     expect(Math.hypot(pose.x - 500, pose.z - 500)).toBeLessThan(10);
   });
 
+  it("blends medium discontinuities with residual instead of hard-snapping at 120 world units", () => {
+    const horizMetres = 50_000;
+    const gsKt = 280;
+    const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 100, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+    );
+
+    // Steady 1 Hz cruise until the adaptive buffer is warm and interpolating.
+    const dt = 1 / 60;
+    let lastPose = stepContinuousTrack(track, 0, dt, false);
+    for (let f = 1; f <= 420; f++) {
+      const simT = f * dt;
+      if (f % 60 === 0) {
+        const tick = f / 60;
+        ingestContinuousSample(
+          track,
+          {
+            t: simT,
+            x: vWorld * tick,
+            y: 100,
+            z: 0,
+            heading: 90,
+            gsKt,
+            vertRateFpm: 0,
+            lifecycle: 1,
+          },
+          horizMetres,
+        );
+      }
+      lastPose = stepContinuousTrack(track, simT, dt, false);
+    }
+    expect(lastPose.playoutMode).toBe("interpolating");
+    const beforeX = lastPose.x;
+
+    // Mid-sized discontinuity (~150 wu) that previously hard-snapped (≥120) with no residual.
+    const jumpTo = beforeX + 150;
+    ingestContinuousSample(
+      track,
+      {
+        t: 7.5,
+        x: jumpTo,
+        y: 100,
+        z: 0,
+        heading: 90,
+        gsKt,
+        vertRateFpm: 0,
+        lifecycle: 1,
+      },
+      horizMetres,
+    );
+    const after = stepContinuousTrack(track, 7.016, dt, false);
+    // Frame-to-frame travel must stay far below the 150 wu teleport — residual absorbs it.
+    expect(Math.abs(after.x - beforeX)).toBeLessThan(40);
+    expect(after.x).toBeGreaterThan(beforeX - 5);
+  });
+
   it("retimes jittered arrivals kinematically so cruise speed tracks reported airspeed", () => {
     // True fixes every 1.0s at constant airspeed, but delivery timestamps jitter ±0.4s.
     // Without kinematic re-timing, chord speed would stretch/compress with arrival jitter.
