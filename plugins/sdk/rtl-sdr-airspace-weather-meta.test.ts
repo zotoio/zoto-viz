@@ -9,6 +9,7 @@ import type { VizRtlSdrFeed } from "./viz-contract";
 
 describe("rtl-sdr-airspace weather meta", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -36,9 +37,10 @@ describe("rtl-sdr-airspace weather meta", () => {
     expect(parsed.receiverLat).toBeCloseTo(-33.874, 2);
   });
 
-  it("falls back solar with Date.now()/1000 epoch seconds — never pluginClock", () => {
+  it("falls back solar with wall-clock epoch seconds — never pluginClock", () => {
     const epochMs = 1_700_000_000_000;
-    vi.spyOn(Date, "now").mockReturnValue(epochMs);
+    vi.useFakeTimers();
+    vi.setSystemTime(epochMs);
     const feed: VizRtlSdrFeed = {
       mode: "adsb",
       live: false,
