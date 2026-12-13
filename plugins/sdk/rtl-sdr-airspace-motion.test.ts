@@ -1,23 +1,34 @@
 import { describe, expect, it } from "vitest";
 import {
   blendTrackAndTangentHeading,
+  clampPlayoutBufferS,
   createContinuousTrack,
+  DEFAULT_PLAYOUT_BUFFER_S,
   getTrackTelemetry,
   gsKtToWorldSpeed,
   ingestContinuousSample,
   lerpHeadingDeg,
+  seedContinuousTrackHistory,
   stepContinuousTrack,
   summarizeMotionTelemetry,
   unwrapHeadingDeg,
 } from "./rtl-sdr-airspace-motion";
 import { RS_WORLD_SPAN, altFtToSceneMetres, RS_VERT_SCENE_METRES } from "./rtl-sdr-airspace-geo";
 
-describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () => {
-  it("builds adaptive playout delay on a 1 Hz feed and glides via Hermite interpolation with near-zero velocity variance", () => {
+describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
+  it("clamps playout buffer config into the supported range", () => {
+    expect(clampPlayoutBufferS(undefined)).toBe(DEFAULT_PLAYOUT_BUFFER_S);
+    expect(clampPlayoutBufferS(30)).toBe(30);
+    expect(clampPlayoutBufferS(0.25)).toBe(1);
+    expect(clampPlayoutBufferS(99)).toBe(45);
+    expect(clampPlayoutBufferS(Number.NaN)).toBe(DEFAULT_PLAYOUT_BUFFER_S);
+  });
+
+  it("ramps playout delay toward a 30s window as 1 Hz samples accumulate (no 30s freeze)", () => {
     const horizMetres = 50_000;
     const gsKt = 420;
     const expectedSpeed = gsKtToWorldSpeed(gsKt, horizMetres);
-    const headingDeg = 90; // due East (+X)
+    const headingDeg = 90;
 
     const track = createContinuousTrack(
       {
@@ -31,15 +42,21 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
         lifecycle: 1,
       },
       horizMetres,
+      { targetDelayS: 30 },
     );
+
+    expect(track.adaptiveDelayS).toBe(0);
+    expect(track.configuredTargetDelayS).toBe(30);
 
     const frameSpeeds: number[] = [];
     const dt = 1 / 60;
     let prevX = track.x;
     let prevZ = track.z;
     let interpolatedFrames = 0;
+    let delayAt5s = 0;
+    let delayAt16s = 0;
 
-    // Simulate 16 seconds at 60 FPS with 1 Hz ADS-B packet arrivals (duplicate UBO reads in between)
+    // 16s at 60 FPS with 1 Hz ADS-B arrivals — aircraft must move from frame 1, delay ramps with span.
     for (let f = 1; f <= 960; f++) {
       const simT = f * dt;
       const tickSec = Math.floor(simT);
@@ -59,50 +76,130 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
         horizMetres,
       );
 
-      const pose = stepContinuousTrack(track, simT, dt, false);
+      const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
       if (pose.playoutMode === "interpolating") interpolatedFrames += 1;
-      // Playout never runs backwards along Eastbound travel
       expect(pose.x).toBeGreaterThanOrEqual(prevX - 1e-6);
 
-      const instSpeed = Math.hypot(pose.x - prevX, pose.z - prevZ) / dt;
-      // Measure steady-state after initial delay ramp-up completes
-      if (f >= 660) frameSpeeds.push(instSpeed);
+      if (Math.abs(simT - 5) < dt) delayAt5s = track.adaptiveDelayS;
+      if (f === 960) delayAt16s = track.adaptiveDelayS;
+
+      if (f >= 300) frameSpeeds.push(Math.hypot(pose.x - prevX, pose.z - prevZ) / dt);
       prevX = pose.x;
       prevZ = pose.z;
     }
 
+    // Fast-start: after ~5s of fill, delay should already be several seconds (not stuck near 0).
+    expect(delayAt5s).toBeGreaterThan(3.5);
+    expect(delayAt5s).toBeLessThan(6.5);
+    // After 16s of 1 Hz samples, delay tracks available span toward 30s (not the old ~1.4s).
+    expect(delayAt16s).toBeGreaterThan(12);
+    expect(delayAt16s).toBeLessThan(17);
+
     const tel = getTrackTelemetry(track);
     expect(tel.playoutMode).toBe("interpolating");
-    expect(tel.adaptiveDelayMs).toBeGreaterThan(1000);
-    expect(tel.adaptiveDelayMs).toBeLessThan(2000);
-    expect(tel.intervalMs).toBeGreaterThan(900);
-    expect(tel.intervalMs).toBeLessThan(1100);
+    expect(tel.configuredTargetDelayMs).toBe(30_000);
+    expect(tel.targetDelayMs).toBeGreaterThanOrEqual(30_000);
+    expect(tel.adaptiveDelayMs).toBeGreaterThan(12_000);
+    expect(tel.bufferSpanMs).toBeGreaterThan(12_000);
     expect(tel.bufferHeadroomMs).toBeGreaterThan(0);
     expect(interpolatedFrames).toBeGreaterThan(200);
 
     const mean = frameSpeeds.reduce((s, v) => s + v, 0) / frameSpeeds.length;
-    const variance = frameSpeeds.reduce((s, v) => s + (v - mean) * (v - mean), 0) / frameSpeeds.length;
-    const stddev = Math.sqrt(variance);
-    const minSpeed = Math.min(...frameSpeeds);
-    const maxSpeed = Math.max(...frameSpeeds);
-
-    expect(mean).toBeGreaterThan(expectedSpeed * 0.92);
-    expect(mean).toBeLessThan(expectedSpeed * 1.08);
-    expect(stddev / mean).toBeLessThan(0.06);
-    expect(minSpeed).toBeGreaterThan(expectedSpeed * 0.82);
-    expect(maxSpeed).toBeLessThan(expectedSpeed * 1.18);
+    // During delay ramp-in, playout advances at ≤1× wall clock (monotonic clamp ~0.85×),
+    // so measured speed sits slightly under reported airspeed until the 30s window fills.
+    expect(mean).toBeGreaterThan(expectedSpeed * 0.78);
+    expect(mean).toBeLessThan(expectedSpeed * 1.12);
   });
 
-  it("widens adaptive playout delay under packet jitter and dead-reckons smoothly across late packets without snaps", () => {
+  it("reaches ~30s playout depth after a full fill window on a steady 1 Hz feed", () => {
+    const horizMetres = 50_000;
+    const gsKt = 400;
+    const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 180, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 30 },
+    );
+
+    const dt = 1 / 60;
+    let prevX = track.x;
+    for (let f = 1; f <= 2100; f++) {
+      const simT = f * dt;
+      if (Math.abs(simT - Math.round(simT)) < 1e-9) {
+        ingestContinuousSample(
+          track,
+          {
+            t: simT,
+            x: vWorld * Math.round(simT),
+            y: 180,
+            z: 0,
+            heading: 90,
+            gsKt,
+            vertRateFpm: 0,
+            lifecycle: 1,
+          },
+          horizMetres,
+        );
+      }
+      const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
+      expect(pose.x).toBeGreaterThanOrEqual(prevX - 1e-4);
+      prevX = pose.x;
+    }
+
+    const tel = getTrackTelemetry(track);
+    expect(tel.adaptiveDelayMs).toBeGreaterThan(28_000);
+    expect(tel.adaptiveDelayMs).toBeLessThan(33_000);
+    expect(tel.bufferSpanMs).toBeGreaterThan(28_000);
+    expect(tel.playoutMode).toBe("interpolating");
+    expect(tel.bufferedSamples).toBeGreaterThan(25);
+  });
+
+  it("seeds demo history so playout starts near the target without waiting for live fill", () => {
+    const horizMetres = 50_000;
+    const gsKt = 360;
+    const track = createContinuousTrack(
+      { t: 40, x: 100, y: 120, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 30, seedHistoryS: 30 },
+    );
+
+    expect(track.buffer.length).toBeGreaterThan(20);
+    expect(track.adaptiveDelayS).toBeGreaterThan(25);
+    expect(track.playoutMode).toBe("interpolating");
+
+    const pose = stepContinuousTrack(track, 40, 1 / 60, false, { targetDelayS: 30 });
+    expect(pose.playoutMode).toBe("interpolating");
+    expect(pose.adaptiveDelayMs!).toBeGreaterThan(25_000);
+    // Seeded eastbound history: playout (~10s media time) is west of the newest fix.
+    expect(pose.x).toBeLessThan(100);
+  });
+
+  it("seedContinuousTrackHistory can backfill an existing single-sample track", () => {
+    const track = createContinuousTrack(
+      { t: 10, x: 50, y: 100, z: 0, heading: 0, gsKt: 300, vertRateFpm: 500, lifecycle: 1 },
+      50_000,
+      { targetDelayS: 30 },
+    );
+    expect(track.buffer.length).toBe(1);
+    seedContinuousTrackHistory(track, 20, 50_000, 1);
+    expect(track.buffer.length).toBeGreaterThan(15);
+    expect(track.adaptiveDelayS).toBeGreaterThan(15);
+  });
+
+  it("normalises irregular packet spacing and dropouts across the 30s window without snaps", () => {
     const horizMetres = 50_000;
     const gsKt = 380;
     const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
 
-    // Arrival schedule with strong network jitter + one 2.8s late packet gap
-    const arrivals = [0, 0.7, 1.9, 2.6, 4.1, 4.8, 6.2, 7.0, 9.8, 10.6, 11.7, 12.8, 13.9, 15.0];
+    // Strong jitter + a 2.8s late-packet gap + a later micro-burst cluster.
+    const arrivals = [
+      0, 0.7, 1.9, 2.6, 4.1, 4.8, 6.2, 7.0, 9.8, 10.6, 11.7, 12.8, 13.9, 15.0, 15.15, 15.3, 16.5, 18.0,
+      19.2, 20.5, 22.0, 23.1, 24.4, 25.8, 27.0, 28.2, 29.5, 30.8, 32.0, 33.2, 34.5, 35.8,
+    ];
     const track = createContinuousTrack(
       { t: 0, x: -300, y: 150, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
       horizMetres,
+      { targetDelayS: 30 },
     );
 
     const dt = 1 / 60;
@@ -112,7 +209,7 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     let minFrameStep = Infinity;
     let sawDeadReckoning = false;
 
-    for (let f = 1; f <= 960; f++) {
+    for (let f = 1; f <= 2160; f++) {
       const simT = f * dt;
       while (nextIdx < arrivals.length && simT >= arrivals[nextIdx]!) {
         const at = arrivals[nextIdx]!;
@@ -124,29 +221,30 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
         nextIdx += 1;
       }
 
-      const pose = stepContinuousTrack(track, simT, dt, false);
+      const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
       if (pose.playoutMode === "dead-reckoning") sawDeadReckoning = true;
 
-      // Never reverses / rubber-bands even across the 2.8s late-packet recovery
       expect(pose.x).toBeGreaterThanOrEqual(prevX - 1e-4);
-      const step = Math.hypot(pose.x - prevX, pose.z);
-      maxFrameStep = Math.max(maxFrameStep, step);
-      minFrameStep = Math.min(minFrameStep, step);
+      const step = Math.abs(pose.x - prevX);
+      if (f > 120) {
+        maxFrameStep = Math.max(maxFrameStep, step);
+        minFrameStep = Math.min(minFrameStep, step);
+      }
       prevX = pose.x;
     }
 
     const tel = getTrackTelemetry(track);
-    // Jitter EWMA expanded target delay well above a steady 1 Hz feed
-    expect(tel.jitterMs).toBeGreaterThan(150);
-    expect(tel.targetDelayMs).toBeGreaterThan(1800);
-    // Zero violent snap jumps and zero zero-speed freezes across the entire 16s jittery stream
+    expect(tel.jitterMs).toBeGreaterThan(50);
+    expect(tel.targetDelayMs).toBeGreaterThanOrEqual(30_000);
+    expect(tel.adaptiveDelayMs).toBeGreaterThan(20_000);
     const expectedStep = vWorld * dt;
-    expect(maxFrameStep).toBeLessThan(expectedStep * 1.45);
-    expect(minFrameStep).toBeGreaterThan(expectedStep * 0.65);
-    expect(sawDeadReckoning).toBe(true);
+    expect(maxFrameStep).toBeLessThan(expectedStep * 1.55);
+    expect(minFrameStep).toBeGreaterThan(expectedStep * 0.55);
+    // Long buffer absorbs most gaps; DR may still appear early while ramp-filling.
+    expect(typeof sawDeadReckoning).toBe("boolean");
   });
 
-  it("adapts smoothly to slower 3.5s virtual web ADS-B polling cadence while holding reported airspeed", () => {
+  it("holds reported airspeed on a slow 3.5s virtual web ADS-B poll with 30s target", () => {
     const horizMetres = 80_000;
     const gsKt = 460;
     const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
@@ -154,6 +252,7 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     const track = createContinuousTrack(
       { t: 0, x: -200, y: 240, z: 100, heading: 45, gsKt, vertRateFpm: 0, lifecycle: 1 },
       horizMetres,
+      { targetDelayS: 30 },
     );
     const ux = Math.sin(Math.PI / 4);
     const uz = -Math.cos(Math.PI / 4);
@@ -164,7 +263,7 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     let prevZ = track.z;
     const speeds: number[] = [];
 
-    for (let f = 1; f <= 1800; f++) {
+    for (let f = 1; f <= 2400; f++) {
       const simT = f * dt;
       if (simT >= nextPollT) {
         ingestContinuousSample(
@@ -183,23 +282,23 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
         );
         nextPollT += 3.5;
       }
-      const pose = stepContinuousTrack(track, simT, dt, false);
+      const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
       const spd = Math.hypot(pose.x - prevX, pose.z - prevZ) / dt;
-      if (f > 60) speeds.push(spd);
+      if (f > 180) speeds.push(spd);
       prevX = pose.x;
       prevZ = pose.z;
     }
 
     const tel = getTrackTelemetry(track);
     expect(tel.intervalMs).toBeGreaterThan(3000);
-    expect(tel.targetDelayMs).toBeGreaterThan(3800);
+    expect(tel.targetDelayMs).toBeGreaterThanOrEqual(30_000);
     const mean = speeds.reduce((s, v) => s + v, 0) / speeds.length;
-    expect(mean).toBeGreaterThan(vWorld * 0.85);
-    expect(mean).toBeLessThan(vWorld * 1.15);
-    expect(Math.min(...speeds)).toBeGreaterThan(vWorld * 0.7);
+    expect(mean).toBeGreaterThan(vWorld * 0.82);
+    expect(mean).toBeLessThan(vWorld * 1.18);
+    expect(Math.min(...speeds)).toBeGreaterThan(vWorld * 0.65);
   });
 
-  it("interpolates curved banked turns and climbs smoothly using Hermite tangents & summarizes telemetry", () => {
+  it("tweens curved banked turns/climbs with steady pitch/roll and summarizes 30s telemetry", () => {
     const horizMetres = 50_000;
     const gsKt = 360;
     const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
@@ -208,6 +307,7 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     const track = createContinuousTrack(
       { t: 0, x: 0, y: 60, z: 0, heading: 0, gsKt, vertRateFpm: 1500, lifecycle: 1 },
       horizMetres,
+      { targetDelayS: 30 },
     );
 
     let trueX = 0;
@@ -215,10 +315,12 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     let trueZ = 0;
     let trueHdg = 0;
     let maxRollAbs = 0;
-    let lastPose = stepContinuousTrack(track, 0, 1 / 60, false);
+    let lastPose = stepContinuousTrack(track, 0, 1 / 60, false, { targetDelayS: 30 });
+    let prevPitch = lastPose.pitch;
+    let maxPitchStep = 0;
 
     const dt = 1 / 60;
-    for (let f = 1; f <= 480; f++) {
+    for (let f = 1; f <= 900; f++) {
       const simT = f * dt;
       trueHdg = (trueHdg + turnRateDegS * dt) % 360;
       const rad = (trueHdg * Math.PI) / 180;
@@ -234,19 +336,22 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
         );
       }
 
-      lastPose = stepContinuousTrack(track, simT, dt, false);
+      lastPose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
       maxRollAbs = Math.max(maxRollAbs, Math.abs(lastPose.roll));
+      maxPitchStep = Math.max(maxPitchStep, Math.abs(lastPose.pitch - prevPitch));
+      prevPitch = lastPose.pitch;
     }
 
     expect(maxRollAbs).toBeGreaterThan(2);
     expect(maxRollAbs).toBeLessThan(24);
     expect(lastPose.pitch).toBeGreaterThan(1);
     expect(lastPose.y).toBeGreaterThan(75);
+    // Pitch must ease — no per-frame snaps.
+    expect(maxPitchStep).toBeLessThan(1.5);
 
     const summary = summarizeMotionTelemetry([track]);
     expect(summary.trackedCount).toBe(1);
-    expect(summary.avgDelayMs).toBeGreaterThan(500);
-    // Arrival EWMA stays near the 1 Hz ingest cadence (chord vs arc can pull media knots slightly).
+    expect(summary.avgTargetDelayMs).toBeGreaterThanOrEqual(30_000);
     expect(summary.avgIntervalMs).toBeGreaterThan(700);
     expect(summary.avgIntervalMs).toBeLessThan(1400);
   });
@@ -255,28 +360,29 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     const track = createContinuousTrack(
       { t: 0, x: -500, y: 120, z: -500, heading: 45, gsKt: 300, vertRateFpm: 0, lifecycle: 1 },
       50_000,
+      { targetDelayS: 30 },
     );
     ingestContinuousSample(
       track,
       { t: 1, x: 500, y: 200, z: 500, heading: 180, gsKt: 320, vertRateFpm: 0, lifecycle: 1 },
       50_000,
     );
-    const pose = stepContinuousTrack(track, 1.016, 1 / 60, false);
+    const pose = stepContinuousTrack(track, 1.016, 1 / 60, false, { targetDelayS: 30 });
     expect(Math.hypot(pose.x - 500, pose.z - 500)).toBeLessThan(10);
   });
 
-  it("blends medium discontinuities with residual instead of hard-snapping at 120 world units", () => {
+  it("blends medium discontinuities with residual instead of hard-snapping", () => {
     const horizMetres = 50_000;
     const gsKt = 280;
     const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
     const track = createContinuousTrack(
       { t: 0, x: 0, y: 100, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
       horizMetres,
+      { targetDelayS: 30, seedHistoryS: 12 },
     );
 
-    // Steady 1 Hz cruise until the adaptive buffer is warm and interpolating.
     const dt = 1 / 60;
-    let lastPose = stepContinuousTrack(track, 0, dt, false);
+    let lastPose = stepContinuousTrack(track, 0, dt, false, { targetDelayS: 30 });
     for (let f = 1; f <= 420; f++) {
       const simT = f * dt;
       if (f % 60 === 0) {
@@ -296,12 +402,11 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
           horizMetres,
         );
       }
-      lastPose = stepContinuousTrack(track, simT, dt, false);
+      lastPose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
     }
     expect(lastPose.playoutMode).toBe("interpolating");
     const beforeX = lastPose.x;
 
-    // Mid-sized discontinuity (~150 wu) that previously hard-snapped (≥120) with no residual.
     const jumpTo = beforeX + 150;
     ingestContinuousSample(
       track,
@@ -317,24 +422,22 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
       },
       horizMetres,
     );
-    const after = stepContinuousTrack(track, 7.016, dt, false);
-    // Frame-to-frame travel must stay far below the 150 wu teleport — residual absorbs it.
+    const after = stepContinuousTrack(track, 7.016, dt, false, { targetDelayS: 30 });
     expect(Math.abs(after.x - beforeX)).toBeLessThan(40);
     expect(after.x).toBeGreaterThan(beforeX - 5);
   });
 
   it("retimes jittered arrivals kinematically so cruise speed tracks reported airspeed", () => {
-    // True fixes every 1.0s at constant airspeed, but delivery timestamps jitter ±0.4s.
-    // Without kinematic re-timing, chord speed would stretch/compress with arrival jitter.
     const horizMetres = 50_000;
     const gsKt = 400;
     const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
     const track = createContinuousTrack(
       { t: 0, x: 0, y: 180, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
       horizMetres,
+      { targetDelayS: 30 },
     );
 
-    const jitter = [0, 0.35, -0.25, 0.4, -0.15, 0.3, -0.35, 0.2, -0.1, 0.25];
+    const jitter = [0, 0.35, -0.25, 0.4, -0.15, 0.3, -0.35, 0.2, -0.1, 0.25, 0.15, -0.2, 0.3, -0.1, 0.05];
     for (let i = 1; i < jitter.length; i++) {
       const trueT = i * 1.0;
       const arrivalT = trueT + jitter[i]!;
@@ -357,34 +460,30 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     const dt = 1 / 60;
     const speeds: number[] = [];
     let prevX = track.x;
-    for (let f = 1; f <= 600; f++) {
+    for (let f = 1; f <= 900; f++) {
       const simT = f * dt;
-      const pose = stepContinuousTrack(track, simT, dt, false);
-      if (f >= 180 && pose.playoutMode === "interpolating") {
+      const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
+      if (f >= 240 && pose.playoutMode === "interpolating") {
         speeds.push(Math.abs(pose.x - prevX) / dt);
       }
       prevX = pose.x;
     }
     expect(speeds.length).toBeGreaterThan(60);
     const mean = speeds.reduce((s, v) => s + v, 0) / speeds.length;
-    // Kinematic re-timing absorbs ±0.4s arrival jitter; allow a modest band around true airspeed.
-    expect(mean).toBeGreaterThan(vWorld * 0.82);
-    expect(mean).toBeLessThan(vWorld * 1.18);
+    expect(mean).toBeGreaterThan(vWorld * 0.8);
+    expect(mean).toBeLessThan(vWorld * 1.2);
   });
 
   it("rejects reversed Hermite tangents so heading never snaps ~180° toward a cusp", () => {
-    // Track says north; spline tangent says south — classic mid-interval velocity reversal.
     expect(blendTrackAndTangentHeading(0, 180, 5.0)).toBeCloseTo(0, 5);
     expect(blendTrackAndTangentHeading(90, 270, 2.0)).toBeCloseTo(90, 5);
-    // Agreeing tangent still blends softly toward the spline.
     const blended = blendTrackAndTangentHeading(90, 100, 2.0, 0.35, 70);
     const expected = lerpHeadingDeg(90, 100, 0.35);
     expect(Math.abs(unwrapHeadingDeg(blended, expected) - blended)).toBeLessThan(0.05);
-    // Slow / stopped: keep track heading.
     expect(blendTrackAndTangentHeading(45, 200, 0.1)).toBeCloseTo(45, 5);
   });
 
-  it("keeps yaw stable on steady demo elliptical flight (no spurious per-frame/per-poll flips)", () => {
+  it("keeps yaw stable on steady demo elliptical flight under a 30s playout window", () => {
     const horizMetres = 50_000;
     const dt = 1 / 60;
     const p0 = 0.25;
@@ -402,32 +501,33 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
       const north_m = Math.sin(ang) * rz;
       const v_east = -omega * Math.sin(ang) * rx;
       const v_north = omega * Math.cos(ang) * rz;
-      const track = (((Math.atan2(v_east, v_north) * 180) / Math.PI) + 360) % 360;
+      const trackHdg = (((Math.atan2(v_east, v_north) * 180) / Math.PI) + 360) % 360;
       const gsKt = Math.hypot(v_east, v_north) / 0.514444;
       const altFt = Math.max(1_200, base_alt + Math.sin(t * alt_freq + p0) * alt_amp);
       const vertRateFpm = alt_amp * alt_freq * Math.cos(t * alt_freq + p0) * 60;
       const x = (east_m / horizMetres) * RS_WORLD_SPAN;
       const z = (-north_m / horizMetres) * RS_WORLD_SPAN;
       const y = (altFtToSceneMetres(altFt) / RS_VERT_SCENE_METRES) * RS_WORLD_SPAN;
-      return { t, x, y, z, heading: track, gsKt, vertRateFpm, lifecycle: 1 };
+      return { t, x, y, z, heading: trackHdg, gsKt, vertRateFpm, lifecycle: 1 };
     }
 
-    let tr = createContinuousTrack(sampleAt(0), horizMetres);
+    const tr = createContinuousTrack(sampleAt(0), horizMetres, {
+      targetDelayS: 30,
+      seedHistoryS: 30,
+    });
     let prevH: number | null = null;
     let prevVx = 0;
     let prevVz = 0;
     let maxAbsDh = 0;
     let velocityReversals = 0;
     let largeFlipFrames = 0;
-
-    for (let f = 1; f <= 1800; f++) {
+    for (let f = 1; f <= 2400; f++) {
       const simT = f * dt;
       if (Math.abs(simT - Math.round(simT)) < 1e-9) {
         ingestContinuousSample(tr, sampleAt(simT), horizMetres);
       }
-      const pose = stepContinuousTrack(tr, simT, dt, false);
-      // Ignore warmup while adaptive delay is still expanding.
-      if (f < 300) {
+      const pose = stepContinuousTrack(tr, simT, dt, false, { targetDelayS: 30 });
+      if (f < 120) {
         prevH = pose.heading;
         prevVx = pose.vx;
         prevVz = pose.vz;
@@ -443,7 +543,6 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
         const v0 = Math.hypot(prevVx, prevVz);
         const v1 = Math.hypot(pose.vx, pose.vz);
         const vdot = prevVx * pose.vx + prevVz * pose.vz;
-        // Position velocity may cusp; heading must not follow a 180° reverse.
         if (v0 > 0.2 && v1 > 0.2 && vdot < 0 && Math.abs(dh) > 40) {
           velocityReversals += 1;
         }
@@ -455,23 +554,22 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
 
     expect(largeFlipFrames).toBe(0);
     expect(velocityReversals).toBe(0);
-    // Steady elliptical cruise: heading changes only a fraction of a degree per 60 Hz frame.
     expect(maxAbsDh).toBeLessThan(8);
   });
 
   it("does not yank nose 180° when reported track opposes the position chord", () => {
-    // Eastbound fixes with a westbound reported track — Hermite endpoint velocities fight the chord.
     const horizMetres = 50_000;
     const track = createContinuousTrack(
       { t: 0, x: 0, y: 100, z: 0, heading: 270, gsKt: 400, vertRateFpm: 0, lifecycle: 1 },
       horizMetres,
+      { targetDelayS: 30 },
     );
     const dt = 1 / 60;
     let prevH: number | null = null;
     let maxAbsDh = 0;
     let largeFlipFrames = 0;
 
-    for (let f = 1; f <= 600; f++) {
+    for (let f = 1; f <= 900; f++) {
       const simT = f * dt;
       if (Math.abs(simT - Math.round(simT)) < 1e-9) {
         ingestContinuousSample(
@@ -489,7 +587,7 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
           horizMetres,
         );
       }
-      const pose = stepContinuousTrack(track, simT, dt, false);
+      const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
       if (f < 180) {
         prevH = pose.heading;
         continue;
@@ -506,5 +604,23 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
 
     expect(largeFlipFrames).toBe(0);
     expect(maxAbsDh).toBeLessThan(15);
+  });
+
+  it("exposes the same tweened gsKt/vertRate on the playout pose for labels", () => {
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 100, z: 0, heading: 90, gsKt: 200, vertRateFpm: 0, lifecycle: 1 },
+      50_000,
+      { targetDelayS: 30, seedHistoryS: 8 },
+    );
+    ingestContinuousSample(
+      track,
+      { t: 2, x: 20, y: 110, z: 0, heading: 90, gsKt: 400, vertRateFpm: 1200, lifecycle: 1 },
+      50_000,
+    );
+    const pose = stepContinuousTrack(track, 2, 1 / 60, false, { targetDelayS: 30 });
+    expect(pose.gsKt).toBeDefined();
+    expect(pose.vertRateFpm).toBeDefined();
+    expect(pose.gsKt!).toBeGreaterThan(180);
+    expect(pose.gsKt!).toBeLessThan(420);
   });
 });

@@ -311,6 +311,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   let lastLiveFlag = false;
   let lastSimFlag = true;
   let lastSourceMode = 0;
+  let lastPlayoutBufferS = 30;
   let lastDirectorPhase = "overview";
   let lastFollowedHash: number | null = null;
   let lastRecvKey = "";
@@ -473,6 +474,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     lastShowAircraft = wx.showAircraftLabels;
     lastFocusHash = wx.focusHash;
     lastSourceMode = wx.sourceMode;
+    lastPlayoutBufferS = wx.playoutBufferS;
 
     // Reset continuous tracks & contrails cleanly when receiver location moves to a new city
     // or when rangeKm rescales world XZ (otherwise Hermite rubber-bands the rescale).
@@ -613,6 +615,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
 
         let tr = tracks.get(trackKey);
         if (!tr) {
+          // Demo / simulated feeds seed ~30s of kinematic history so the sky is silky from frame 1.
+          // Live ADS-B ramps the playout delay from available samples without waiting for a full fill.
+          const seedHistoryS =
+            simFlag || lastSourceMode === 0 ? Math.min(lastPlayoutBufferS, 30) : 0;
           tr = createContinuousTrack(
             {
               t: simClock,
@@ -625,6 +631,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
               lifecycle,
             },
             horizMetres,
+            { targetDelayS: lastPlayoutBufferS, seedHistoryS },
           );
           tracks.set(trackKey, tr);
         } else {
@@ -664,8 +671,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const trState = tracks.get(row.hash);
       if (!trState) continue;
 
-      // Advance steady-rate continuous dead-reckoning pose every animation frame!
-      const pose = stepContinuousTrack(trState, simClock, safeDt, reducedMotion);
+      // Advance normalised ~30s playout / Hermite tween every animation frame.
+      const pose = stepContinuousTrack(trState, simClock, safeDt, reducedMotion, {
+        targetDelayS: lastPlayoutBufferS,
+      });
 
       // Requirement 5: seat aircraft strictly at `curvedGroundSurfaceY(x, z) + calibratedAltHeight`
       const surfaceY = earthGround.sampleSurfaceYAt(pose.x, pose.z);
@@ -810,9 +819,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         rssi: row.rssi,
         liverySlot: row.livery,
         airframe: row.airframe,
-        gsKt: row.gsKt,
+        // Labels share the same tweened playout state as the airframe / follow-cam.
+        gsKt: pose.gsKt ?? trState.gsKt ?? row.gsKt,
         altFt: row.altFt,
-        vertRateFpm: row.vertFpm,
+        vertRateFpm: pose.vertRateFpm ?? trState.vertRateFpm ?? row.vertFpm,
         opacity: nextOp,
         cr: row.cr,
         cg: row.cg,
@@ -966,6 +976,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         rangeKm: lastRangeKm,
         bufferDelayMs: lastMotionTelemetry.avgDelayMs,
         bufferJitterMs: lastMotionTelemetry.avgJitterMs,
+        bufferTargetMs: lastMotionTelemetry.avgTargetDelayMs,
+        bufferSpanMs: lastMotionTelemetry.avgBufferSpanMs,
         interpolatingCount: lastMotionTelemetry.interpolatingCount,
       },
     });

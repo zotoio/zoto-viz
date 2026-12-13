@@ -47,6 +47,8 @@ export type AirspaceHudStatus = {
   rangeKm: number;
   bufferDelayMs?: number;
   bufferJitterMs?: number;
+  bufferTargetMs?: number;
+  bufferSpanMs?: number;
   interpolatingCount?: number;
 };
 
@@ -753,10 +755,17 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
       hud.bufferDelayMs && hud.bufferDelayMs > 0
         ? ` · buf ${(hud.bufferDelayMs / 1000).toFixed(1)}s`
         : "";
+    const targetS =
+      hud.bufferTargetMs && hud.bufferTargetMs > 0 ? (hud.bufferTargetMs / 1000).toFixed(1) : "30.0";
+    const spanS =
+      hud.bufferSpanMs && hud.bufferSpanMs > 0 ? (hud.bufferSpanMs / 1000).toFixed(1) : undefined;
     hudPillEl.title =
       `Click to switch Local RTL-SDR / Virtual ADS-B location` +
       (hud.bufferDelayMs !== undefined
-        ? ` · Playout buffer: ${hud.bufferDelayMs} ms (jitter ±${hud.bufferJitterMs ?? 0} ms, ${hud.interpolatingCount ?? 0}/${hud.aircraftCount} spline-buffered)`
+        ? ` · Playout buffer: ${(hud.bufferDelayMs / 1000).toFixed(1)}s` +
+          ` (target ${targetS}s` +
+          (spanS ? `, span ${spanS}s` : "") +
+          `, jitter ±${hud.bufferJitterMs ?? 0} ms, ${hud.interpolatingCount ?? 0}/${hud.aircraftCount} spline-buffered)`
         : "");
 
     hudPillEl.innerHTML =
