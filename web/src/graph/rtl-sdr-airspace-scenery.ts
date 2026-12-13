@@ -42,7 +42,7 @@ import {
   updateAircraftLighting,
 } from "./rtl-sdr-airspace-aircraft";
 import { createEarthGroundScenery, createRangeOverlays } from "./rtl-sdr-airspace-earth-ground";
-import { createAirspaceOverlay, type AircraftLabelInput } from "./rtl-sdr-airspace-overlay";
+import { createAirspaceOverlay, formatRouteLine, type AircraftLabelInput } from "./rtl-sdr-airspace-overlay";
 import { createWeatherSkyScenery } from "./rtl-sdr-airspace-weather-sky";
 import { createSpectrumStage } from "./rtl-sdr-spectrum";
 
@@ -954,6 +954,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     const origin = { lat: lastReceiverLat, lon: lastReceiverLon };
     const acInputs: AircraftLabelInput[] = [];
     let followedCallsign: string | undefined;
+    let followedRoute: string | undefined;
 
     for (const rs of renderedSlots) {
       const liveAc = liveByHash.get(rs.hash);
@@ -967,8 +968,12 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
           ? { lat: liveAc.lat, lon: liveAc.lon }
           : localToLatLon(xM, zM, origin);
       const callsign = liveAc?.callsign || `${spec.airlineName.split(" ")[0]!.toUpperCase().slice(0, 3)}${(rs.hash % 899) + 100}`;
+      const routeLine = formatRouteLine(liveAc?.originCity, liveAc?.destinationCity);
       const isFollowed = lastFollowedHash !== null && rs.hash === lastFollowedHash;
-      if (isFollowed) followedCallsign = callsign;
+      if (isFollowed) {
+        followedCallsign = callsign;
+        followedRoute = routeLine || undefined;
+      }
       acInputs.push({
         hash: rs.hash,
         callsign,
@@ -985,6 +990,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         lat: ll.lat,
         lon: ll.lon,
         squawk: liveAc?.squawk,
+        originCity: liveAc?.originCity,
+        destinationCity: liveAc?.destinationCity,
         isFollowed,
         opacity: rs.opacity,
       });
@@ -1012,6 +1019,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         aircraftCount: renderedSlots.length,
         cameraPhase: lastDirectorPhase,
         followedCallsign,
+        followedRoute,
         mode: lastMode === 1 ? "spectrum" : "adsb",
         rangeKm: lastRangeKm,
         bufferDelayMs: lastMotionTelemetry.avgDelayMs,

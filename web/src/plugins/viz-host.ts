@@ -294,6 +294,14 @@ function parseRtlSdrAircraft(raw: unknown): VizRtlSdrFeed["aircraft"][number] | 
         ? row.type.trim()
         : undefined;
   const reg = typeof row.reg === "string" && row.reg.trim() ? row.reg.trim() : undefined;
+  const optStr = (k: string): string | undefined => {
+    const v = row[k];
+    return typeof v === "string" && v.trim() ? v.trim() : undefined;
+  };
+  const originCity = optStr("originCity");
+  const destinationCity = optStr("destinationCity");
+  const originIata = optStr("originIata");
+  const destinationIata = optStr("destinationIata");
   return {
     icao,
     callsign: typeof row.callsign === "string" ? row.callsign.trim() : "",
@@ -307,6 +315,10 @@ function parseRtlSdrAircraft(raw: unknown): VizRtlSdrFeed["aircraft"][number] | 
     ...(squawk ? { squawk } : {}),
     ...(aircraftType ? { aircraftType } : {}),
     ...(reg ? { reg } : {}),
+    ...(originCity ? { originCity } : {}),
+    ...(destinationCity ? { destinationCity } : {}),
+    ...(originIata ? { originIata } : {}),
+    ...(destinationIata ? { destinationIata } : {}),
   };
 }
 

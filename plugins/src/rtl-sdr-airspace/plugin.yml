@@ -52,6 +52,10 @@ viz:
           gsKt: 195
           vertRateFpm: -450
           rssi: 0.91
+          originCity: Sydney
+          destinationCity: Dubbo
+          originIata: SYD
+          destinationIata: DBO
         - icao: "7c4519"
           callsign: VOZ876
           lat: -33.82
@@ -61,6 +65,10 @@ viz:
           gsKt: 310
           vertRateFpm: 1450
           rssi: 0.78
+          originCity: Melbourne
+          destinationCity: Sydney
+          originIata: MEL
+          destinationIata: SYD
         - icao: "7c2f41"
           callsign: JST414
           lat: -33.96
@@ -70,6 +78,10 @@ viz:
           gsKt: 420
           vertRateFpm: 250
           rssi: 0.74
+          originCity: Brisbane
+          destinationCity: Sydney
+          originIata: BNE
+          destinationIata: SYD
         - icao: "7c6db2"
           callsign: QFA547
           lat: -33.66
@@ -79,6 +91,10 @@ viz:
           gsKt: 465
           vertRateFpm: 0
           rssi: 0.86
+          originCity: Brisbane
+          destinationCity: Sydney
+          originIata: BNE
+          destinationIata: SYD
 config:
   - key: feed
     label: RF feed
