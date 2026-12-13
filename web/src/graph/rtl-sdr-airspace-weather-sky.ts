@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { devicePxRatioNumber, layoutDevicePxRatio } from "./render-host-device-px-ratio";
 import {
   altAzToEnu,
   atmosphericExtinction,
@@ -344,7 +345,8 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   const starUni = {
     uOpacity: { value: 0 },
     uPixelRatio: {
-      value: typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1,
+      value:
+        typeof window !== "undefined" ? Math.min(2, devicePxRatioNumber(layoutDevicePxRatio()) || 1) : 1,
     },
   };
   const starMat = new THREE.ShaderMaterial({
