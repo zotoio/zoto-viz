@@ -162,6 +162,34 @@ describe("auto-retry backoff", () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 
+  it("an in-flight promise that later fails again keeps step 2 (10 s): never resets to 3 s", async () => {
+    // Production bug: void run() made settled() arm early; fire() then saw Starting, forgot the
+    // entry, and the next failure restarted at 3 s. Waiting on the promise preserves n.
+    const { tile, retries } = make();
+    let settle!: () => void;
+    const run = vi.fn(() => new Promise<void>((r) => { settle = r; }));
+    retries.schedule(KEY, run);
+    vi.advanceTimersByTime(3_000);
+    expect(retries.attempts(KEY)).toBe(1);
+    // Long load while the promise is open: a premature 10 s timer would fire here and drop.
+    tile.notice = { kind: "starting" };
+    tile.check = "drop";
+    vi.advanceTimersByTime(60_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(retries.attempts(KEY)).toBe(1);
+    // Load failed again: new notice, then schedule the next wait from the preserved n.
+    tile.notice = { kind: "couldnt-start" };
+    tile.check = "run";
+    settle();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(retries.pending(KEY)).toBe(false);
+    retries.schedule(KEY, run);
+    expect(retries.attempts(KEY)).toBe(1);
+    expect(runTimes(run, 10_050)).toEqual([10_000]);
+    expect(retries.attempts(KEY)).toBe(2);
+  });
+
   it("forget (a manual Retry or a start that worked) starts the backoff over at 3 s", () => {
     const { retries } = make();
     const run = vi.fn();

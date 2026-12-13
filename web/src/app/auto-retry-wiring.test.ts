@@ -260,6 +260,47 @@ describe("apply-mode's couldn't start re-applies the pick on its own", () => {
     expect(retry).toHaveBeenCalledTimes(2);
   });
 
+  it("async retryDeclinedMode: waits for the promise; a late failure keeps the 10 s step", async () => {
+    // main.ts returns applyMode's Promise; without that, settled() arms while ensureReviewed /
+    // load still run, fire() may see Starting and forget, and the next failure resets to 3 s.
+    const { outcome, host, tile } = rig();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const retry = vi.fn(async (modeId: string) => {
+      await gate;
+      setViewState(tile, modeId, { kind: "starting" });
+      if (outcome.next === "ok") setViewState(tile, modeId, { kind: "ready" });
+      else showPickCouldntStart(host, MODE, SPEC, "load-failed", new Error("pack load failed"));
+    });
+    host.retryDeclinedMode = retry;
+    showPickCouldntStart(host, MODE, SPEC, "load-failed", new Error("pack load failed"));
+
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(autoRetryPending(tile)).toBe(false);
+    // Promise still open: no premature rearm even after the old 10 s / 60 s windows.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(retry).toHaveBeenCalledTimes(1);
+
+    release();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(viewStateOf(tile)).toMatchObject({ kind: "couldnt-start", reason: "load-failed" });
+    expect(autoRetryPending(tile)).toBe(true);
+
+    // n preserved: step 2 is 10 s. A premature forget would have restarted at 3 s.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(retry).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(6_999);
+    expect(retry).toHaveBeenCalledTimes(1);
+    outcome.next = "ok";
+    // Second try resolves immediately (gate already released).
+    await vi.advanceTimersByTimeAsync(1);
+    expect(retry).toHaveBeenCalledTimes(2);
+    expect(viewStateOf(tile)).toEqual({ kind: "ready" });
+    expect(autoRetryPending(tile)).toBe(false);
+  });
+
   it("grant-failed (the OK could not be saved) is retried too", () => {
     const { outcome, host, retry } = rig();
     outcome.next = "ok";
