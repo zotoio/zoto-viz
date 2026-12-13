@@ -2,10 +2,12 @@ import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import type { EarthGroundTextures } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
 import { RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import { instruments, RS_META_INSTRUMENT, RS_META_SWEEP } from "../../../plugins/sdk/rtl-sdr-spectrum";
+import { SweepHistory } from "./rtl-sdr-spectrum";
 import { mockPartial } from "../../test-support/mock-partial";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import { createAircraftPool, syncAircraftVisual, updateAircraftLighting } from "./rtl-sdr-airspace-aircraft";
-import { createEarthGroundScenery } from "./rtl-sdr-airspace-earth-ground";
+import { createEarthGroundScenery, shadeNightLights } from "./rtl-sdr-airspace-earth-ground";
 import { buildRtlSdrAirspaceScenery } from "./rtl-sdr-airspace-scenery";
 
 const AIR_FLOATS = 16;
@@ -30,6 +32,22 @@ function makeFakeEarthTextures(lat: number, lon: number): EarthGroundTextures {
 }
 
 describe("rtl-sdr-airspace scenery", () => {
+  it("retains distinct sweeps, clearing history on band or source changes", () => {
+    const history = new SweepHistory();
+    let stamp = 0;
+    const read = (slot: number, i: number) => slot === 0 && i === RS_META_SWEEP ? stamp : 1;
+    for (; stamp < 100; stamp++) {
+      expect(history.push(instruments[0], true, read)).toBe(true);
+      expect(history.push(instruments[0], true, read)).toBe(false);
+    }
+    expect(history.rows.length).toBe(24);
+    history.push(instruments[1], true, read);
+    expect(history.rows.length).toBe(1);
+    stamp++;
+    history.push(instruments[1], false, read);
+    expect(history.rows.length).toBe(1);
+  });
+
   it("shows aircraft ground rings and tapered contrail ribbons when air slots carry traffic", () => {
     const sc = buildRtlSdrAirspaceScenery();
     expect(sc.root.name).toBe("rtl-sdr-airspace-scenery");
@@ -129,6 +147,47 @@ describe("rtl-sdr-airspace scenery", () => {
 });
 
 describe("rtl-sdr-airspace satellite earth ground loader", () => {
+  it("only lights measured land and keeps the pattern stable", () => {
+    const ground = new Uint8ClampedArray([140, 124, 115, 255, 14, 38, 61, 255, 170, 160, 155, 255]);
+    const lights = new Uint8ClampedArray([240, 240, 240, 255, 230, 230, 230, 255, 255, 255, 255, 0]);
+    const again = lights.slice();
+    shadeNightLights(lights, ground);
+    shadeNightLights(again, ground);
+    expect(lights).toEqual(again);
+    expect(lights[0]).toBeGreaterThan(lights[1]!);
+    expect([...lights.slice(4)]).toEqual([0, 0, 0, 255, 0, 0, 0, 255]);
+  });
+
+  it("loads lights only at dusk, fades them by day and drops the previous receiver's map", async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const data = new Uint8ClampedArray([255, 255, 255, 255]);
+    const ctx = { getImageData: () => ({ data: data.slice() }), putImageData: vi.fn() };
+    vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    const loader = vi.fn(async (lat: number, lon: number) => ({ ...makeFakeEarthTextures(lat, lon), imagery: canvas }));
+    const lightLoader = vi.fn(async () => canvas);
+    const earth = createEarthGroundScenery({ enabled: true, loader, lightLoader });
+    const mat = earth.mesh.material as THREE.MeshStandardMaterial;
+    earth.updateReceiver(-33, 151, 30);
+    await Promise.resolve();
+    expect(lightLoader).not.toHaveBeenCalled();
+    earth.updateReceiver(-33, 151, -20);
+    await Promise.resolve();
+    expect(mat.emissiveMap).not.toBeNull();
+    const dispose = vi.spyOn(mat.emissiveMap!, "dispose");
+    const night = mat.emissiveIntensity;
+    earth.updateReceiver(-33, 151, -3);
+    expect(mat.emissiveIntensity).toBeGreaterThan(0);
+    expect(mat.emissiveIntensity).toBeLessThan(night);
+    earth.updateReceiver(-33, 151, 25);
+    expect(mat.emissiveIntensity).toBe(0);
+    expect(lightLoader).toHaveBeenCalledTimes(1);
+    earth.updateReceiver(51, 0, 25);
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(mat.emissiveMap).toBeNull();
+    earth.dispose();
+  });
+
   it("deduplicates in-flight and completed receiver updates so repeated ticks fire only one fetch batch", async () => {
     let resolveLoad!: (tex: EarthGroundTextures) => void;
     let firstSignal: AbortSignal | undefined;
@@ -324,6 +383,19 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     expect(stalks.visible).toBe(false);
     expect(stalks.geometry.drawRange.count).toBe(0);
     expect((acTags[0] as HTMLElement).style.display).toBe("none");
+
+    for (const view of instruments) {
+      slots[0]![RS_META_INSTRUMENT] = view.id;
+      sc.update(read, 1 / 60);
+      updateOverlay(cam, container);
+      expect(sc.root.getObjectByName("spectrum-instrument")!.visible).toBe(true);
+      expect(sc.root.getObjectByName("airspace-globe")!.visible).toBe(false);
+      expect(hudBadge!.closest("[hidden]")).not.toBeNull();
+    }
+    slots[0]![RS_META_INSTRUMENT] = 0;
+    sc.update(read, 1 / 60);
+    expect(sc.root.getObjectByName("airspace-globe")!.visible).toBe(true);
+    expect(hudBadge!.closest("[hidden]")).toBeNull();
 
     sc.dispose();
     container.remove();

@@ -197,7 +197,7 @@ export interface VizRtlSdrFeed {
   feed?: string;
   live: boolean;
   simulated: boolean;
-  band?: "fm" | "ism915";
+  band?: "fm" | "ism915" | "dab" | "tv" | "cell900" | "airband";
   /** Active receiver source mode ("local" | "virtual" | "sim"). */
   source?: "local" | "virtual" | "sim";
   /** Human-readable place name for active receiver location. */

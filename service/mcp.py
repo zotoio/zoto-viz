@@ -39,6 +39,7 @@ from . import plugin_zip as pz
 from . import plugin_local
 from . import plugins
 from . import profiles
+from . import rtlsdr_feed
 
 PROTOCOL = "2025-03-26"
 SERVER_NAME = "zoto-viz-plugins"
@@ -833,7 +834,7 @@ SET_AIRSPACE_CONTROLS_TOOL: dict[str, Any] = {
     "name": "set_airspace_controls",
     "description": (
         "Configure RTL-SDR Airspace view controls live over the monitor WebSocket patch stream. "
-        "Use to change rfFeed / mode (adsb, spectrum, spectrum_fm, spectrum_ism), "
+        "Use to change rfFeed / mode (ADS-B, Voice Ribbon/airband, Carrier Skyline/FM, ISM, Prism Choir/Band III, Afterglow Range/TV, Pulse Loom/900), "
         "cameraMode (auto, overview, follow), "
         "focusAircraft (callsign or ICAO, empty string to clear), showGroundLabels (town names on stalks), "
         "showAircraftLabels (per-aircraft live telemetry tags), weatherOverride, rangeKm (25-150), "
@@ -846,13 +847,13 @@ SET_AIRSPACE_CONTROLS_TOOL: dict[str, Any] = {
         "properties": {
             "mode": {
                 "type": "string",
-                "enum": ["adsb", "spectrum", "spectrum_fm", "spectrum_ism"],
+                "enum": [*rtlsdr_feed.FEEDS, "spectrum"],
                 "description": "RF display mode ('adsb' or spectrum sweep; 'spectrum' selects 'spectrum_fm')",
             },
             "rfFeed": {
                 "type": "string",
-                "enum": ["adsb", "spectrum_fm", "spectrum_ism"],
-                "description": "Explicit plugin RF feed knob value ('adsb', 'spectrum_fm', 'spectrum_ism')",
+                "enum": list(rtlsdr_feed.FEEDS),
+                "description": "Explicit plugin RF feed. Spectrum modes use local rtl_power or a labeled demo.",
             },
             "cameraMode": {"type": "string", "enum": ["auto", "overview", "follow"]},
             "focusAircraft": {"type": "string", "description": "Callsign or ICAO to follow; empty string clears focus"},
@@ -1765,18 +1766,11 @@ def call_tool(name: str, arguments: dict[str, Any] | None, app: web.Application 
             # Translate RF feed / mode into the plugin's canonical `feed` knob and persist collector mode.
             rf_raw = args.get("rfFeed") if "rfFeed" in args else args.get("mode")
             if rf_raw is not None:
-                rf_map = {
-                    "adsb": "adsb",
-                    "spectrum": "spectrum_fm",
-                    "spectrum_fm": "spectrum_fm",
-                    "spectrum_ism": "spectrum_ism",
-                }
                 rf_key = str(rf_raw).strip().lower()
-                if rf_key not in rf_map:
+                rf_val = "spectrum_fm" if rf_key == "spectrum" else rf_key
+                if rf_val not in rtlsdr_feed.FEEDS:
                     raise ValueError(f"unsupported airspace RF mode/feed {rf_raw!r}")
-                rf_val = rf_map[rf_key]
                 knobs["feed"] = rf_val
-                from . import rtlsdr_feed
                 rtlsdr_feed.write_feed_mode(rf_val)
             if "cameraMode" in args:
                 cm = str(args["cameraMode"] or "").strip().lower()

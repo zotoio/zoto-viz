@@ -15,8 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from service import paths, rtlsdr_location
-
-FeedMode = Literal["adsb", "spectrum_fm", "spectrum_ism"]
+from service.rtlsdr_feed import FEEDS, FeedMode
 
 _WEATHER: Any = None
 
@@ -38,13 +37,21 @@ def _weather_mod() -> Any:
     return mod
 
 
-SpectrumBand = Literal["fm", "ism915"]
+SpectrumBand = Literal["fm", "ism915", "dab", "tv", "cell900", "airband"]
+BANDS: dict[FeedMode, SpectrumBand] = {
+    "spectrum_airband": "airband", "spectrum_fm": "fm", "spectrum_ism": "ism915",
+    "spectrum_dab": "dab", "spectrum_tv": "tv", "spectrum_900": "cell900",
+}
+# MHz endpoints and maximum kHz bin width. Keep the whole band in one sweep.
+# Airband and FM use 25 kHz so a voice or carrier is not smeared across a coarse bin.
+SWEEPS: dict[SpectrumBand, tuple[float, float, int]] = {
+    "airband": (118, 137, 25), "fm": (87.5, 108, 25), "ism915": (915, 928, 200),
+    "dab": (174, 230, 100), "tv": (470, 694, 250), "cell900": (935, 960, 50),
+}
 
 # Sydney — default centre of the demo airspace.
 DEFAULT_RECEIVER_LAT = -33.874
 DEFAULT_RECEIVER_LON = 151.206
-
-FEEDS: tuple[FeedMode, ...] = ("adsb", "spectrum_fm", "spectrum_ism")
 
 _READSB_GAIN = os.environ.get("ZOTO_VIZ_RTLSDR_GAIN", "-10").strip() or "-10"
 _FEED_FILE = paths.config_dir() / "rtl-sdr-airspace-feed"
@@ -285,33 +292,67 @@ def filter_stale_aircraft_positions(
     return out
 
 
-def parse_rtl_power_csv(text: str, *, max_bins: int = 128) -> list[float]:
-    """Normalise rtl_power `-1` CSV rows to 0..1 dB bins (low frequency first)."""
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
-    if not lines:
-        return []
-    db_vals: list[float] = []
-    for ln in lines:
-        if ln.startswith("date,"):
-            continue
+def _csv_power_samples(text: str) -> list[tuple[float, float]]:
+    samples: list[tuple[float, float]] = []
+    for ln in text.splitlines():
         parts = ln.split(",")
         if len(parts) < 7:
             continue
         try:
-            db_start = 6
-            chunk = [float(x) for x in parts[db_start:]]
+            start, step = float(parts[2]), float(parts[4])
         except ValueError:
             continue
-        db_vals.extend(chunk)
-    if not db_vals:
+        if not math.isfinite(start) or not math.isfinite(step) or step <= 0:
+            continue
+        for i, cell in enumerate(parts[6:]):
+            try:
+                db = float(cell)
+            except ValueError:
+                continue
+            if math.isfinite(db):
+                samples.append((start + i * step, db))
+    return samples
+
+
+def spectrum_peak_mhz(text: str, band: SpectrumBand) -> float | None:
+    """Strongest raw bin before the 63-bin display pool. None when the sweep is quiet."""
+    low, high, _ = SWEEPS[band]
+    low_hz, high_hz = low * 1e6, high * 1e6
+    picked = [(hz, db) for hz, db in _csv_power_samples(text) if low_hz <= hz < high_hz]
+    if not picked:
+        return None
+    floor = sorted(db for _, db in picked)[len(picked) // 10]
+    best_hz, best_db = max(picked, key=lambda item: item[1])
+    if best_db - floor < 3:
+        return None
+    return best_hz / 1e6
+
+
+def parse_rtl_power_csv(text: str, *, band: SpectrumBand | None = None, max_bins: int = 63) -> list[float]:
+    """Peak-pool by frequency, not CSV position: hops can overlap or arrive out of order."""
+    samples = _csv_power_samples(text)
+    if not samples or max_bins < 1:
         return []
-    med = sorted(db_vals)[len(db_vals) // 2]
-    span = max(6.0, max(db_vals) - med)
-    normed = [max(0.0, min(1.0, (v - med) / span)) for v in db_vals]
-    if len(normed) > max_bins:
-        step = len(normed) / max_bins
-        return [normed[int(i * step)] for i in range(max_bins)]
-    return normed
+    if band:
+        low, high, _ = SWEEPS[band]
+        low, high = low * 1e6, high * 1e6
+        samples = [(hz, db) for hz, db in samples if low <= hz < high]
+        if not samples:
+            return []
+    else:
+        low = min(samples)[0]
+        high = max(samples)[0] + 1
+        max_bins = min(max_bins, len(samples))
+    # A busy broadcast band can be more than half occupied. Use the lower
+    # decile as the reference and don't amplify small noise-floor fluctuations.
+    power = sorted(db for _, db in samples)
+    floor = power[len(power) // 10]
+    span = max(12.0, power[-1] - floor)
+    result = [0.0] * max_bins
+    for hz, db in samples:
+        idx = min(max_bins - 1, int((hz - low) * max_bins / (high - low)))
+        result[idx] = max(result[idx], (db - floor) / span)
+    return result
 
 
 def _float(v: Any, default: float) -> float:
@@ -443,15 +484,23 @@ class SimState:
         return rows
 
     def spectrum_fm(self) -> list[float]:
+        """Steady demo carriers. Positions echo a broadcast layout; the view stays labeled DEMO."""
         t = self.phase
-        bins = 96
-        out = [0.0] * bins
-        for i in range(bins):
-            base = 0.18 + 0.12 * math.sin((i / bins) * math.pi * 2.0 + t * 0.4)
-            out[i] = base
-        peak = int(bins * 0.38 + math.sin(t * 0.07) * 3.0)
-        for j in range(max(0, peak - 2), min(bins, peak + 3)):
-            out[j] = min(1.0, out[j] + 0.55 + 0.15 * math.sin(t))
+        out = [0.08 + 0.02 * math.sin(i * 0.2 + t * 0.15) for i in range(63)]
+        for centre in (26, 51, 54, 58, 62):
+            out[centre] = 0.92
+            if centre:
+                out[centre - 1] = max(out[centre - 1], 0.46)
+        return out
+
+    def spectrum_airband(self) -> list[float]:
+        """Short demo bursts. Not a claim about which voice channel is on the air."""
+        voices = (7, 21, 24, 40, 44)
+        out = [0.05] * 63
+        on = voices[int(self.phase) % len(voices)]
+        out[on] = 0.88
+        if on + 1 < 63:
+            out[on + 1] = 0.42
         return out
 
     def spectrum_ism(self) -> list[float]:
@@ -462,6 +511,30 @@ class SimState:
             for j in range(max(0, center - w), min(bins, center + w)):
                 out[j] = min(1.0, out[j] + 0.7 * math.exp(-((j - center) ** 2) / (2.0 * w)))
         return out
+
+    def spectrum(self, band: SpectrumBand) -> list[float]:
+        if band == "fm":
+            return self.spectrum_fm()
+        if band == "airband":
+            return self.spectrum_airband()
+        if band == "ism915":
+            return self.spectrum_ism()
+        # Illustrative multiplexes (centre and half-width in display bins).
+        blocks = {
+            "dab": [(6, 1), (12, 2), (18, 1), (25, 2), (33, 1), (39, 2), (47, 1), (57, 2)],
+            "tv": [(4, 2), (13, 1), (21, 3), (32, 1), (40, 2), (48, 1), (56, 3)],
+            "cell900": [(7, 4), (19, 3), (31, 6), (45, 4), (56, 5)],
+        }[band]
+        t = self.phase
+        bins = [0.09 + 0.05 * math.sin(i * 13.7 + t) for i in range(63)]
+        for centre, width in blocks:
+            level = 0.68 + 0.21 * math.sin(centre + t * 0.63)
+            for i in range(centre - width, centre + width + 1):
+                if band == "cell900":
+                    bins[i] = level * (0.65 + 0.35 * math.sin(i * 4 + t * 1.7))
+                else:
+                    bins[i] = level + 0.09 * math.cos(i * 2 + t)
+        return bins
 
 
 def _serialise_aircraft(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -514,6 +587,10 @@ def build_payload(
     ac = _serialise_aircraft(aircraft or [])
     spec = list(spectrum or [])
     wmod = _weather_mod()
+    if weather is None and mode in (
+        "spectrum_airband", "spectrum_fm", "spectrum_dab", "spectrum_tv", "spectrum_900",
+    ):
+        weather = wmod.fallback_weather(receiver_lat, receiver_lon)
     if weather is None:
         try:
             weather = wmod.fetch_weather(receiver_lat, receiver_lon)
@@ -566,6 +643,9 @@ class RtlSdrService:
         self._sim = SimState()
         self._live = False
         self._last_stats: dict[str, Any] = {}
+        self._sweep_started = 0.0
+        self._last_sweep: dict[str, Any] | None = None
+        self._peak_mhz: float | None = None
         # ICAO → (lat, lon, seenPos) of last accepted position advance.
         self._accepted_pos: dict[str, tuple[float, float, float | None]] = {}
 
@@ -593,8 +673,8 @@ class RtlSdrService:
         rtl_power = _tool("rtl_power")
         if not rtl_power:
             raise FileNotFoundError("rtl_power")
-        freq = "87.5M:108M:200k" if band == "fm" else "915M:928M:200k"
-        return [rtl_power, "-1", "-f", freq]
+        low, high, step = SWEEPS[band]
+        return [rtl_power, "-1", "-i", "1", "-f", f"{low}M:{high}M:{step}k"]
 
     def _stop_locked(self) -> None:
         _kill_proc(self._proc)
@@ -603,6 +683,8 @@ class RtlSdrService:
             self._tmpdir.cleanup()
             self._tmpdir = None
         self._json_path = None
+        self._last_sweep = None
+        self._peak_mhz = None
         self._mode = None
 
     def set_mode(self, mode: FeedMode) -> None:
@@ -653,21 +735,38 @@ class RtlSdrService:
                 stats["aircraft_count"] = len(stats["aircraft"])
         return parse_aircraft_json(raw), stats
 
-    def _read_spectrum(self, band: SpectrumBand) -> list[float]:
+    def _read_spectrum(self, band: SpectrumBand) -> list[float] | None:
+        """Poll one shot without blocking the monitor's 1 Hz snapshot. None = pending."""
+        if self._tmpdir is None:
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="zoto-spectrum-")
+        output = Path(self._tmpdir.name) / "sweep.csv"
+        bins: list[float] | None = None
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                if time.monotonic() - self._sweep_started < 14:
+                    return None
+                _kill_proc(self._proc)
+            bins = []
+            peak: float | None = None
+            if self._proc.returncode == 0:
+                try:
+                    raw = output.read_text(encoding="ascii")
+                    bins = parse_rtl_power_csv(raw, band=band)
+                    peak = spectrum_peak_mhz(raw, band) if bins else None
+                except (OSError, UnicodeError):
+                    pass
+            self._peak_mhz = peak
+            self._proc = None
         try:
-            proc = subprocess.run(
-                self._rtl_power_cmd(band),
-                capture_output=True,
-                text=True,
-                timeout=14,
-                check=False,
+            self._proc = subprocess.Popen(
+                [*self._rtl_power_cmd(band), str(output)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
-        except (OSError, subprocess.TimeoutExpired):
+            self._sweep_started = time.monotonic()
+        except OSError:
             self._live = False
             return []
-        if proc.returncode != 0:
-            return []
-        return parse_rtl_power_csv(proc.stdout or "")
+        return bins
 
     def tick(self, mode: FeedMode | None = None) -> dict[str, Any]:
         want = mode or read_feed_mode()
@@ -717,89 +816,54 @@ class RtlSdrService:
         if want != self._mode:
             self.set_mode(want)
 
-        if not self._live:
-            if want == "adsb":
-                return build_payload(
-                    mode=want,
-                    live=False,
-                    simulated=True,
-                    aircraft=self._sim.aircraft(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON),
-                    receiver_lat=DEFAULT_RECEIVER_LAT,
-                    receiver_lon=DEFAULT_RECEIVER_LON,
-                    source="local",
-                    location_name=rtlsdr_location.DEFAULT_NAME,
-                    range_nm=range_nm,
-                )
-            band: SpectrumBand = "fm" if want == "spectrum_fm" else "ism915"
-            spec = self._sim.spectrum_fm() if band == "fm" else self._sim.spectrum_ism()
-            return build_payload(
-                mode=want,
-                live=False,
-                simulated=True,
-                spectrum=spec,
-                band=band,
-                receiver_lat=DEFAULT_RECEIVER_LAT,
-                receiver_lon=DEFAULT_RECEIVER_LON,
-                source="local",
-                location_name=rtlsdr_location.DEFAULT_NAME,
-                range_nm=range_nm,
-            )
-
-        if want == "adsb":
-            ac, stats = self._read_adsb()
-            if not ac:
-                self._accepted_pos.clear()
-                ac = self._sim.aircraft(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON)
-                return build_payload(
-                    mode=want,
-                    live=True,
-                    simulated=True,
-                    aircraft=ac,
-                    stats={**stats, "warmup": True},
-                    receiver_lat=DEFAULT_RECEIVER_LAT,
-                    receiver_lon=DEFAULT_RECEIVER_LON,
-                    source="local",
-                    location_name=rtlsdr_location.DEFAULT_NAME,
-                    range_nm=range_nm,
-                )
-            ac = filter_stale_aircraft_positions(ac, self._accepted_pos)
-            self._last_stats = stats
-            return build_payload(
-                mode=want,
-                live=True,
-                simulated=False,
-                aircraft=ac,
+        if want != "adsb":
+            band = BANDS[want]
+            bins = self._read_spectrum(band) if self._live else []
+            if bins is None and self._last_sweep:
+                return self._last_sweep
+            stats: dict[str, Any] = {"warmup": bins is None}
+            if bins and self._peak_mhz is not None:
+                stats["peakMHz"] = round(self._peak_mhz, 3)
+            self._last_sweep = build_payload(
+                mode=want, band=band, live=bool(bins), simulated=not bins,
+                spectrum=bins or self._sim.spectrum(band), range_nm=range_nm,
                 stats=stats,
+            )
+            return self._last_sweep
+
+        if not self._live:
+            return build_payload(
+                mode=want, live=False, simulated=True,
+                aircraft=self._sim.aircraft(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON),
                 receiver_lat=DEFAULT_RECEIVER_LAT,
                 receiver_lon=DEFAULT_RECEIVER_LON,
                 source="local",
                 location_name=rtlsdr_location.DEFAULT_NAME,
                 range_nm=range_nm,
             )
-
-        band = "fm" if want == "spectrum_fm" else "ism915"
-        spec = self._read_spectrum(band)  # type: ignore[arg-type]
-        if not spec:
-            spec = self._sim.spectrum_fm() if band == "fm" else self._sim.spectrum_ism()
+        ac, stats = self._read_adsb()
+        if not ac:
+            self._accepted_pos.clear()
             return build_payload(
                 mode=want,
                 live=True,
                 simulated=True,
-                spectrum=spec,
-                band=band,
-                stats={"warmup": True},
+                aircraft=self._sim.aircraft(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON),
+                stats={**stats, "warmup": True},
                 receiver_lat=DEFAULT_RECEIVER_LAT,
                 receiver_lon=DEFAULT_RECEIVER_LON,
                 source="local",
                 location_name=rtlsdr_location.DEFAULT_NAME,
                 range_nm=range_nm,
             )
+        ac = filter_stale_aircraft_positions(ac, self._accepted_pos)
+        self._last_stats = stats
         return build_payload(
             mode=want,
             live=True,
             simulated=False,
-            spectrum=spec,
-            band=band,
+            aircraft=ac,
+            stats=stats,
             receiver_lat=DEFAULT_RECEIVER_LAT,
             receiver_lon=DEFAULT_RECEIVER_LON,
             source="local",

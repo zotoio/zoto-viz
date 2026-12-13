@@ -28,8 +28,9 @@ import {
   RS_META_WEATHER_OVERRIDE,
   type WeatherOverrideMode,
 } from "plugins/sdk/rtl-sdr-airspace-weather-meta";
+import { instruments, RS_META_INSTRUMENT, RS_META_PEAK_MHZ, RS_META_SWEEP, RS_SPECTRUM_BINS } from "plugins/sdk/rtl-sdr-spectrum";
 import { clampPlayoutBufferS, DEFAULT_PLAYOUT_BUFFER_S } from "plugins/sdk/rtl-sdr-airspace-motion";
-import { aircraftColour, harmonyHues, spectrumColour, type HarmonyTemplate } from "./munsell";
+import { aircraftColour, harmonyHues, type HarmonyTemplate } from "./munsell";
 
 export { RS_HORIZ_METRES, RS_WORLD_SPAN } from "plugins/sdk/rtl-sdr-airspace-geo";
 
@@ -145,6 +146,10 @@ function ease(current: number, target: number, dt: number, tau: number): number 
  */
 export function ingestRtlFeed(frame: VizDataFrame, dt: number, opts: AirspaceOptions): VizRtlSdrFeed | undefined {
   const feed = frame.rtlsdr;
+  if (opts.feed !== "adsb") {
+    tracks.clear();
+    return feed;
+  }
   if (!feed) return undefined;
   const origin = feed.receiver;
   const originKey = `${origin.lat.toFixed(3)},${origin.lon.toFixed(3)}`;
@@ -233,17 +238,37 @@ export function packAirspaceSlots(
   aspect: number,
 ): number[][] {
   const slots: number[][] = Array.from({ length: 6 }, () => new Array(64).fill(0));
+  const instrument = instruments.find((view) => view.feed === opts.feed);
+  const meta = slots[RS_SLOT_META]!;
+  if (instrument) {
+    // The collector can still be sending the previous band, or Python may be
+    // disabled entirely. Never pass those samples off as the requested feed.
+    const match = feed?.mode === "spectrum" && feed.band === instrument.band && feed.spectrum.length > 0;
+    const live = match && feed.live && !feed.simulated;
+    meta[0] = 1;
+    meta[1] = live ? 1 : 0;
+    meta[2] = live ? 0 : 1;
+    meta[3] = opts.reducedMotion ? 1 : 0;
+    meta[7] = aspect;
+    meta[RS_META_INSTRUMENT] = instrument.id;
+    const rawPeak = match ? feed.stats?.peakMHz : undefined;
+    meta[RS_META_PEAK_MHZ] = typeof rawPeak === "number"
+      && rawPeak >= instrument.low && rawPeak <= instrument.high ? rawPeak : 0;
+    // Epoch seconds lose sweep precision in float32. Keep only a local cycle.
+    meta[RS_META_SWEEP] = match && feed.ts ? Math.round((feed.ts % 10000) * 1000) : Math.floor(clock);
+    const spec = match ? feed.spectrum : idleSpectrum(instrument.band, Math.floor(clock));
+    meta[5] = packSpectrum(slots[RS_SPEC_SLOT]!, spec);
+    return slots;
+  }
   const mode = feed?.mode === "spectrum" ? 1 : 0;
   const live = feed?.live ? 1 : 0;
   const sim = feed?.simulated ? 1 : 0;
   const list = [...tracks.values()].sort((a, b) => b.rssi - a.rssi).slice(0, RS_MAX_AIR);
-  const meta = slots[RS_SLOT_META]!;
   meta[0] = mode;
   meta[1] = live;
   meta[2] = sim;
   meta[3] = opts.reducedMotion ? 1 : 0;
   meta[4] = list.length;
-  meta[5] = feed?.spectrum?.length ?? 0;
   meta[6] = clock * 0.04;
   meta[7] = aspect;
   meta[8] = frame.audio;
@@ -304,28 +329,44 @@ export function packAirspaceSlots(
     ai++;
   }
 
-  const spec = feed?.spectrum ?? [];
-  const specRow = slots[RS_SPEC_SLOT]!;
-  specRow[0] = spec.length;
-  for (let i = 0; i < Math.min(63, spec.length); i++) {
-    specRow[i + 1] = spec[i]!;
-  }
-
+  meta[5] = packSpectrum(slots[RS_SPEC_SLOT]!, feed?.spectrum ?? []);
   return slots;
+}
+
+function packSpectrum(row: number[], bins: number[]): number {
+  const n = Math.min(RS_SPECTRUM_BINS, bins.length);
+  row[0] = n;
+  for (let i = 0; i < bins.length; i++) {
+    const j = 1 + Math.floor(i * n / bins.length);
+    row[j] = Math.max(row[j]!, bins[i]!);
+  }
+  return n;
+}
+
+/** Golden sweeps for monitors running without Python plugins. */
+function idleSpectrum(band: NonNullable<VizRtlSdrFeed["band"]>, t: number): number[] {
+  if (band === "airband") {
+    const voices = [7, 21, 24, 40, 44];
+    const on = voices[Math.abs(t) % voices.length]!;
+    return Array.from({ length: RS_SPECTRUM_BINS }, (_, i) => (i === on ? 0.86 : i === on + 1 ? 0.4 : 0.05));
+  }
+  if (band === "fm") {
+    const carriers = new Set([26, 51, 54, 58, 62]);
+    const wobble = 0.04 * Math.sin(t);
+    return Array.from({ length: RS_SPECTRUM_BINS }, (_, i) => (
+      carriers.has(i) ? 0.9 : carriers.has(i - 1) ? 0.45 : 0.08 + wobble
+    ));
+  }
+  const period = band === "dab" ? 7 : band === "tv" ? 11 : 13;
+  return Array.from({ length: RS_SPECTRUM_BINS }, (_, i) => {
+    const x = i % period;
+    const level = 0.68 + 0.23 * Math.sin(t * 0.6 + Math.floor(i / period) * 5);
+    if (band === "cell900") return level * (0.65 + 0.35 * Math.sin(i * 3 + t));
+    return Math.abs(x - period / 2) < period * 0.2 ? level : 0.1 + 0.06 * Math.cos(i * 2 + t);
+  });
 }
 
 export function resetAirspaceTracks(): void {
   tracks.clear();
   lastOriginKey = "";
-}
-
-export function feedModeFromConfig(opts: AirspaceOptions): string {
-  return opts.feed;
-}
-
-export function mapConfigFeedToApi(feed: string): string {
-  if (feed === "spectrum_fm") return "spectrum_fm";
-  if (feed === "spectrum_ism") return "spectrum_ism";
-  if (feed.startsWith("spectrum")) return feed;
-  return "adsb";
 }

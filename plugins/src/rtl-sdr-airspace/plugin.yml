@@ -3,12 +3,11 @@ name: RTL-SDR Airspace
 version: 1
 hint: >-
   Live ADS-B airspace (local RTL2838U dongle or Virtual ADS-B Location anywhere on Earth) and
-  rtl_power spectrum on a curved satellite Earth with live Open-Meteo weather, realistic 3D liveries,
-  live telemetry labels, and town names on stalks.
+  local spectrum feeds. Voice Ribbon, Carrier Skyline and Prism Choir cover the busy VHF bands.
 description: >-
   Collector drives readsb (1090 MHz JSON, auto gain, no network ports), live public web ADS-B feeds
-  around any searched virtual location, or one-shot rtl_power sweeps (FM 87.5–108 MHz or AU ISM
-  915–928 MHz). Host scenery renders steady-rate 3D aircraft, curved multi-LOD satellite Earth to the
+  around any searched virtual location, or one-shot rtl_power sweeps (VHF airband, FM, AU ISM, Band III, UHF TV
+  or 900 MHz downlink). Host scenery renders steady-rate 3D aircraft, curved multi-LOD satellite Earth to the
   horizon, live telemetry callouts, and decluttered town labels on stalks.
 capabilities:
   - viz.read
@@ -87,11 +86,16 @@ config:
     default: adsb
     values:
       - [adsb, ADS-B 1090 MHz]
-      - [spectrum_fm, FM band 87.5–108 MHz]
+      - [spectrum_airband, Voice Ribbon · airband 118–137 MHz]
+      - [spectrum_fm, Carrier Skyline · FM 87.5–108 MHz]
       - [spectrum_ism, ISM 915–928 MHz]
+      - [spectrum_dab, Prism Choir · Band III 174–230 MHz]
+      - [spectrum_tv, Afterglow Range · TV 470–694 MHz]
+      - [spectrum_900, Pulse Loom · 935–960 MHz]
     hint: >-
-      Live dongle mode (readsb vs rtl_power). Persists to ~/.config/zoto-viz/rtl-sdr-airspace-feed
-      when the monitor is running.
+      Voice Ribbon, Carrier Skyline and Prism Choir measure the VHF bands that were busy
+      on the studio antenna. Spectrum views read relative power with rtl_power, not decoded
+      traffic or station names. Demo data appears without the collector or receiver.
   - key: cameraMode
     label: camera mode
     type: select

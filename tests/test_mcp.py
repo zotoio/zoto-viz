@@ -642,6 +642,12 @@ def test_set_airspace_controls_translates_feed_harmony_and_validates_camera_mode
     assert res2["controls"]["harmony"] == "T"
     assert written_feeds == ["spectrum_fm", "spectrum_ism"]
 
+    for feed in ("spectrum_airband", "spectrum_fm", "spectrum_dab", "spectrum_tv", "spectrum_900"):
+        res = plugin_mcp.call_tool("set_airspace_controls", {"rfFeed": feed})
+        assert json.loads(res["content"][0]["text"])["controls"]["feed"] == feed
+        assert written_feeds[-1] == feed
+    assert plugin_mcp.call_tool("set_airspace_controls", {"rfFeed": "unknown"})["isError"]
+
     # Unsupported cameraMode="user" returns an explicit error instead of silently succeeding
     err = plugin_mcp.call_tool("set_airspace_controls", {"cameraMode": "user"})
     assert err["isError"] is True

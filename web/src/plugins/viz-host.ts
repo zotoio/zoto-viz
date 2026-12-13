@@ -362,7 +362,8 @@ export function parseRtlSdrFeed(raw: unknown): VizRtlSdrFeed | undefined {
     feed: typeof row.feed === "string" ? row.feed : undefined,
     live: row.live === true,
     simulated: row.simulated === true,
-    band: row.band === "fm" || row.band === "ism915" ? row.band : undefined,
+    band: row.band === "fm" || row.band === "ism915" || row.band === "dab"
+      || row.band === "tv" || row.band === "cell900" || row.band === "airband" ? row.band : undefined,
     ...(source ? { source } : {}),
     ...(locationName ? { locationName } : {}),
     ...(rangeNm !== undefined ? { rangeNm } : {}),

@@ -7,6 +7,7 @@ import {
   RS_EARTH_QUANT_DEG,
   RS_EARTH_SPAN_METRES,
   stitchEarthGround,
+  stitchEarthImageryRing,
   type EarthGroundTextures,
 } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
 import {
@@ -104,9 +105,30 @@ export type EarthGroundLoader = (
 export type EarthGroundOptions = {
   enabled?: boolean;
   loader?: EarthGroundLoader;
+  lightLoader?: typeof stitchEarthImageryRing;
   now?: () => number;
   spanM?: number;
 };
+
+/** VIIRS is a greyscale, partially transparent radiance composite. Use daytime
+ * surface detail to break up saturated urban cores and suppress coastal spill.
+ * Only pixels with measured light emit; the fine variation is illustrative. */
+export function shadeNightLights(lights: Uint8ClampedArray, ground: Uint8ClampedArray): void {
+  for (let i = 0; i < lights.length; i += 4) {
+    const power = lights[i]! * lights[i + 3]! / 65025;
+    const r = ground[i]!, g = ground[i + 1]!, b = ground[i + 2]!;
+    const water = b > r + 9 && b > g && r < 80;
+    const texture = Math.min(1, (r + g + b) / 420);
+    // Stable sub-pixel highlights, baked once per receiver rather than flickering each frame.
+    const hash = Math.imul((i >>> 2) ^ 0x53c47a, 0x45d9f3b);
+    const sparkle = ((Math.imul(hash ^ (hash >>> 16), 0x45d9f3b) >>> 0) / 4294967296) ** 7;
+    const level = water ? 0 : Math.sqrt(power) * (0.1 + 0.28 * texture + 0.92 * sparkle);
+    lights[i] = 255 * level;
+    lights[i + 1] = 255 * level * (0.37 + 0.42 * sparkle);
+    lights[i + 2] = 255 * level * (0.09 + 0.46 * sparkle);
+    lights[i + 3] = 255;
+  }
+}
 
 export type EarthGroundScenery = {
   /** Inner high-res satellite + Terrarium mesh (retained as primary surface handle). */
@@ -138,6 +160,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   const midSpanWorld = (RS_EARTH_MID_SPAN_METRES / RS_HORIZ_METRES) * RS_WORLD_SPAN;
   const outerSpanWorld = (RS_EARTH_OUTER_SPAN_METRES / RS_HORIZ_METRES) * RS_WORLD_SPAN;
   const loader: EarthGroundLoader = opts?.loader ?? stitchEarthGround;
+  const lightLoader = opts?.lightLoader ?? stitchEarthImageryRing;
   const now = opts?.now ?? (() => Date.now());
   const tilesEnabled = opts?.enabled ?? earthTilesEnabled();
 
@@ -261,6 +284,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   let lastSolarEl = 25;
   let disposed = false;
   let surfaceRevision = 0;
+  let lightsRequested = false;
 
   function sampleElevRaw(worldX: number, worldZ: number): number {
     if (!elevRgba || elevW <= 0 || elevH <= 0) return 0;
@@ -329,6 +353,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   function applyDayNight(solarElevationDeg: number, horizonColor?: THREE.Color): void {
     lastSolarEl = solarElevationDeg;
     const { bright, warmth } = groundDayNightTint(solarElevationDeg);
+    const night = 1 - THREE.MathUtils.smoothstep(solarElevationDeg, -9, 2);
 
     const tintSurface = (m: THREE.MeshStandardMaterial, hazeBlend: number) => {
       if (!m.map) {
@@ -337,8 +362,12 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
         m.emissiveIntensity = solarElevationDeg < -4 ? 0.3 : 0.14;
         return;
       }
-      m.color.setRGB(bright, bright * (1 - warmth * 0.12), bright * (1 - warmth * 0.26));
-      if (horizonColor && hazeBlend > 0) {
+      const albedo = bright * (1 - night * 0.64);
+      m.color.setRGB(albedo, albedo * (1 - warmth * 0.12), albedo * (1 - warmth * 0.26));
+      if (m.emissiveMap) {
+        m.emissive.setRGB(1, 1, 1);
+        m.emissiveIntensity = night * (1 - hazeBlend) * 2.4;
+      } else if (horizonColor && hazeBlend > 0) {
         m.emissive.copy(horizonColor);
         m.emissiveIntensity = hazeBlend;
       } else {
@@ -362,6 +391,40 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     }
   }
 
+  async function loadLights(
+    target: THREE.MeshStandardMaterial, imagery: HTMLCanvasElement, span: number, signal: AbortSignal,
+  ): Promise<void> {
+    const canvas = await lightLoader(loadedLat, loadedLon, span, {
+      kind: "lights", signal, outSize: imagery.width, maxTiles: 16, minZoom: 2,
+    });
+    if (disposed || signal.aborted) return;
+    const ctx = canvas.getContext("2d");
+    const surface = imagery.getContext("2d");
+    if (!ctx || !surface) return;
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    shadeNightLights(pixels.data, surface.getImageData(0, 0, canvas.width, canvas.height).data);
+    ctx.putImageData(pixels, 0, 0);
+    const map = new THREE.CanvasTexture(canvas);
+    map.anisotropy = 4;
+    target.emissiveMap = map;
+    target.needsUpdate = true;
+    applyDayNight(lastSolarEl);
+  }
+
+  function requestNightLights(): void {
+    if (lastSolarEl >= 2 || !textures || !abort || lightsRequested) return;
+    lightsRequested = true;
+    // Independent of the base tile load: an offline lights layer must not
+    // delay or discard terrain. Changing receiver aborts all three requests.
+    const { imagery, midImagery, outerImagery } = textures;
+    const { signal } = abort;
+    void Promise.allSettled([
+      loadLights(mat, imagery, spanM, signal),
+      midImagery && loadLights(midMat, midImagery, RS_EARTH_MID_SPAN_METRES, signal),
+      outerImagery && loadLights(outerMat, outerImagery, RS_EARTH_OUTER_SPAN_METRES, signal),
+    ]);
+  }
+
   function clearStaleImagery(): void {
     // Drop previous city's satellite/elevation immediately so virtual location switches
     // never leave Sydney tiles under London aircraft while the next stitch is in flight.
@@ -377,6 +440,11 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
       outerMat.map.dispose();
       outerMat.map = null;
     }
+    for (const m of [mat, midMat, outerMat]) {
+      m.emissiveMap?.dispose();
+      m.emissiveMap = null;
+    }
+    lightsRequested = false;
     elevRgba = null;
     elevW = 0;
     elevH = 0;
@@ -419,6 +487,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
       retryCount = 0;
       retryAfterMs = 0;
       applyDayNight(lastSolarEl);
+      requestNightLights();
     } catch {
       if (disposed || gen !== loadGen || ctrl.signal.aborted) return;
       inflightKey = null;
@@ -448,7 +517,10 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
       loadedKey !== null &&
       textures !== null &&
       (key === loadedKey || Math.hypot(lat - loadedLat, lon - loadedLon) < RS_EARTH_QUANT_DEG);
-    if (sameLoaded) return;
+    if (sameLoaded) {
+      requestNightLights();
+      return;
+    }
 
     const sameInflight =
       inflightKey !== null &&
@@ -473,6 +545,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     disposed = true;
     abort?.abort();
     abort = null;
+    for (const m of [mat, midMat, outerMat]) m.emissiveMap?.dispose();
     geo.dispose();
     mat.map?.dispose();
     mat.dispose();

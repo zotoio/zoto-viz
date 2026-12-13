@@ -14,10 +14,14 @@ from typing import Literal
 
 from aiohttp import web
 
-TileKind = Literal["imagery", "elevation"]
+TileKind = Literal["imagery", "elevation", "lights"]
 
 ESRI_IMAGERY = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 TERRARIUM = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+VIIRS_LIGHTS = (
+    "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Night_Lights/"
+    "default/2016-01-01/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png"
+)
 TILE_TIMEOUT_S = 12.0
 
 
@@ -50,7 +54,7 @@ def _cache_root() -> Path:
 
 
 def _tile_cache_path(kind: TileKind, z: int, x: int, y: int) -> Path:
-    sub = "imagery" if kind == "imagery" else "elevation"
+    sub = "viirs-2016" if kind == "lights" else kind
     d = _cache_root() / sub / str(z) / str(x)
     d.mkdir(parents=True, exist_ok=True)
     return d / f"{y}.png"
@@ -155,7 +159,12 @@ def fetch_tile_bytes(kind: TileKind, z: int, x: int, y: int, *, lat: float | Non
     data: bytes | None = None
     if kind == "imagery" and lat is not None and lon is not None:
         data = _google_static_tile(lat, lon, z)
-    if data is None:
+    if kind == "lights":
+        data = _fetch_url(VIIRS_LIGHTS.format(z=z, x=x, y=y))
+        # Unavailable radiance must not light up procedural terrain or poison the cache.
+        if not data or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return b""
+    elif data is None:
         if kind == "imagery":
             url = ESRI_IMAGERY.format(z=z, x=x, y=y)
         else:
@@ -185,13 +194,17 @@ async def api_earth_tile_http(request: web.Request) -> web.Response:
     if request.match_info.get("id") != "rtl-sdr-airspace":
         return web.json_response({"error": "not found"}, status=404)
     kind_raw = str(request.match_info.get("kind") or "")
-    kind: TileKind = "elevation" if kind_raw == "elevation" else "imagery"
+    if kind_raw not in ("imagery", "elevation", "lights"):
+        return web.json_response({"error": "unknown tile layer"}, status=404)
+    kind: TileKind = kind_raw
     try:
         z = int(request.match_info.get("z") or 0)
         x = int(request.match_info.get("x") or 0)
         y = int(request.match_info.get("y") or 0)
     except ValueError:
         return web.json_response({"error": "bad tile coords"}, status=400)
+    if kind == "lights" and not 0 <= z <= 8:
+        return web.json_response({"error": "VIIRS zoom must be 0–8"}, status=400)
     lat = lon = None
     q_lat = request.rel_url.query.get("lat")
     q_lon = request.rel_url.query.get("lon")
@@ -202,6 +215,8 @@ async def api_earth_tile_http(request: web.Request) -> web.Response:
         except ValueError:
             pass
     data = await asyncio.to_thread(fetch_tile_bytes, kind, z, x, y, lat=lat, lon=lon)
+    if not data:
+        return web.Response(status=204, headers={"Cache-Control": "no-store"})
     return web.Response(
         body=data,
         content_type=sniff_image_content_type(data),

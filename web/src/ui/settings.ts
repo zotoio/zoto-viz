@@ -210,6 +210,7 @@ export class Settings {
   private viewCog: HTMLButtonElement | null = null;
   private viewFocusId = "";
   private viewDrawerKey: DrawerKey | null = null;
+  private viewDrawerFeed?: string;
   private viewPluginDirty = false;
   private viewPluginDraft: Record<string, string> = {};
   private readonly viewDrawerStatusEl: HTMLDivElement;
@@ -698,10 +699,14 @@ export class Settings {
       nestDevices: this.nestDevices,
       draftValues,
     });
-    if (ctx.key && ctx.key === this.viewDrawerKey && host.querySelector('.plugin-layer[data-layer="view"]')) {
+    // MCP can switch instruments without changing the Airspace catalog id.
+    const feed = spec.id === "rtl-sdr-airspace" ? loadPluginConfig(spec, ctx.fields).feed : undefined;
+    if (ctx.key && ctx.key === this.viewDrawerKey && (this.viewPluginDirty || this.viewDrawerFeed === feed)
+      && host.querySelector('.plugin-layer[data-layer="view"]')) {
       return;
     }
     this.viewDrawerKey = ctx.key;
+    this.viewDrawerFeed = feed;
     this.viewPluginDirty = false;
     this.viewPluginDraft = {};
     this.pop.removeAttribute("data-view-plugin-dirty");
@@ -709,6 +714,7 @@ export class Settings {
       ...ctx,
       viewMosaicSec: this.viewMosaicSec,
       onPluginPersist: (id, values) => {
+        if (spec.id === "rtl-sdr-airspace") this.viewDrawerFeed = values.feed;
         this.onPluginChange?.(id, values);
         this.cfg.onPersist?.();
         this.viewPluginDirty = false;

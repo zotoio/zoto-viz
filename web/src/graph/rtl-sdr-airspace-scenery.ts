@@ -33,6 +33,7 @@ import {
   type MotionTelemetrySummary,
 } from "../../../plugins/sdk/rtl-sdr-airspace-motion";
 import { parseWeatherMeta } from "../../../plugins/sdk/rtl-sdr-airspace-weather-meta";
+import { instruments, RS_META_INSTRUMENT } from "../../../plugins/sdk/rtl-sdr-spectrum";
 import type { VizRtlSdrAircraft, VizRtlSdrFeed } from "../../../plugins/sdk/viz-contract";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import {
@@ -43,6 +44,7 @@ import {
 import { createEarthGroundScenery, createRangeOverlays } from "./rtl-sdr-airspace-earth-ground";
 import { createAirspaceOverlay, type AircraftLabelInput } from "./rtl-sdr-airspace-overlay";
 import { createWeatherSkyScenery } from "./rtl-sdr-airspace-weather-sky";
+import { createSpectrumStage } from "./rtl-sdr-spectrum";
 
 /** Matches plugins/src/rtl-sdr-airspace/frontend/airspace.ts slot layout. */
 const SLOT_META = 0;
@@ -285,6 +287,12 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   ridgeMesh.visible = false;
   root.add(ridgeMesh);
 
+  const globe = new THREE.Group();
+  globe.name = "airspace-globe";
+  globe.add(...root.children);
+  const spectrum = createSpectrumStage();
+  root.add(globe, spectrum.mesh);
+
   const director = new AirspaceCameraDirector();
   const tracks = new Map<number, ContinuousTrackState>();
   const trailRings = new Map<number, TrailRing>();
@@ -462,6 +470,22 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     const simFlag = read(SLOT_META, 2) >= 0.5;
     const reducedMotion = read(SLOT_META, 3) >= 0.5;
     const specBins = Math.min(MAX_SPEC_BINS - 1, Math.round(read(SLOT_META, 5)));
+    const view = instruments.find(v => v.id === read(SLOT_META, RS_META_INSTRUMENT));
+    if (spectrum.mesh.visible !== !!view) {
+      globe.visible = !view;
+      spectrum.mesh.visible = !!view;
+      airspaceOverlay.setHidden(!!view);
+      spectrum.reset();
+      tracks.clear();
+      trailRings.clear();
+      activeAircraft = [];
+      renderedSlots = [];
+      director.reset();
+    }
+    if (view) {
+      spectrum.update(view, read, simClock);
+      return;
+    }
     const wx = parseWeatherMeta(read);
 
     lastMode = mode;
@@ -925,6 +949,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   }
 
   function updateOverlay(camera: THREE.Camera, container: HTMLElement): void {
+    if (spectrum.mesh.visible) return;
     const horizMetres = Math.max(25_000, Math.min(180_000, lastRangeKm * 1000));
     const origin = { lat: lastReceiverLat, lon: lastReceiverLon };
     const acInputs: AircraftLabelInput[] = [];
@@ -1044,6 +1069,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   }
 
   function dispose(): void {
+    spectrum.dispose();
     airspaceOverlay.dispose();
     pool.dispose();
     weatherSky.dispose();

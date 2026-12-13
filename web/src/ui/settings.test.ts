@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { compileMatcher, Settings } from "./settings";
 import type { Device } from "../core/types";
 import { loadSettingsDeclFixture } from "../plugins/test/load-settings-fixture";
+import { writePluginConfig, type PluginView } from "../plugins/plugin";
 
 const d = (over: Partial<Device> = {}): Device => ({
   ip: "192.168.86.4", mac: "", vendor: "Google", hostnames: ["Nest-Cam"], names: ["Nest-Cam"],
@@ -31,6 +32,23 @@ describe("compileMatcher", () => {
 });
 
 describe("Settings panes", () => {
+  it("refreshes the RF selector when a live patch switches feeds on the same view", () => {
+    const s = new Settings({ storePrefix: "zoto-viz-airspace", onChange: () => {} });
+    const spec: PluginView = {
+      id: "rtl-sdr-airspace", name: "RTL-SDR Airspace", version: 1, engine: "graph",
+      config: [{ key: "feed", label: "RF feed", type: "select", default: "adsb",
+        values: [["adsb", "ADS-B"], ["spectrum_dab", "Prism Choir"], ["spectrum_tv", "Afterglow Range"]] }],
+    };
+    const pane = s.el.querySelector('[data-pane="view"]')!;
+    writePluginConfig(spec.id, { feed: "spectrum_dab" });
+    s.bindView(spec);
+    expect(pane.querySelector(".field-btn .val")?.textContent).toContain("Prism Choir");
+    writePluginConfig(spec.id, { feed: "spectrum_tv" });
+    s.bindView(spec);
+    expect(pane.querySelector(".field-btn .val")?.textContent).toContain("Afterglow Range");
+    localStorage.removeItem("zoto-viz.plugin.rtl-sdr-airspace.feed");
+  });
+
   it("Escape returns focus to the cog that opened This view", () => {
     const s = new Settings({ storePrefix: "zoto-esc-cog", onChange: () => {} });
     document.body.append(s.el);

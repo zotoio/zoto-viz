@@ -35,7 +35,7 @@ export function earthGroundReceiverKey(
 }
 
 export type EarthTileUrlBuilder = (
-  kind: "imagery" | "elevation",
+  kind: "imagery" | "elevation" | "lights",
   z: number,
   x: number,
   y: number,
@@ -88,7 +88,7 @@ function drawProceduralTile(
 
 async function loadTileImage(
   url: string,
-  kind: "imagery" | "elevation",
+  kind: "imagery" | "elevation" | "lights",
   x: number,
   y: number,
   z: number,
@@ -104,6 +104,7 @@ async function loadTileImage(
   try {
     const res = await fetch(url, { signal, credentials: "same-origin" });
     if (!res.ok) throw new Error(String(res.status));
+    if (res.status === 204 && kind === "lights") return canvas;
     const blob = await res.blob();
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const bmp = await createImageBitmap(blob);
@@ -111,7 +112,7 @@ async function loadTileImage(
     bmp.close();
   } catch (err) {
     if (signal?.aborted) throw err;
-    drawProceduralTile(ctx, kind, x, y, z);
+    if (kind !== "lights") drawProceduralTile(ctx, kind, x, y, z);
   }
   return canvas;
 }
@@ -143,10 +144,13 @@ export async function stitchEarthImageryRing(
     maxTiles?: number;
     minZoom?: number;
     outSize?: number;
+    kind?: "imagery" | "lights";
   },
 ): Promise<HTMLCanvasElement> {
   const outSize = opts?.outSize ?? RING_IMAGERY_OUT_SIZE;
-  const zoom = opts?.zoom ?? pickEarthZoom(lat, spanM, opts?.maxTiles ?? 12, opts?.minZoom ?? 4);
+  const kind = opts?.kind ?? "imagery";
+  const requestedZoom = opts?.zoom ?? pickEarthZoom(lat, spanM, opts?.maxTiles ?? 12, opts?.minZoom ?? 4);
+  const zoom = kind === "lights" ? Math.min(8, requestedZoom) : requestedZoom;
   const mpp = metresPerPixel(lat, zoom);
   const halfPx = (spanM / mpp) * 0.5;
   const halfTiles = halfPx / TILE_SIZE;
@@ -181,7 +185,7 @@ export async function stitchEarthImageryRing(
       const dx = (tx - minTx) * TILE_SIZE;
       const dy = (ty - minTy) * TILE_SIZE;
       jobs.push(
-        loadTileImage(urlFor("imagery", zoom, wrappedX, ty, lat, lon), "imagery", wrappedX, ty, zoom, opts?.signal).then(
+        loadTileImage(urlFor(kind, zoom, wrappedX, ty, lat, lon), kind, wrappedX, ty, zoom, opts?.signal).then(
           (imgC) => {
             rictx.drawImage(imgC, dx, dy);
           },

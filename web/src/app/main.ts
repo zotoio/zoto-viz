@@ -989,8 +989,29 @@ function remountActiveHostMeshes(storeId: string, config: Record<string, string>
 }
 
 function scheduleSandboxSetConfig(storeId: string, config: Record<string, string>): void {
+  if (storeId === "rtl-sdr-airspace") syncAirspaceFeed(config.feed);
   sandboxConfigBatcher.schedule(storeId, config);
   remountHostMeshesOnModelSet(storeId, config);
+}
+
+// The pack sandbox has connect-src 'none'. Serialize changes on the host so
+// rapidly cycling the feed can't leave the receiver on an earlier selection.
+let airspaceFeed = "";
+let airspaceWrite = Promise.resolve();
+function syncAirspaceFeed(feed = "adsb"): void {
+  if (airspaceFeed === feed) return;
+  airspaceFeed = feed;
+  airspaceWrite = airspaceWrite.then(async () => {
+    if (airspaceFeed !== feed) return;
+    const res = await apiFetch("/api/plugins/rtl-sdr-airspace/rtlsdr-feed", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ feed }),
+    });
+    if (!res.ok) throw new Error(`RF feed: ${res.status}`);
+  }).catch(() => {
+    if (airspaceFeed === feed) airspaceFeed = "";
+  });
 }
 
 function cancelScheduledSandboxConfig(): void {
@@ -1277,6 +1298,7 @@ async function loadTsPlugin(spec: PluginView | null, signal: AbortSignal): Promi
     );
     throwIfAborted(signal);
     markSandboxStartupOk(tileId);
+    if (spec.id === "rtl-sdr-airspace") syncAirspaceFeed(sandboxPluginConfig(spec).feed);
     const preserve = preserveVizUbo && isVizDemoPack(tsWatchId) && isVizDemoPack(spec.id);
     preserveVizUbo = false;
     bindVizWriter(spec, preserve);
