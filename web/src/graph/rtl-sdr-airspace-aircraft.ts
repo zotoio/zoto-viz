@@ -1059,26 +1059,33 @@ function disposeObj(o: THREE.Object3D): void {
   }
 }
 
+function hasOwnMaterial(o: THREE.Object3D): o is THREE.Mesh | THREE.Sprite {
+  const mesh = o as THREE.Mesh;
+  if (mesh.isMesh && mesh.material) return true;
+  const spr = o as THREE.Sprite;
+  return Boolean(spr.isSprite && spr.material);
+}
+
 function disposeMaterialsOnly(root: THREE.Object3D): void {
   root.traverse((o) => {
-    const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    if (Array.isArray(mesh.material)) {
-      mesh.material.forEach((x) => x.dispose());
+    if (!hasOwnMaterial(o)) return;
+    const mat = (o as THREE.Mesh | THREE.Sprite).material;
+    if (Array.isArray(mat)) {
+      mat.forEach((x) => x.dispose());
     } else {
-      mesh.material.dispose();
+      mat.dispose();
     }
   });
 }
 
 function cloneMaterialRecursive(root: THREE.Object3D): void {
   root.traverse((o) => {
-    const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    if (Array.isArray(mesh.material)) {
-      mesh.material = mesh.material.map((m) => m.clone());
+    if (!hasOwnMaterial(o)) return;
+    const owned = o as THREE.Mesh | THREE.Sprite;
+    if (Array.isArray(owned.material)) {
+      owned.material = owned.material.map((m) => m.clone());
     } else {
-      mesh.material = mesh.material.clone();
+      owned.material = owned.material.clone();
     }
   });
 }

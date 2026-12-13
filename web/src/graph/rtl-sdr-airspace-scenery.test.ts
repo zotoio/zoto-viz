@@ -147,6 +147,36 @@ describe("rtl-sdr-airspace scenery", () => {
     sc.dispose();
   });
 
+  it("clones exhaust sprite materials per pooled aircraft so opacity stays independent", () => {
+    const pool = createAircraftPool(2);
+    const a = syncAircraftVisual(pool, 0, packLiverySlot(LiveryId.Qantas), 0);
+    const b = syncAircraftVisual(pool, 1, packLiverySlot(LiveryId.Qantas), 0);
+
+    const exhaustSprites = (root: THREE.Group): THREE.Sprite[] => {
+      const out: THREE.Sprite[] = [];
+      root.traverse((o) => {
+        const spr = o as THREE.Sprite;
+        if (spr.isSprite && (spr.material as THREE.SpriteMaterial)?.userData?.role === "exhaust-sprite") {
+          out.push(spr);
+        }
+      });
+      return out;
+    };
+
+    const sa = exhaustSprites(a);
+    const sb = exhaustSprites(b);
+    expect(sa.length).toBeGreaterThan(0);
+    expect(sb.length).toBe(sa.length);
+    expect(sa[0]!.material).not.toBe(sb[0]!.material);
+
+    updateAircraftLighting(a, 0.2, 40, 1.0, 0.1, true);
+    updateAircraftLighting(b, 1.0, 40, 1.0, 0.2, true);
+    const opA = (sa[0]!.material as THREE.SpriteMaterial).opacity;
+    const opB = (sb[0]!.material as THREE.SpriteMaterial).opacity;
+    expect(opA).toBeLessThan(opB * 0.5);
+    pool.dispose();
+  });
+
   it("places Sydney-scale demo slots inside the stage and drives follow-cam via cameraPose", () => {
     const sc = buildRtlSdrAirspaceScenery();
     const slots: number[][] = Array.from({ length: 6 }, () => new Array(64).fill(0));
