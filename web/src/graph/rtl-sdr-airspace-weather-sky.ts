@@ -344,10 +344,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   starGeo.setAttribute("aBright", new THREE.BufferAttribute(starBright, 1));
   const starUni = {
     uOpacity: { value: 0 },
-    uPixelRatio: {
-      value:
-        typeof window !== "undefined" ? Math.min(2, devicePxRatioNumber(layoutDevicePxRatio()) || 1) : 1,
-    },
+    uPixelRatio: { value: devicePxRatioNumber(layoutDevicePxRatio()) },
   };
   const starMat = new THREE.ShaderMaterial({
     vertexShader: STAR_V,
