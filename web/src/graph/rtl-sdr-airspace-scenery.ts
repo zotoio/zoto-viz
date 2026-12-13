@@ -1299,11 +1299,14 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         followedCallsign = callsign;
         followedRoute = routeLine || undefined;
       }
+      const registration =
+        liveAc?.reg && String(liveAc.reg).trim() ? String(liveAc.reg).trim() : undefined;
       acInputs.push({
         hash: rs.hash,
         callsign,
         airlineName: spec.airlineName,
         aircraftType: liveAc?.aircraftType || spec.defaultType,
+        registration,
         hudAccent: spec.hudAccent,
         x: rs.x,
         y: rs.y,
