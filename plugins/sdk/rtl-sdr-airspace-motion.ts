@@ -179,10 +179,14 @@ const KNOTS_TO_MPS = 0.514444;
 const MAX_TURN_RATE_DEG_S = 3.6;
 const INTERVAL_EWMA_ALPHA = 0.22;
 const JITTER_EWMA_ALPHA = 0.2;
-/** Steady-state fine expand once near the configured 30s target. */
+/** Steady-state fine expand once near the configured 30s target (must be ≤1 so clock stays synced). */
 const DELAY_EXPAND_SLEW_PER_S = 0.2;
-/** During ramp-in, chase available span at ~realtime so delay fills with the buffer. */
-const DELAY_RAMP_EXPAND_SLEW_PER_S = 1.05;
+/**
+ * Ramp-in delay growth rate (≤1). Capped well below realtime so playout still advances
+ * (~0.5×) while the 30s window fills — and so advertised adaptiveDelayS stays equal to
+ * actual `nowT - playoutT` (expand must never outrun the monotonic clock).
+ */
+const DELAY_RAMP_EXPAND_SLEW_PER_S = 0.5;
 const DELAY_SHRINK_SLEW_PER_S = 0.08;
 const RESIDUAL_DECAY_TAU_S = 0.85;
 
@@ -518,13 +522,31 @@ export function ingestContinuousSample(
   tr.vertRateFpm = next.vertRateFpm;
 
   tr.buffer.push(next);
-  // Time-based retention for the rolling ~30s (+margin) window, then hard capacity clamp.
-  const retainSpan = tr.targetDelayS + BUFFER_HISTORY_MARGIN_S;
-  while (tr.buffer.length > 4 && next.t - tr.buffer[0]!.t > retainSpan) {
+  // Retain enough history for BOTH the configured target and the still-active playout clock.
+  // When the operator lowers playoutBufferSec, adaptiveDelayS / playoutT slew down slowly —
+  // pruning only to the new smaller target would delete the active Hermite bracket.
+  const activeDelayS = Math.max(
+    tr.configuredTargetDelayS,
+    tr.targetDelayS,
+    tr.adaptiveDelayS,
+    Math.max(0, next.t - tr.playoutT),
+  );
+  const retainSpan = activeDelayS + BUFFER_HISTORY_MARGIN_S;
+  while (
+    tr.buffer.length > 4 &&
+    next.t - tr.buffer[0]!.t > retainSpan &&
+    tr.buffer[0]!.t < tr.playoutT - 1.0
+  ) {
     tr.buffer.shift();
   }
   if (tr.buffer.length > BUFFER_CAPACITY) {
-    tr.buffer.splice(0, tr.buffer.length - BUFFER_CAPACITY);
+    // Capacity clamp still refuses to drop the active playout bracket.
+    while (tr.buffer.length > BUFFER_CAPACITY && tr.buffer[0]!.t < tr.playoutT - 1.0) {
+      tr.buffer.shift();
+    }
+    if (tr.buffer.length > BUFFER_CAPACITY) {
+      tr.buffer.splice(0, tr.buffer.length - BUFFER_CAPACITY);
+    }
   }
   return true;
 }
@@ -735,30 +757,29 @@ export function stepContinuousTrack(
   const oldest = buf[0]!;
   const spanAvailable = Math.max(0, newest.t - oldest.t);
 
-  // Slews adaptiveDelayS toward min(configuredTarget, availableSpan) once ≥2 samples exist.
-  // Ramp-in chases span at ~realtime so aircraft never wait a full 30s to start tweening.
-  if (buf.length >= 2) {
-    const desiredDelay = Math.min(tr.targetDelayS, spanAvailable * 0.95);
-    const delta = desiredDelay - tr.adaptiveDelayS;
-    if (delta > 0) {
-      const filling = tr.adaptiveDelayS < tr.configuredTargetDelayS * 0.92;
-      const expandRate = filling ? DELAY_RAMP_EXPAND_SLEW_PER_S : DELAY_EXPAND_SLEW_PER_S;
-      tr.adaptiveDelayS = Math.min(desiredDelay, tr.adaptiveDelayS + expandRate * safeDt);
-    } else if (delta < 0) {
-      tr.adaptiveDelayS = Math.max(desiredDelay, tr.adaptiveDelayS - DELAY_SHRINK_SLEW_PER_S * safeDt);
-    }
-  } else {
-    tr.adaptiveDelayS = 0;
+  // Grow/shrink delay in lockstep with the playout clock (Codex P2):
+  //   playoutAdvance = dt − delayDelta  ⇒  adaptiveDelayS === nowT − playoutT always.
+  // Expand rate ≤ 1 so playout never runs backwards; during ramp-in aircraft still
+  // crawl (~0.5×) instead of freezing while the 30s window fills.
+  const spanCap = spanAvailable * 0.95;
+  const desiredDelay = buf.length >= 2 ? Math.min(tr.targetDelayS, spanCap) : 0;
+  const actualDelay = Math.max(0, nowT - tr.playoutT);
+  let delayDelta = 0;
+  if (desiredDelay > actualDelay) {
+    // "Filling" means still chasing the *current* span-capped desired — not the eventual
+    // 30s target. Seeded tracks already at spanCap must cruise at full rate (not 0.5×).
+    const filling = actualDelay < desiredDelay * 0.92;
+    const expandRate = Math.min(
+      1,
+      filling ? DELAY_RAMP_EXPAND_SLEW_PER_S : DELAY_EXPAND_SLEW_PER_S,
+    );
+    delayDelta = Math.min(desiredDelay - actualDelay, expandRate * safeDt);
+  } else if (desiredDelay < actualDelay) {
+    delayDelta = -Math.min(actualDelay - desiredDelay, DELAY_SHRINK_SLEW_PER_S * safeDt);
   }
-
-  // Advance playout clock monotonically (never runs backwards even while adaptiveDelayS expands)
-  const targetPlayoutT = nowT - tr.adaptiveDelayS;
-  if (targetPlayoutT >= tr.playoutT) {
-    tr.playoutT = targetPlayoutT;
-  } else {
-    // Clamp minimum playout clock progress gently to 0.85× real time if delay is growing
-    tr.playoutT = Math.max(tr.playoutT + safeDt * 0.85, targetPlayoutT);
-  }
+  const playoutAdvance = Math.max(0, safeDt - delayDelta);
+  tr.playoutT += playoutAdvance;
+  tr.adaptiveDelayS = Math.max(0, nowT - tr.playoutT);
 
   const prevMode = tr.playoutMode;
   let base: {
