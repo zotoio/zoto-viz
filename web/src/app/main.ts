@@ -3208,6 +3208,33 @@ const applyAgentPatch = createApplyAgentPatch({
   aiMosaicLayoutOn: () => aiMosaicLayoutOn(),
   mosaicTiles: () => (mosaic?.on ? { tileIds: [...mosaic.tileIds], focusedId: mosaic.focusedId } : null),
   writeAi: async (s) => { await profiles?.writeAi(s, agent.modelTag); },
+  runViewAction: (va) => {
+    if (va.action === "reset_camera") {
+      scene.resetCameraView();
+      mosaic?.eachGraph((g) => { if (g !== scene) g.resetCameraView(); });
+      return;
+    }
+    if (va.action === "select_device") {
+      const target = (va.target ?? "").trim();
+      if (!target) {
+        scene.select(null);
+      } else {
+        scene.selectIp(target);
+      }
+      return;
+    }
+    if (va.action === "set_mosaic_pane" && mosaic?.on && typeof va.pane === "number" && va.mode) {
+      const ids = mosaic.tileIds;
+      const oldId = ids[va.pane];
+      if (oldId) mosaic.setPaneView(oldId, va.mode);
+      return;
+    }
+    if (va.action === "toggle_dream") {
+      const cur = collectSettings();
+      const next = typeof va.enabled === "boolean" ? va.enabled : !cur.dream;
+      applySettings({ ...cur, dream: next });
+    }
+  },
 });
 
 async function applyAgentLook(look: AgentLookInput): Promise<void> {

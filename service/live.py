@@ -338,10 +338,38 @@ def queue_patch(patch: dict[str, Any]) -> dict[str, Any]:
     return snapshot()
 
 
+VIEW_ACTIONS = ("reset_camera", "select_device", "set_mosaic_pane", "toggle_dream")
+
+_live_overlay: dict[str, Any] = {}
+
+
+def _merge_overlay(patch: dict[str, Any]) -> None:
+    for k, v in patch.items():
+        if k in {"plugins", "modeOptions"} and isinstance(v, dict):
+            cur = _live_overlay.setdefault(k, {})
+            if isinstance(cur, dict):
+                for sub_k, sub_v in v.items():
+                    if isinstance(sub_v, dict):
+                        cur[sub_k] = {**(cur.get(sub_k) if isinstance(cur.get(sub_k), dict) else {}), **sub_v}
+                    else:
+                        cur[sub_k] = sub_v
+        elif k in {"anim", "show", "feed", "chat", "dice"} and isinstance(v, dict):
+            cur = _live_overlay.get(k)
+            _live_overlay[k] = {**(cur if isinstance(cur, dict) else {}), **v}
+        elif k not in {"shuffle", "reloadPlugins", "reloadClient", "viewAction", "pluginConsent"}:
+            _live_overlay[k] = v
+
+
+def live_overlay() -> dict[str, Any]:
+    """Cumulative view of live patches queued since boot (for read-only inspection tools)."""
+    return json.loads(json.dumps(_live_overlay))
+
+
 def _bump(patch: dict[str, Any]) -> None:
     global _seq, _patch
     _seq += 1
     _patch = patch
+    _merge_overlay(patch)
 
 
 def autoconsent_on() -> bool:
@@ -369,6 +397,7 @@ def reset_for_tests() -> None:
     _patch = None
     _loaded = True
     _autoconsent = False
+    _live_overlay.clear()
 
 
 def sanitize_patch(raw: Any) -> dict[str, Any]:
@@ -447,6 +476,28 @@ def sanitize_patch(raw: Any) -> dict[str, Any]:
     agent_look = _agent(raw.get("agent"))
     if agent_look:
         out["agent"] = agent_look
+    va = _view_action(raw.get("viewAction"))
+    if va:
+        out["viewAction"] = va
+    return out
+
+
+def _view_action(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    act = raw.get("action")
+    if act not in VIEW_ACTIONS:
+        return {}
+    out: dict[str, Any] = {"action": act}
+    if isinstance(raw.get("target"), str):
+        out["target"] = raw["target"].strip()[:120]
+    if isinstance(raw.get("mode"), str) and raw["mode"].strip():
+        out["mode"] = raw["mode"].strip()[:48]
+    if isinstance(raw.get("pane"), int) and not isinstance(raw.get("pane"), bool):
+        if 0 <= raw["pane"] < 16:
+            out["pane"] = raw["pane"]
+    if isinstance(raw.get("enabled"), bool):
+        out["enabled"] = raw["enabled"]
     return out
 
 

@@ -48,6 +48,7 @@ _READ_ONLY = frozenset({
     "get_traffic", "get_rf_watch", "list_profiles", "list_memories", "list_sources",
     "list_source_library",
     "list_plugin_instances", "get_sdm", "list_cameras", "get_logs",
+    "get_airspace_state", "search_airspace_places", "list_views", "get_view_settings",
 })
 _DESTRUCTIVE = frozenset({
     "delete_memory", "delete_source", "delete_plugin_instance",
@@ -772,6 +773,200 @@ DELETE_MEMORY_TOOL: dict[str, Any] = {
     },
 }
 
+GET_AIRSPACE_STATE_TOOL: dict[str, Any] = {
+    "name": "get_airspace_state",
+    "description": (
+        "Read live RTL-SDR Airspace state, active receiver source (local RTL-SDR vs virtual web ADS-B), "
+        "coordinates, place name, tracked aircraft, quick presets, and current knob settings. "
+        "Use before set_airspace_location or set_airspace_controls to inspect active traffic, "
+        "camera mode, focused aircraft, label toggles, weather override, and radar range."
+    ),
+    "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+}
+
+SEARCH_AIRSPACE_PLACES_TOOL: dict[str, Any] = {
+    "name": "search_airspace_places",
+    "description": (
+        "Geocode a city, airport, landmark, or 'lat, lon' coordinate pair for RTL-SDR Airspace "
+        "virtual ADS-B location selection. Use when the user asks to fly over or monitor aircraft "
+        "near a named place before calling set_airspace_location. Backed by cached Nominatim search "
+        "plus built-in world aviation presets so it works smoothly even offline."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["query"],
+        "properties": {
+            "query": {"type": "string", "description": "Place name, airport code, or 'lat, lon'"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 12, "default": 6},
+        },
+    },
+}
+
+SET_AIRSPACE_LOCATION_TOOL: dict[str, Any] = {
+    "name": "set_airspace_location",
+    "description": (
+        "Switch RTL-SDR Airspace between local RTL-SDR dongle mode and Virtual ADS-B Location mode "
+        "with live public web ADS-B traffic (adsb.lol / airplanes.live / OpenSky with localized fallback). "
+        "Use with source ('local' or 'virtual') plus either query (geocoded place name or 'lat, lon') "
+        "or explicit lat and lon. Automatically updates satellite Earth tiles, terrain elevation, "
+        "Open-Meteo weather sky lighting, and ground town labels on stalks."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "source": {"type": "string", "enum": ["local", "virtual"]},
+            "query": {"type": "string", "description": "Place name or 'lat, lon' to resolve and activate"},
+            "lat": {"type": "number", "minimum": -90, "maximum": 90},
+            "lon": {"type": "number", "minimum": -180, "maximum": 180},
+            "name": {"type": "string", "description": "Display name for the virtual location"},
+            "rangeNm": {"type": "number", "minimum": 10, "maximum": 120},
+            "activate": {"type": "boolean", "default": False, "description": "Also switch the open view to plugin:rtl-sdr-airspace"},
+        },
+    },
+}
+
+SET_AIRSPACE_CONTROLS_TOOL: dict[str, Any] = {
+    "name": "set_airspace_controls",
+    "description": (
+        "Configure RTL-SDR Airspace view controls live over the monitor WebSocket patch stream. "
+        "Use to change mode (adsb or spectrum), cameraMode (auto, overview, follow, user), "
+        "focusAircraft (callsign or ICAO, empty string to clear), showGroundLabels (town names on stalks), "
+        "showAircraftLabels (per-aircraft live telemetry tags), weatherOverride, rangeKm (25-150), "
+        "reducedMotion, harmony, dream camera drift, feed overlay, or optionally switch virtual location."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "mode": {"type": "string", "enum": ["adsb", "spectrum"]},
+            "cameraMode": {"type": "string", "enum": ["auto", "overview", "follow", "user"]},
+            "focusAircraft": {"type": "string", "description": "Callsign or ICAO to follow; empty string clears focus"},
+            "showGroundLabels": {"type": "boolean", "description": "Show or hide ground town names on stalks"},
+            "showAircraftLabels": {"type": "boolean", "description": "Show or hide per-aircraft live telemetry callout cards"},
+            "weatherOverride": {
+                "type": "string",
+                "enum": ["live", "clear-day", "sunset", "overcast", "storm", "night"],
+            },
+            "rangeKm": {"type": "number", "minimum": 25, "maximum": 150},
+            "reducedMotion": {"type": "boolean"},
+            "harmony": {"type": "string", "enum": ["analogous", "complementary", "triadic", "monochrome"]},
+            "dream": {"type": "boolean", "description": "Enable or disable Dream camera drift"},
+            "feed": {"type": "boolean", "description": "Show or hide the ticker/feed overlay"},
+            "activate": {"type": "boolean", "default": False, "description": "Switch the active monitor view to plugin:rtl-sdr-airspace"},
+            "source": {"type": "string", "enum": ["local", "virtual"]},
+            "query": {"type": "string", "description": "Optional place search query to move virtual ADS-B location"},
+            "lat": {"type": "number", "minimum": -90, "maximum": 90},
+            "lon": {"type": "number", "minimum": -180, "maximum": 180},
+            "name": {"type": "string"},
+        },
+    },
+}
+
+LIST_VIEWS_TOOL: dict[str, Any] = {
+    "name": "list_views",
+    "description": (
+        "List all available core and plugin views in zoto-viz along with active mode, mosaic layout "
+        "panes, engine classification (core vs plugin), consent state, full typed settings knob schemas, "
+        "and both saved and live-patched effective values. Use to discover any view id, mode string, "
+        "or editable setting before calling get_view_settings, set_view_settings, or trigger_view_action."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "description": "Optional view id or plugin:<id> mode to return a single row"},
+            "kind": {"type": "string", "enum": ["all", "core", "plugin"], "default": "all"},
+            "engine": {"type": "string", "description": "Optional engine filter (e.g. graph, doom, netpong)"},
+        },
+    },
+}
+
+GET_VIEW_SETTINGS_TOOL: dict[str, Any] = {
+    "name": "get_view_settings",
+    "description": (
+        "Read the complete settings schema, saved profile values, live-patched overrides, and global "
+        "host view parameters (theme, dream, show filters, feed, mosaic tiles) for any core or plugin view. "
+        "Use with an id or mode (e.g. 'topology', 'plugin:topology', 'rtl-sdr-airspace', 'koi-pond'), "
+        "or omit both to inspect the currently active view."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "description": "Bare view id (e.g. topology, rtl-sdr-airspace)"},
+            "mode": {"type": "string", "description": "Full view mode string (e.g. plugin:topology)"},
+        },
+    },
+}
+
+SET_VIEW_SETTINGS_TOOL: dict[str, Any] = {
+    "name": "set_view_settings",
+    "description": (
+        "Update live settings and view-specific knobs for any core or plugin view in zoto-viz. "
+        "Use with id or mode (defaults to the active view) and values (knob key -> string, boolean, "
+        "or number, auto-coerced to knob strings). Optionally pass activate:true to switch the main "
+        "view, pane (0-15) to place the view into a specific mosaic tile, or global theme, dream, "
+        "show, anim, feed, mosaic, and mosaicTiles overrides."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "description": "Bare view id (e.g. topology, rtl-sdr-airspace, koi-pond)"},
+            "mode": {"type": "string", "description": "Full view mode string (e.g. plugin:topology)"},
+            "values": {
+                "type": "object",
+                "description": "View knob key -> string, boolean, or number value",
+            },
+            "activate": {"type": "boolean", "default": False, "description": "Switch the active monitor view to this view"},
+            "pane": {"type": "integer", "minimum": 0, "maximum": 15, "description": "Optional mosaic tile index to assign this view"},
+            "theme": {"type": "string"},
+            "dream": {"type": "boolean"},
+            "show": {"type": "object"},
+            "anim": {"type": "object"},
+            "feed": {"type": "object"},
+            "arcade": {"type": "object"},
+            "mosaic": {"type": "string", "enum": ["off", "4", "6", "8", "16"]},
+            "mosaicTiles": {"type": "array", "items": {"type": "string"}},
+        },
+    },
+}
+
+TRIGGER_VIEW_ACTION_TOOL: dict[str, Any] = {
+    "name": "trigger_view_action",
+    "description": (
+        "Trigger a live interactive action on the open monitor's active view, mosaic layout, or "
+        "RTL-SDR Airspace camera. Use for reset_camera (restore overview/default framing), "
+        "focus_aircraft (target a callsign/ICAO in rtl-sdr-airspace), select_device (focus an IP in "
+        "graph views), set_mosaic_pane (swap one tile by index), toggle_dream, roll_dice, or reload_plugins."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["action"],
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": [
+                    "reset_camera",
+                    "focus_aircraft",
+                    "select_device",
+                    "set_mosaic_pane",
+                    "toggle_dream",
+                    "roll_dice",
+                    "reload_plugins",
+                ],
+            },
+            "target": {"type": "string", "description": "Callsign/ICAO for focus_aircraft or IP for select_device (empty clears)"},
+            "pane": {"type": "integer", "minimum": 0, "maximum": 15, "description": "Mosaic tile index for set_mosaic_pane"},
+            "mode": {"type": "string", "description": "View mode or bare id for set_mosaic_pane"},
+            "enabled": {"type": "boolean", "description": "Explicit boolean state for toggle_dream"},
+        },
+    },
+}
+
 
 def active_tools() -> list[dict[str, Any]]:
     return [_with_annotations(tool) for tool in (
@@ -781,6 +976,14 @@ def active_tools() -> list[dict[str, Any]]:
         LIST_PLUGINS_TOOL,
         SET_PLUGIN_TOOL,
         SET_VIEW_TOOL,
+        LIST_VIEWS_TOOL,
+        GET_VIEW_SETTINGS_TOOL,
+        SET_VIEW_SETTINGS_TOOL,
+        TRIGGER_VIEW_ACTION_TOOL,
+        GET_AIRSPACE_STATE_TOOL,
+        SEARCH_AIRSPACE_PLACES_TOOL,
+        SET_AIRSPACE_LOCATION_TOOL,
+        SET_AIRSPACE_CONTROLS_TOOL,
         SET_AGENT_TOOL,
         ROLL_DICE_TOOL,
         GET_STATE_TOOL,
@@ -1017,8 +1220,247 @@ def _plugin_rows(pid: str | None = None, scan: dict[str, Any] | None = None) -> 
     return out
 
 
+_CORE_ENGINES = frozenset({
+    "graph", "netpong", "invaders", "command", "frogger", "cpupong", "doom",
+    "waves", "orbits", "helix", "skyline", "pacman", "tetris", "portal", "carousel",
+})
+_CORE_VIEW_IDS = frozenset({
+    "topology", "talkers", "services", "wifi", "cpu", "cores", "memory", "disk",
+    "gpu", "rf", "rf-spectrum", "netpong", "invaders", "command", "frogger",
+    "cpupong", "doom", "waves", "orbits", "helix", "skyline", "pacman", "tetris",
+    "portal", "carousel", "sources", "sys",
+})
+
+
+def _normalize_view_id(raw: str | None) -> str:
+    s = str(raw or "").strip()
+    if s.startswith("plugin:"):
+        s = s[7:].strip()
+    return s
+
+
+def _coerce_knob_value(v: Any) -> str:
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (int, float)):
+        if isinstance(v, float) and v.is_integer():
+            return str(int(v))
+        return str(v)
+    return str(v)[:800]
+
+
+def _effective_settings() -> dict[str, Any]:
+    saved: dict[str, Any] = {}
+    try:
+        saved = profiles.current_settings()
+    except Exception:
+        saved = {}
+    overlay = live.live_overlay()
+    merged = dict(saved)
+    for k, v in overlay.items():
+        if k in {"plugins", "modeOptions"} and isinstance(v, dict):
+            base = merged.get(k) if isinstance(merged.get(k), dict) else {}
+            nxt = dict(base)
+            for sub_k, sub_v in v.items():
+                if isinstance(sub_v, dict):
+                    nxt[sub_k] = {**(nxt.get(sub_k) if isinstance(nxt.get(sub_k), dict) else {}), **sub_v}
+                else:
+                    nxt[sub_k] = sub_v
+            merged[k] = nxt
+        elif k in {"anim", "show", "feed", "chat", "dice"} and isinstance(v, dict):
+            base = merged.get(k) if isinstance(merged.get(k), dict) else {}
+            merged[k] = {**base, **v}
+        else:
+            merged[k] = v
+    return merged
+
+
+def _view_rows(
+    pid: str | None = None,
+    *,
+    kind: str = "all",
+    engine: str | None = None,
+    scan: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if scan is None:
+        scan = plugins.scan()
+    rows = scan.get("plugins") or []
+    saved: dict[str, Any] = {}
+    try:
+        saved = profiles.current_settings()
+    except Exception:
+        saved = {}
+    overlay = live.live_overlay()
+    eff = _effective_settings()
+    active_mode = str(eff.get("mode") or "")
+    saved_plugins = saved.get("plugins") if isinstance(saved.get("plugins"), dict) else {}
+    live_plugins = overlay.get("plugins") if isinstance(overlay.get("plugins"), dict) else {}
+    live_mode_opts = overlay.get("modeOptions") if isinstance(overlay.get("modeOptions"), dict) else {}
+
+    target = _normalize_view_id(pid) if pid else None
+    eng_want = str(engine or "").strip().lower() or None
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rid = str(row.get("id") or "")
+        if target and rid != target:
+            continue
+        vis = row.get("visualisation") if isinstance(row.get("visualisation"), dict) else {}
+        row_eng = str(vis.get("engine") or row.get("engine") or "").strip()
+        row_base = vis.get("base") if vis else row.get("base")
+        needs_rev = bool(plugins.needs_review(row))
+        consented = bool(row.get("consented")) if "consented" in row else (not needs_rev)
+        row_kind = "core" if (rid in _CORE_VIEW_IDS or (row_eng in _CORE_ENGINES and not needs_rev)) else "plugin"
+        if kind != "all" and row_kind != kind:
+            continue
+        if eng_want and row_eng.lower() != eng_want:
+            continue
+        mode = f"plugin:{rid}" if rid else ""
+        knobs = _knobs_for(row)
+        sv = saved_plugins.get(rid) if isinstance(saved_plugins.get(rid), dict) else {}
+        lv_p = live_plugins.get(rid) if isinstance(live_plugins.get(rid), dict) else {}
+        lv_m = live_mode_opts.get(mode) if isinstance(live_mode_opts.get(mode), dict) else {}
+        live_vals = {str(k): str(v) for k, v in {**lv_p, **lv_m}.items() if isinstance(k, str)}
+        saved_vals = {str(k): str(v) for k, v in sv.items() if isinstance(k, str)}
+        defaults = {str(k["key"]): _coerce_knob_value(k["default"]) for k in knobs if k.get("key") and "default" in k}
+        effective_vals = {**defaults, **saved_vals, **live_vals}
+        out.append({
+            "id": rid,
+            "name": row.get("name"),
+            "version": row.get("version"),
+            "kind": row_kind,
+            "engine": row_eng or None,
+            "base": row_base,
+            "mode": mode,
+            "active": bool(active_mode and active_mode in {mode, rid}),
+            "needsConsent": needs_rev,
+            "consented": consented,
+            "hint": row.get("hint"),
+            "knobs": knobs,
+            "savedValues": saved_vals,
+            "liveValues": live_vals,
+            "effectiveValues": effective_vals,
+        })
+        if target:
+            break
+    anim = eff.get("anim") if isinstance(eff.get("anim"), dict) else {}
+    mosaic_meta = {
+        "layout": anim.get("mosaic") or "off",
+        "enabled": str(anim.get("mosaic") or "off") != "off",
+        "tiles": list(anim.get("mosaicTiles") or []) if isinstance(anim.get("mosaicTiles"), list) else [],
+        "activeMode": active_mode,
+    }
+    return out, mosaic_meta
+
+
+def _airspace_state_payload(app: web.Application | None = None) -> dict[str, Any]:
+    from . import rtlsdr_location, rtlsdr_places
+
+    loc = rtlsdr_location.read_location_config()
+    eff = _effective_settings()
+    rows, mosaic_meta = _view_rows("rtl-sdr-airspace")
+    view_row = rows[0] if rows else None
+
+    live_feed: dict[str, Any] | None = None
+    if isinstance(app, web.Application) and app.get("state") is not None:
+        try:
+            from .monitor import publish_state
+            snap = publish_state(app["state"])
+            if isinstance(snap.get("rtlsdr"), dict):
+                live_feed = snap["rtlsdr"]
+        except Exception:
+            live_feed = None
+
+    places = rtlsdr_places.fetch_places_around(
+        float(loc["lat"]),
+        float(loc["lon"]),
+        radius_km=max(50.0, float(loc.get("rangeNm", 45.0)) * 1.852),
+        allow_network=False,
+    )
+    return {
+        "ok": True,
+        "location": loc,
+        "presets": list(rtlsdr_location.PRESET_LOCATIONS),
+        "controls": view_row["effectiveValues"] if view_row else {},
+        "knobs": view_row["knobs"] if view_row else [],
+        "active": bool(view_row["active"]) if view_row else False,
+        "dream": bool(eff.get("dream", True)),
+        "feed": eff.get("feed") if isinstance(eff.get("feed"), dict) else {},
+        "mosaic": mosaic_meta,
+        "groundPlacesCount": len(places),
+        "aircraft": live_feed.get("aircraft", []) if isinstance(live_feed, dict) else [],
+        "feedMeta": {
+            "source": live_feed.get("source") if isinstance(live_feed, dict) else loc.get("source"),
+            "live": live_feed.get("live") if isinstance(live_feed, dict) else False,
+            "simulated": live_feed.get("simulated") if isinstance(live_feed, dict) else True,
+            "locationName": live_feed.get("locationName") if isinstance(live_feed, dict) else loc.get("name"),
+        },
+    }
+
+
+def _apply_airspace_location(args: dict[str, Any]) -> dict[str, Any]:
+    from . import rtlsdr_location
+
+    query = str(args.get("query") or "").strip()
+    source = args.get("source")
+    lat = args.get("lat")
+    lon = args.get("lon")
+    name = args.get("name")
+    range_nm = args.get("rangeNm")
+    resolved_from_query: dict[str, Any] | None = None
+
+    if query:
+        hits = rtlsdr_location.geocode_place(query, limit=3)
+        if not hits:
+            raise ValueError(f"no location found for query {query!r}")
+        resolved_from_query = hits[0]
+        lat = resolved_from_query["lat"]
+        lon = resolved_from_query["lon"]
+        if not name:
+            name = resolved_from_query["name"]
+        if not source:
+            source = "virtual"
+
+    if source is None and (lat is not None or lon is not None):
+        source = "virtual"
+
+    patch_loc: dict[str, Any] = {}
+    if source is not None:
+        patch_loc["source"] = str(source)
+    if isinstance(lat, (int, float)):
+        patch_loc["lat"] = float(lat)
+    if isinstance(lon, (int, float)):
+        patch_loc["lon"] = float(lon)
+    if isinstance(name, str) and name.strip():
+        patch_loc["name"] = name.strip()
+    if isinstance(range_nm, (int, float)):
+        patch_loc["rangeNm"] = float(range_nm)
+    cfg = rtlsdr_location.write_location_config(patch_loc)
+    if cfg.get("source") == "virtual":
+        rtlsdr_location.poll_virtual_adsb(
+            float(cfg["lat"]),
+            float(cfg["lon"]),
+            float(cfg.get("rangeNm", 45.0)),
+        )
+    live_patch_body: dict[str, Any] = {}
+    if args.get("activate") is True:
+        live_patch_body["mode"] = "plugin:rtl-sdr-airspace"
+    if isinstance(range_nm, (int, float)):
+        range_km = max(25, min(150, round(float(range_nm) * 1.852)))
+        live_patch_body["plugins"] = {"rtl-sdr-airspace": {"rangeKm": str(range_km)}}
+        live_patch_body["modeOptions"] = {"plugin:rtl-sdr-airspace": {"rangeKm": str(range_km)}}
+    snap = live.queue_patch(live.sanitize_patch(live_patch_body)) if live_patch_body else live.snapshot()
+    return {
+        "ok": True,
+        "location": cfg,
+        "resolved": resolved_from_query,
+        "live": snap,
+    }
+
+
 def _set_plugin(pid: str, values: dict[str, Any]) -> dict[str, Any]:
-    pid = pid.strip()
+    pid = _normalize_view_id(pid)
     if not pid:
         raise ValueError("id required")
     rows = _plugin_rows(pid)
@@ -1030,7 +1472,7 @@ def _set_plugin(pid: str, values: dict[str, Any]) -> dict[str, Any]:
         key = str(k)
         if key not in allowed:
             raise ValueError(f"unknown knob {key!r} on {pid}")
-        cleaned[key] = str(v)[:800]
+        cleaned[key] = _coerce_knob_value(v)
     patch = live.sanitize_patch({
         "plugins": {pid: cleaned},
         "modeOptions": {f"plugin:{pid}": cleaned},
@@ -1119,6 +1561,216 @@ def call_tool(name: str, arguments: dict[str, Any] | None, app: web.Application 
             patch = live.sanitize_patch({"mode": mode})
             snap = live.queue_patch(patch)
             return _tool_text({"ok": True, "mode": mode, "live": snap})
+        if name == "list_views":
+            want = str(args.get("id") or "").strip() or None
+            kind = str(args.get("kind") or "all").strip()
+            if kind not in {"all", "core", "plugin"}:
+                raise ValueError("kind must be 'all', 'core', or 'plugin'")
+            engine = str(args.get("engine") or "").strip() or None
+            scan = plugins.scan()
+            rows, mosaic_meta = _view_rows(want, kind=kind, engine=engine, scan=scan)
+            if want and not rows:
+                raise ValueError(f"unknown view {want!r}")
+            return _tool_text({
+                "ok": True,
+                "activeMode": mosaic_meta["activeMode"],
+                "mosaic": mosaic_meta,
+                "views": rows,
+                "coreEngines": sorted(_CORE_ENGINES),
+                "errors": [dict(e) for e in (scan.get("errors") or []) if isinstance(e, dict)],
+                "blocked": [dict(b) for b in (scan.get("blocked") or []) if isinstance(b, dict)],
+            })
+        if name == "get_view_settings":
+            raw_id = str(args.get("id") or args.get("mode") or "").strip()
+            eff = _effective_settings()
+            if not raw_id:
+                raw_id = str(eff.get("mode") or "")
+            vid = _normalize_view_id(raw_id)
+            if not vid:
+                raise ValueError("id or mode required when no active view is configured")
+            rows, mosaic_meta = _view_rows(vid)
+            if not rows:
+                raise ValueError(f"unknown view {raw_id!r}")
+            view_row = rows[0]
+            out: dict[str, Any] = {
+                "ok": True,
+                "view": view_row,
+                "global": {
+                    "theme": eff.get("theme"),
+                    "dream": eff.get("dream"),
+                    "show": eff.get("show") if isinstance(eff.get("show"), dict) else {},
+                    "feed": eff.get("feed") if isinstance(eff.get("feed"), dict) else {},
+                    "mosaic": mosaic_meta,
+                },
+            }
+            if vid == "rtl-sdr-airspace":
+                from . import rtlsdr_location
+                out["airspaceLocation"] = rtlsdr_location.read_location_config()
+            return _tool_text(out)
+        if name == "set_view_settings":
+            raw_id = str(args.get("id") or args.get("mode") or "").strip()
+            eff = _effective_settings()
+            if not raw_id:
+                raw_id = str(eff.get("mode") or "")
+            vid = _normalize_view_id(raw_id)
+            if not vid:
+                raise ValueError("id or mode required")
+            rows, mosaic_meta = _view_rows(vid)
+            if not rows:
+                raise ValueError(f"unknown view {raw_id!r}")
+            view_row = rows[0]
+            mode_str = view_row["mode"]
+            raw_patch: dict[str, Any] = {}
+            cleaned_vals: dict[str, str] = {}
+            if "values" in args:
+                vals = args.get("values")
+                if not isinstance(vals, dict):
+                    raise ValueError("values must be an object")
+                allowed = {k["key"] for k in view_row["knobs"] if k.get("key")}
+                for k, v in vals.items():
+                    key = str(k)
+                    if key not in allowed:
+                        raise ValueError(f"unknown knob {key!r} on {vid}")
+                    cleaned_vals[key] = _coerce_knob_value(v)
+                if cleaned_vals:
+                    raw_patch["plugins"] = {vid: cleaned_vals}
+                    raw_patch["modeOptions"] = {mode_str: cleaned_vals}
+            if args.get("activate") is True:
+                raw_patch["mode"] = mode_str
+            anim_patch: dict[str, Any] = dict(args["anim"]) if isinstance(args.get("anim"), dict) else {}
+            if isinstance(args.get("mosaic"), str):
+                anim_patch["mosaic"] = args["mosaic"]
+            if isinstance(args.get("mosaicTiles"), list):
+                anim_patch["mosaicTiles"] = args["mosaicTiles"]
+            if isinstance(args.get("pane"), int) and not isinstance(args.get("pane"), bool):
+                pane_idx = int(args["pane"])
+                if not (0 <= pane_idx < 16):
+                    raise ValueError("pane must be 0..15")
+                tiles = list(anim_patch.get("mosaicTiles") or mosaic_meta.get("tiles") or [])
+                while len(tiles) <= pane_idx:
+                    tiles.append(mode_str)
+                tiles[pane_idx] = mode_str
+                anim_patch["mosaicTiles"] = tiles
+                raw_patch["viewAction"] = {"action": "set_mosaic_pane", "pane": pane_idx, "mode": mode_str}
+            if anim_patch:
+                raw_patch["anim"] = anim_patch
+            for k in ("theme", "dream", "show", "feed", "arcade"):
+                if k in args:
+                    raw_patch[k] = args[k]
+            patch = live.sanitize_patch(raw_patch)
+            if not patch:
+                raise ValueError("no recognised view settings or values supplied")
+            snap = live.queue_patch(patch)
+            return _tool_text({
+                "ok": True,
+                "id": vid,
+                "mode": mode_str,
+                "values": cleaned_vals,
+                "applied": patch,
+                "live": snap,
+            })
+        if name == "trigger_view_action":
+            act = str(args.get("action") or "").strip()
+            if act == "roll_dice":
+                snap = live.queue_patch({"shuffle": True})
+                return _tool_text({"ok": True, "action": act, "live": snap})
+            if act == "reload_plugins":
+                snap = live.queue_patch({"reloadPlugins": True})
+                return _tool_text({"ok": True, "action": act, "live": snap})
+            if act == "focus_aircraft":
+                target = str(args.get("target") or "").strip()
+                knobs = {"focusAircraft": target}
+                if target:
+                    knobs["cameraMode"] = "follow"
+                else:
+                    knobs["cameraMode"] = "auto"
+                patch = live.sanitize_patch({
+                    "plugins": {"rtl-sdr-airspace": knobs},
+                    "modeOptions": {"plugin:rtl-sdr-airspace": knobs},
+                })
+                snap = live.queue_patch(patch)
+                return _tool_text({"ok": True, "action": act, "target": target, "applied": patch, "live": snap})
+            if act == "set_mosaic_pane":
+                pane = args.get("pane")
+                raw_mode = str(args.get("mode") or "").strip()
+                if not isinstance(pane, int) or isinstance(pane, bool) or not (0 <= pane < 16):
+                    raise ValueError("pane (0..15) required for set_mosaic_pane")
+                if not raw_mode:
+                    raise ValueError("mode required for set_mosaic_pane")
+                mode_str = raw_mode if raw_mode.startswith("plugin:") else f"plugin:{raw_mode}"
+                patch = live.sanitize_patch({
+                    "viewAction": {"action": "set_mosaic_pane", "pane": pane, "mode": mode_str},
+                })
+                snap = live.queue_patch(patch)
+                return _tool_text({"ok": True, "action": act, "pane": pane, "mode": mode_str, "live": snap})
+            if act in {"reset_camera", "select_device", "toggle_dream"}:
+                va: dict[str, Any] = {"action": act}
+                if "target" in args:
+                    va["target"] = str(args.get("target") or "")
+                if isinstance(args.get("enabled"), bool):
+                    va["enabled"] = args["enabled"]
+                raw_p: dict[str, Any] = {"viewAction": va}
+                if act == "toggle_dream" and isinstance(args.get("enabled"), bool):
+                    raw_p["dream"] = args["enabled"]
+                patch = live.sanitize_patch(raw_p)
+                snap = live.queue_patch(patch)
+                return _tool_text({"ok": True, "action": act, "applied": patch, "live": snap})
+            raise ValueError(f"unsupported view action {act!r}")
+        if name == "get_airspace_state":
+            return _tool_text(_airspace_state_payload(app))
+        if name == "search_airspace_places":
+            from . import rtlsdr_location
+            q = str(args.get("query") or "").strip()
+            if not q:
+                raise ValueError("query required")
+            lim = int(args.get("limit") or 6)
+            results = rtlsdr_location.geocode_place(q, limit=max(1, min(12, lim)))
+            return _tool_text({
+                "ok": True,
+                "query": q,
+                "results": results,
+                "presets": list(rtlsdr_location.PRESET_LOCATIONS),
+            })
+        if name == "set_airspace_location":
+            return _tool_text(_apply_airspace_location(args))
+        if name == "set_airspace_controls":
+            loc_result: dict[str, Any] | None = None
+            if any(k in args for k in ("source", "query", "lat", "lon", "name")):
+                loc_args = {k: args[k] for k in ("source", "query", "lat", "lon", "name") if k in args}
+                loc_result = _apply_airspace_location(loc_args)
+            knob_keys = (
+                "mode", "cameraMode", "focusAircraft", "showGroundLabels",
+                "showAircraftLabels", "weatherOverride", "rangeKm",
+                "reducedMotion", "harmony",
+            )
+            knobs: dict[str, str] = {}
+            for k in knob_keys:
+                if k in args:
+                    knobs[k] = _coerce_knob_value(args[k])
+            if "focusAircraft" in args and "cameraMode" not in args:
+                if str(args["focusAircraft"] or "").strip():
+                    knobs["cameraMode"] = "follow"
+            raw_patch: dict[str, Any] = {}
+            if knobs:
+                raw_patch["plugins"] = {"rtl-sdr-airspace": knobs}
+                raw_patch["modeOptions"] = {"plugin:rtl-sdr-airspace": knobs}
+            if isinstance(args.get("dream"), bool):
+                raw_patch["dream"] = args["dream"]
+            if isinstance(args.get("feed"), bool):
+                raw_patch["feed"] = {"on": args["feed"]}
+            if args.get("activate") is True:
+                raw_patch["mode"] = "plugin:rtl-sdr-airspace"
+            if not raw_patch and loc_result is None:
+                raise ValueError("at least one airspace control or location field is required")
+            patch = live.sanitize_patch(raw_patch) if raw_patch else {}
+            snap = live.queue_patch(patch) if patch else live.snapshot()
+            return _tool_text({
+                "ok": True,
+                "controls": knobs,
+                "location": loc_result["location"] if loc_result else None,
+                "applied": patch,
+                "live": snap,
+            })
         if name == "set_agent":
             patch = live.sanitize_patch({k: args[k] for k in ("temper", "weather", "control") if k in args})
             if not patch:
