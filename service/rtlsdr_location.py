@@ -246,7 +246,8 @@ def plugin_config_from_location(doc: dict[str, Any] | None) -> dict[str, str]:
     for pid, preset in PLUGIN_LOCATION_PRESETS.items():
         if preset["source"] != "virtual":
             continue
-        if abs(float(preset["lat"]) - lat) < 0.02 and abs(float(preset["lon"]) - lon) < 0.02:
+        # Exact match only (5-dp file precision) — nearby custom coords must stay custom.
+        if abs(float(preset["lat"]) - lat) < 1e-5 and abs(float(preset["lon"]) - lon) < 1e-5:
             return {
                 "location": pid,
                 "locationLat": str(preset["lat"]),

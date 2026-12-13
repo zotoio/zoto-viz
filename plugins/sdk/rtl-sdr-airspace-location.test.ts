@@ -70,6 +70,15 @@ describe("rtl-sdr-airspace location presets", () => {
     expect(
       pluginConfigFromLocationDoc({ source: "virtual", lat: 37.7749, lon: -122.4194, name: "San Francisco" }),
     ).toMatchObject({ location: "san-francisco" });
+    // Nearby-but-not-exact must stay custom so HUD coords are not snapped to a preset.
+    expect(
+      pluginConfigFromLocationDoc({ source: "virtual", lat: 37.785, lon: -122.41, name: "Near SF" }),
+    ).toMatchObject({
+      location: "custom",
+      locationLat: "37.785",
+      locationLon: "-122.41",
+      locationName: "Near SF",
+    });
     expect(
       pluginConfigFromLocationDoc({ source: "virtual", lat: 51.47, lon: -0.4543, name: "London Heathrow" }),
     ).toMatchObject({

@@ -206,27 +206,54 @@ function syncUndoButton(ctx: PanelCtx): void {
   ctx.undoBtn.setAttribute("aria-disabled", empty ? "true" : "false");
 }
 
-const RTLSDR_LOCATION_KEYS = ["location", "locationLat", "locationLon", "locationName"] as const;
+export const RTLSDR_LOCATION_KEYS = ["location", "locationLat", "locationLon", "locationName"] as const;
+
+/**
+ * Drop location knobs that were never persisted and still match their baseline,
+ * so editing range/feed cannot invent a default `location=local` overwrite.
+ * Uses live values (not DOM dirty markers) because select handlers persist first.
+ */
+export function omitUnsetRtlSdrLocationKeys(
+  values: Record<string, string>,
+  opts: {
+    fields: PluginField[];
+    baselineFor: (key: string) => string | undefined;
+    isStored: (key: string) => boolean;
+  },
+): Record<string, string> {
+  const out = { ...values };
+  for (const k of RTLSDR_LOCATION_KEYS) {
+    if (opts.isStored(k)) continue;
+    const baseline = opts.baselineFor(k);
+    const current = out[k];
+    if (baseline !== undefined && (current === undefined || String(current) === String(baseline))) {
+      delete out[k];
+    }
+  }
+  return out;
+}
 
 function persistValues(ctx: PanelCtx, extraRemove: string[] = []): void {
   markPresetConsistency(ctx.spec, ctx.fields, ctx.values);
-  const toWrite = { ...ctx.values };
+  let toWrite = { ...ctx.values };
   // Do not invent a persisted `location` default when the operator only edited
   // another knob — that would overwrite a HUD-chosen virtual city on the next sync.
   if (ctx.spec.id === "rtl-sdr-airspace") {
-    for (const k of RTLSDR_LOCATION_KEYS) {
-      let stored: string | null = null;
-      try {
-        stored = localStorage.getItem(`zoto-viz.plugin.${ctx.storeId}.${k}`);
-      } catch {
-        stored = null;
-      }
-      if (stored !== null) continue;
-      const host = ctx.fieldHosts.get(k);
-      if (!host?.classList.contains("field-dirty")) {
-        delete toWrite[k];
-      }
-    }
+    toWrite = omitUnsetRtlSdrLocationKeys(toWrite, {
+      fields: ctx.fields,
+      baselineFor: (key) => {
+        const field = ctx.fields.find((f) => f.key === key);
+        if (!field) return undefined;
+        return fieldBaselineForDirty(ctx.spec, ctx.fields, ctx.values, key) ?? fieldDefault(field);
+      },
+      isStored: (key) => {
+        try {
+          return localStorage.getItem(`zoto-viz.plugin.${ctx.storeId}.${key}`) !== null;
+        } catch {
+          return false;
+        }
+      },
+    });
   }
   writePluginConfig(ctx.storeId, toWrite);
   const remove = [...extraRemove];

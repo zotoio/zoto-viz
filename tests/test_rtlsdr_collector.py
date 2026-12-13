@@ -654,6 +654,16 @@ def test_plugin_location_config_maps_presets_without_clobbering_unset(tmp_path: 
     knobs = rtlsdr_location.plugin_config_from_location(mel)
     assert knobs["location"] == "melbourne"
 
+    # Nearby-but-not-exact SF coords must stay custom (do not snap to preset).
+    near = rtlsdr_location.plugin_config_from_location({
+        "source": "virtual",
+        "lat": 37.785,
+        "lon": -122.41,
+        "name": "Near SF",
+    })
+    assert near["location"] == "custom"
+    assert near["locationName"] == "Near SF"
+
     import pytest as _pytest
 
     with _pytest.raises(ValueError, match="invalid location"):

@@ -146,7 +146,8 @@ export function pluginConfigFromLocationDoc(doc: {
 
   for (const preset of Object.values(AIRSPACE_LOCATION_PRESETS)) {
     if (preset.source !== "virtual") continue;
-    if (Math.abs(preset.lat - lat) < 0.02 && Math.abs(preset.lon - lon) < 0.02) {
+    // Exact match only (5-dp file precision) — nearby custom coords must stay custom.
+    if (Math.abs(preset.lat - lat) < 1e-5 && Math.abs(preset.lon - lon) < 1e-5) {
       return {
         location: preset.id,
         locationLat: String(preset.lat),
