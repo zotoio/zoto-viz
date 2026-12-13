@@ -634,6 +634,23 @@ def test_plugin_location_config_maps_presets_without_clobbering_unset(tmp_path: 
     assert abs(float(saigon["lat"]) - 10.8231) < 1e-6
     assert abs(float(saigon["lon"]) - 106.6297) < 1e-6
     assert "Saigon" in str(saigon["name"])
+    assert saigon["iata"] == "SGN"
+    assert saigon["airport"] == "Tan Son Nhat International"
+
+    london = rtlsdr_location.location_patch_from_plugin_config({"location": "london"})
+    assert london is not None
+    assert london["iata"] == "LHR"
+    assert abs(float(london["lat"]) - 51.47) < 1e-6
+
+    for preset_id, iata in (
+        ("new-york", "JFK"),
+        ("tokyo", "HND"),
+        ("dubai", "DXB"),
+        ("singapore", "SIN"),
+    ):
+        patch = rtlsdr_location.location_patch_from_plugin_config({"location": preset_id})
+        assert patch is not None
+        assert patch["iata"] == iata
 
     custom = rtlsdr_location.apply_plugin_location_config({
         "location": "custom",
@@ -644,15 +661,35 @@ def test_plugin_location_config_maps_presets_without_clobbering_unset(tmp_path: 
     assert custom is not None
     assert custom["source"] == "virtual"
     assert custom["name"] == "New York JFK"
+    assert custom["iata"] == "JFK"
+    assert custom["title"].startswith("New York JFK (JFK)")
     assert abs(float(custom["lat"]) - 40.6413) < 1e-4
+
+    # Explicit custom place fields win over nearest-airport enrichment.
+    custom_named = rtlsdr_location.apply_plugin_location_config({
+        "location": "custom",
+        "locationLat": "0",
+        "locationLon": "0",
+        "locationName": "Null Island",
+        "locationAirport": "Research Station",
+        "locationCity": "Null Island",
+        "locationCountry": "International Waters",
+    })
+    assert custom_named is not None
+    assert custom_named["airport"] == "Research Station"
+    assert custom_named["city"] == "Null Island"
+    assert "Research Station" in custom_named["title"]
 
     local = rtlsdr_location.apply_plugin_location_config({"location": "local"})
     assert local is not None
     assert local["source"] == "local"
     assert abs(float(local["lat"]) - (-33.874)) < 0.01
+    assert local["iata"] == "SYD"
+    assert local["title"] == "Sydney Kingsford Smith (SYD) · Sydney, Australia"
 
     knobs = rtlsdr_location.plugin_config_from_location(mel)
     assert knobs["location"] == "melbourne"
+    assert knobs["locationAirport"] == "Melbourne Tullamarine"
 
     # Nearby-but-not-exact SF coords must stay custom (do not snap to preset).
     near = rtlsdr_location.plugin_config_from_location({
@@ -668,6 +705,38 @@ def test_plugin_location_config_maps_presets_without_clobbering_unset(tmp_path: 
 
     with _pytest.raises(ValueError, match="invalid location"):
         rtlsdr_location.location_patch_from_plugin_config({"location": "atlantis"})
+
+
+def test_airspace_location_title_and_nearest_airport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from service import paths, rtlsdr_airports, rtlsdr_earth, rtlsdr_location
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(paths, "config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr(rtlsdr_earth, "_cache_root", lambda: tmp_path / "cache")
+
+    assert rtlsdr_airports.nearest_major_airport(37.7749, -122.4194)["iata"] == "SFO"
+    assert rtlsdr_airports.nearest_major_airport(0.0, 0.0) is None
+    assert (
+        rtlsdr_airports.format_airspace_location_title(
+            airport="San Francisco International",
+            iata="SFO",
+            city="San Francisco",
+            country="United States",
+        )
+        == "San Francisco International (SFO) · San Francisco, United States"
+    )
+
+    saved = rtlsdr_location.write_location_config({
+        "source": "virtual",
+        "lat": 37.7749,
+        "lon": -122.4194,
+        "name": "San Francisco",
+    })
+    assert saved["iata"] == "SFO"
+    assert saved["title"] == "San Francisco International (SFO) · San Francisco, United States"
+    got = rtlsdr_location.read_location_config()
+    assert got["airport"] == "San Francisco International"
+    assert got["city"] == "San Francisco"
 
 
 def test_virtual_adsb_parsing_and_graceful_fallback(core, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -713,6 +782,9 @@ def test_virtual_adsb_parsing_and_graceful_fallback(core, tmp_path: Path, monkey
     payload = svc.tick()
     assert payload["source"] == "virtual"
     assert payload["locationName"] == "London Heathrow"
+    assert payload["locationIata"] == "LHR"
+    assert payload["locationAirport"] == "London Heathrow"
+    assert payload["locationTitle"].startswith("London Heathrow (LHR)")
     assert abs(payload["receiver"]["lat"] - 51.47) < 0.01
     assert len(payload["aircraft"]) >= 4
     # Distinct vertical flight levels in fallback sim too

@@ -206,7 +206,15 @@ function syncUndoButton(ctx: PanelCtx): void {
   ctx.undoBtn.setAttribute("aria-disabled", empty ? "true" : "false");
 }
 
-export const RTLSDR_LOCATION_KEYS = ["location", "locationLat", "locationLon", "locationName"] as const;
+export const RTLSDR_LOCATION_KEYS = [
+  "location",
+  "locationLat",
+  "locationLon",
+  "locationName",
+  "locationAirport",
+  "locationCity",
+  "locationCountry",
+] as const;
 
 /**
  * Drop location knobs that were never persisted and still match their baseline,

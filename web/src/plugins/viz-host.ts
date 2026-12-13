@@ -367,6 +367,24 @@ export function parseRtlSdrFeed(raw: unknown): VizRtlSdrFeed | undefined {
     srcRaw === "virtual" || srcRaw === "local" || srcRaw === "sim" ? srcRaw : undefined;
   const locationName =
     typeof row.locationName === "string" && row.locationName.trim() ? row.locationName.trim() : undefined;
+  const locationAirport =
+    typeof row.locationAirport === "string" && row.locationAirport.trim()
+      ? row.locationAirport.trim()
+      : undefined;
+  const locationIata =
+    typeof row.locationIata === "string" && row.locationIata.trim()
+      ? row.locationIata.trim().toUpperCase()
+      : undefined;
+  const locationCity =
+    typeof row.locationCity === "string" && row.locationCity.trim() ? row.locationCity.trim() : undefined;
+  const locationCountry =
+    typeof row.locationCountry === "string" && row.locationCountry.trim()
+      ? row.locationCountry.trim()
+      : undefined;
+  const locationTitle =
+    typeof row.locationTitle === "string" && row.locationTitle.trim()
+      ? row.locationTitle.trim()
+      : undefined;
   const rangeNmRaw = typeof row.rangeNm === "number" ? row.rangeNm : Number(row.rangeNm);
   const rangeNm = Number.isFinite(rangeNmRaw) && rangeNmRaw > 0 ? rangeNmRaw : undefined;
   return {
@@ -378,6 +396,11 @@ export function parseRtlSdrFeed(raw: unknown): VizRtlSdrFeed | undefined {
       || row.band === "tv" || row.band === "cell900" || row.band === "airband" ? row.band : undefined,
     ...(source ? { source } : {}),
     ...(locationName ? { locationName } : {}),
+    ...(locationAirport ? { locationAirport } : {}),
+    ...(locationIata ? { locationIata } : {}),
+    ...(locationCity ? { locationCity } : {}),
+    ...(locationCountry ? { locationCountry } : {}),
+    ...(locationTitle ? { locationTitle } : {}),
     ...(rangeNm !== undefined ? { rangeNm } : {}),
     receiver: { lat, lon },
     weather,

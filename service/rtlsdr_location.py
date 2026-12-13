@@ -24,14 +24,25 @@ from typing import Any, Literal
 
 from aiohttp import web
 
-from service import paths, rtlsdr_earth
+from service import paths, rtlsdr_airports, rtlsdr_earth
 
 SourceMode = Literal["local", "virtual"]
 
 DEFAULT_LAT = -33.874
 DEFAULT_LON = 151.206
 DEFAULT_NAME = "Sydney, Australia"
+DEFAULT_AIRPORT = "Sydney Kingsford Smith"
+DEFAULT_IATA = "SYD"
+DEFAULT_CITY = "Sydney"
+DEFAULT_COUNTRY = "Australia"
 DEFAULT_RANGE_NM = 35.0
+DEFAULT_TITLE = rtlsdr_airports.format_airspace_location_title(
+    airport=DEFAULT_AIRPORT,
+    iata=DEFAULT_IATA,
+    city=DEFAULT_CITY,
+    country=DEFAULT_COUNTRY,
+    name=DEFAULT_NAME,
+)
 
 USER_AGENT = "zoto-viz/rtl-sdr-airspace (virtual-adsb-location)"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
@@ -67,12 +78,109 @@ PRESET_LOCATIONS: tuple[dict[str, Any], ...] = (
 
 # Plugin Settings drawer presets (plugin.yml `location` select). SF uses city-centre coords.
 PLUGIN_LOCATION_PRESETS: dict[str, dict[str, Any]] = {
-    "local": {"source": "local", "lat": DEFAULT_LAT, "lon": DEFAULT_LON, "name": DEFAULT_NAME},
-    "sydney": {"source": "virtual", "lat": -33.874, "lon": 151.206, "name": "Sydney"},
-    "melbourne": {"source": "virtual", "lat": -37.669, "lon": 144.841, "name": "Melbourne"},
-    "san-francisco": {"source": "virtual", "lat": 37.7749, "lon": -122.4194, "name": "San Francisco"},
-    "saigon": {"source": "virtual", "lat": 10.8231, "lon": 106.6297, "name": "Ho Chi Minh City (Saigon)"},
+    "local": {
+        "source": "local",
+        "lat": DEFAULT_LAT,
+        "lon": DEFAULT_LON,
+        "name": DEFAULT_NAME,
+        "airport": DEFAULT_AIRPORT,
+        "iata": DEFAULT_IATA,
+        "city": DEFAULT_CITY,
+        "country": DEFAULT_COUNTRY,
+    },
+    "sydney": {
+        "source": "virtual",
+        "lat": -33.874,
+        "lon": 151.206,
+        "name": "Sydney",
+        "airport": "Sydney Kingsford Smith",
+        "iata": "SYD",
+        "city": "Sydney",
+        "country": "Australia",
+    },
+    "melbourne": {
+        "source": "virtual",
+        "lat": -37.669,
+        "lon": 144.841,
+        "name": "Melbourne",
+        "airport": "Melbourne Tullamarine",
+        "iata": "MEL",
+        "city": "Melbourne",
+        "country": "Australia",
+    },
+    "san-francisco": {
+        "source": "virtual",
+        "lat": 37.7749,
+        "lon": -122.4194,
+        "name": "San Francisco",
+        "airport": "San Francisco International",
+        "iata": "SFO",
+        "city": "San Francisco",
+        "country": "United States",
+    },
+    "saigon": {
+        "source": "virtual",
+        "lat": 10.8231,
+        "lon": 106.6297,
+        "name": "Ho Chi Minh City (Saigon)",
+        "airport": "Tan Son Nhat International",
+        "iata": "SGN",
+        "city": "Ho Chi Minh City",
+        "country": "Vietnam",
+    },
+    "london": {
+        "source": "virtual",
+        "lat": 51.47,
+        "lon": -0.4543,
+        "name": "London",
+        "airport": "London Heathrow",
+        "iata": "LHR",
+        "city": "London",
+        "country": "United Kingdom",
+    },
+    "new-york": {
+        "source": "virtual",
+        "lat": 40.6413,
+        "lon": -73.7781,
+        "name": "New York",
+        "airport": "New York JFK",
+        "iata": "JFK",
+        "city": "New York",
+        "country": "United States",
+    },
+    "tokyo": {
+        "source": "virtual",
+        "lat": 35.5494,
+        "lon": 139.7798,
+        "name": "Tokyo",
+        "airport": "Tokyo Haneda",
+        "iata": "HND",
+        "city": "Tokyo",
+        "country": "Japan",
+    },
+    "dubai": {
+        "source": "virtual",
+        "lat": 25.2532,
+        "lon": 55.3657,
+        "name": "Dubai",
+        "airport": "Dubai International",
+        "iata": "DXB",
+        "city": "Dubai",
+        "country": "United Arab Emirates",
+    },
+    "singapore": {
+        "source": "virtual",
+        "lat": 1.3644,
+        "lon": 103.9915,
+        "name": "Singapore",
+        "airport": "Singapore Changi",
+        "iata": "SIN",
+        "city": "Singapore",
+        "country": "Singapore",
+    },
 }
+
+_VALID_PLUGIN_LOCATION_IDS = frozenset({*PLUGIN_LOCATION_PRESETS.keys(), "custom"})
 
 _COORD_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$")
 _MEM_GEO_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -90,7 +198,79 @@ def default_location_config() -> dict[str, Any]:
         "lat": DEFAULT_LAT,
         "lon": DEFAULT_LON,
         "name": DEFAULT_NAME,
+        "airport": DEFAULT_AIRPORT,
+        "iata": DEFAULT_IATA,
+        "city": DEFAULT_CITY,
+        "country": DEFAULT_COUNTRY,
+        "title": DEFAULT_TITLE,
         "rangeNm": DEFAULT_RANGE_NM,
+    }
+
+
+def _apply_place_meta(cfg: dict[str, Any], *, prefer_name: str | None = None) -> dict[str, Any]:
+    """Fill airport / city / country / title from explicit fields or nearest hub."""
+    enriched = rtlsdr_airports.enrich_location_place_meta(
+        float(cfg["lat"]),
+        float(cfg["lon"]),
+        airport=str(cfg.get("airport") or ""),
+        iata=str(cfg.get("iata") or ""),
+        city=str(cfg.get("city") or ""),
+        country=str(cfg.get("country") or ""),
+        name=str(prefer_name if prefer_name is not None else cfg.get("name") or ""),
+    )
+    cfg["airport"] = enriched["airport"]
+    cfg["iata"] = enriched["iata"]
+    cfg["city"] = enriched["city"]
+    cfg["country"] = enriched["country"]
+    if prefer_name is not None and prefer_name.strip():
+        cfg["name"] = prefer_name.strip()[:80]
+    else:
+        cfg["name"] = enriched["name"]
+    cfg["title"] = rtlsdr_airports.format_airspace_location_title(
+        airport=cfg["airport"],
+        iata=cfg["iata"],
+        city=cfg["city"],
+        country=cfg["country"],
+        name=str(cfg.get("name") or ""),
+    )
+    return cfg
+
+
+def enrich_location_place_meta_for_feed(
+    lat: float,
+    lon: float,
+    *,
+    name: str | None = None,
+    airport: str | None = None,
+    iata: str | None = None,
+    city: str | None = None,
+    country: str | None = None,
+    title: str | None = None,
+) -> dict[str, str]:
+    """Normalise place fields for the ADS-B feed / HUD title overlay."""
+    enriched = rtlsdr_airports.enrich_location_place_meta(
+        lat,
+        lon,
+        airport=airport or "",
+        iata=iata or "",
+        city=city or "",
+        country=country or "",
+        name=name or "",
+    )
+    formatted = (title or "").strip() or rtlsdr_airports.format_airspace_location_title(
+        airport=enriched["airport"],
+        iata=enriched["iata"],
+        city=enriched["city"],
+        country=enriched["country"],
+        name=enriched["name"],
+    )
+    return {
+        "name": enriched["name"] or DEFAULT_NAME,
+        "airport": enriched["airport"],
+        "iata": enriched["iata"],
+        "city": enriched["city"],
+        "country": enriched["country"],
+        "title": formatted,
     }
 
 
@@ -116,17 +296,23 @@ def read_location_config() -> dict[str, Any]:
     name = str(raw.get("name") or "").strip()
     if name:
         cfg["name"] = name[:80]
+    for key, limit in (("airport", 80), ("iata", 8), ("city", 60), ("country", 60)):
+        val = str(raw.get(key) or "").strip()
+        if val:
+            cfg[key] = val[:limit].upper() if key == "iata" else val[:limit]
     try:
         rnm = float(raw.get("rangeNm", DEFAULT_RANGE_NM))
         if 10.0 <= rnm <= 150.0:
             cfg["rangeNm"] = round(rnm, 1)
     except (TypeError, ValueError):
         pass
-    return cfg
+    return _apply_place_meta(cfg, prefer_name=str(cfg.get("name") or ""))
 
 
 def write_location_config(patch: dict[str, Any]) -> dict[str, Any]:
     cur = read_location_config()
+    prev_lat = float(cur["lat"])
+    prev_lon = float(cur["lon"])
     if "source" in patch and patch["source"] is not None:
         src = str(patch["source"]).strip().lower()
         if src not in ("local", "virtual"):
@@ -142,15 +328,37 @@ def write_location_config(patch: dict[str, Any]) -> dict[str, Any]:
         if not (-180.0 <= lon <= 180.0):
             raise ValueError("lon out of range (-180..180)")
         cur["lon"] = round(lon, 5)
+    coords_changed = abs(float(cur["lat"]) - prev_lat) > 1e-5 or abs(float(cur["lon"]) - prev_lon) > 1e-5
+    place_in_patch = any(k in patch for k in ("airport", "iata", "city", "country"))
+    # Moving the origin without new place fields must re-resolve the nearest hub.
+    if coords_changed and not place_in_patch:
+        cur["airport"] = ""
+        cur["iata"] = ""
+        cur["city"] = ""
+        cur["country"] = ""
+    prefer_name: str | None = None
     if "name" in patch and patch["name"] is not None:
         nm = str(patch["name"]).strip()
         if nm:
-            cur["name"] = nm[:80]
+            prefer_name = nm[:80]
+            cur["name"] = prefer_name
+    # Explicit place fields from Settings / HUD — empty string clears so nearest can refill.
+    for key, limit in (("airport", 80), ("iata", 8), ("city", 60), ("country", 60)):
+        if key not in patch:
+            continue
+        raw_val = patch[key]
+        if raw_val is None:
+            cur[key] = ""
+            continue
+        val = str(raw_val).strip()
+        cur[key] = val[:limit].upper() if key == "iata" else val[:limit]
     if "rangeNm" in patch and patch["rangeNm"] is not None:
         rnm = float(patch["rangeNm"])
         if not math.isfinite(rnm):
             raise ValueError("rangeNm must be a finite number")
         cur["rangeNm"] = round(max(10.0, min(150.0, rnm)), 1)
+
+    cur = _apply_place_meta(cur, prefer_name=prefer_name if prefer_name is not None else str(cur.get("name") or ""))
 
     p = location_config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -184,10 +392,15 @@ def location_patch_from_plugin_config(cfg: dict[str, Any] | None) -> dict[str, A
             "lat": float(preset["lat"]),
             "lon": float(preset["lon"]),
             "name": str(preset["name"]),
+            "airport": str(preset.get("airport") or ""),
+            "iata": str(preset.get("iata") or ""),
+            "city": str(preset.get("city") or ""),
+            "country": str(preset.get("country") or ""),
         }
     if loc_id != "custom":
         raise ValueError(
-            f"invalid location preset {loc_id!r}; expected local, sydney, melbourne, san-francisco, saigon, or custom"
+            "invalid location preset "
+            f"{loc_id!r}; expected {', '.join(sorted(_VALID_PLUGIN_LOCATION_IDS))}"
         )
     try:
         lat = float(cfg.get("locationLat", DEFAULT_LAT))
@@ -201,13 +414,26 @@ def location_patch_from_plugin_config(cfg: dict[str, Any] | None) -> dict[str, A
     if not (-180.0 <= lon <= 180.0):
         raise ValueError("locationLon out of range (-180..180)")
     name = str(cfg.get("locationName") or "").strip()
-    if not name:
-        name = f"{lat:.4f}, {lon:.4f}"
+    airport = str(cfg.get("locationAirport") or "").strip()
+    city = str(cfg.get("locationCity") or "").strip()
+    country = str(cfg.get("locationCountry") or "").strip()
+    enriched = rtlsdr_airports.enrich_location_place_meta(
+        lat,
+        lon,
+        airport=airport,
+        city=city,
+        country=country,
+        name=name,
+    )
     return {
         "source": "virtual",
         "lat": round(lat, 5),
         "lon": round(lon, 5),
-        "name": name[:80],
+        "name": enriched["name"],
+        "airport": enriched["airport"],
+        "iata": enriched["iata"],
+        "city": enriched["city"],
+        "country": enriched["country"],
     }
 
 
@@ -236,12 +462,18 @@ def plugin_config_from_location(doc: dict[str, Any] | None) -> dict[str, str]:
     except (TypeError, ValueError):
         lat, lon = DEFAULT_LAT, DEFAULT_LON
     name = str(cfg.get("name") or DEFAULT_NAME).strip() or DEFAULT_NAME
+    airport = str(cfg.get("airport") or "").strip()
+    city = str(cfg.get("city") or "").strip()
+    country = str(cfg.get("country") or "").strip()
     if source == "local":
         return {
             "location": "local",
             "locationLat": str(DEFAULT_LAT),
             "locationLon": str(DEFAULT_LON),
             "locationName": DEFAULT_NAME,
+            "locationAirport": DEFAULT_AIRPORT,
+            "locationCity": DEFAULT_CITY,
+            "locationCountry": DEFAULT_COUNTRY,
         }
     for pid, preset in PLUGIN_LOCATION_PRESETS.items():
         if preset["source"] != "virtual":
@@ -253,12 +485,18 @@ def plugin_config_from_location(doc: dict[str, Any] | None) -> dict[str, str]:
                 "locationLat": str(preset["lat"]),
                 "locationLon": str(preset["lon"]),
                 "locationName": str(preset["name"]),
+                "locationAirport": str(preset.get("airport") or ""),
+                "locationCity": str(preset.get("city") or ""),
+                "locationCountry": str(preset.get("country") or ""),
             }
     return {
         "location": "custom",
         "locationLat": str(round(lat, 5)),
         "locationLon": str(round(lon, 5)),
         "locationName": name[:80],
+        "locationAirport": airport[:80],
+        "locationCity": city[:60],
+        "locationCountry": country[:60],
     }
 
 
@@ -733,6 +971,9 @@ async def api_location_http(request: web.Request) -> web.Response:
             patch["lon"] = body["lon"]
         if "name" in body:
             patch["name"] = body["name"]
+        for key in ("airport", "iata", "city", "country"):
+            if key in body:
+                patch[key] = body[key]
 
     try:
         saved = write_location_config(patch)

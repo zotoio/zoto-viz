@@ -119,10 +119,15 @@ config:
     default: local
     values:
       - [local, Local receiver (Sydney)]
-      - [sydney, Sydney]
-      - [melbourne, Melbourne]
-      - [san-francisco, San Francisco]
-      - [saigon, Ho Chi Minh City (Saigon)]
+      - [sydney, Sydney (SYD)]
+      - [melbourne, Melbourne (MEL)]
+      - [san-francisco, San Francisco (SFO)]
+      - [saigon, Ho Chi Minh City (SGN)]
+      - [london, London (LHR)]
+      - [new-york, New York (JFK)]
+      - [tokyo, Tokyo (HND)]
+      - [dubai, Dubai (DXB)]
+      - [singapore, Singapore (SIN)]
       - [custom, Custom]
     hint: >-
       ADS-B origin shared with the HUD location pill. Local uses the RTL-SDR dongle
@@ -150,6 +155,23 @@ config:
     type: text
     default: ""
     hint: Display name when location is Custom (falls back to lat, lon).
+  - key: locationAirport
+    label: custom airport
+    type: text
+    default: ""
+    hint: >-
+      Optional airport name for the top title when location is Custom. When empty,
+      the nearest major airport to the coordinates is used (offline table).
+  - key: locationCity
+    label: custom city
+    type: text
+    default: ""
+    hint: Optional city for the top title when location is Custom (else nearest hub).
+  - key: locationCountry
+    label: custom country
+    type: text
+    default: ""
+    hint: Optional country for the top title when location is Custom (else nearest hub).
   - key: cameraMode
     label: camera mode
     type: select

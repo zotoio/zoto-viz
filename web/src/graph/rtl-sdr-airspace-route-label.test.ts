@@ -73,6 +73,11 @@ describe("aircraft label route rendering", () => {
         live: false,
         simulated: true,
         locationName: "Sydney",
+        locationTitle: "Sydney Kingsford Smith (SYD) · Sydney, Australia",
+        locationAirport: "Sydney Kingsford Smith",
+        locationIata: "SYD",
+        locationCity: "Sydney",
+        locationCountry: "Australia",
         lat: -33.874,
         lon: 151.206,
         aircraftCount: 1,
@@ -81,6 +86,8 @@ describe("aircraft label route rendering", () => {
         rangeKm: 50,
       },
     });
+    const title = container.querySelector("[data-airspace-location-title='1']") as HTMLElement | null;
+    expect(title?.textContent).toBe("Sydney Kingsford Smith (SYD) · Sydney, Australia");
     const el = container.querySelector("[data-airspace-aircraft-label='1']") as HTMLElement | null;
     expect(el).toBeTruthy();
     return el!;
@@ -150,6 +157,11 @@ describe("aircraft label route rendering", () => {
         live: false,
         simulated: true,
         locationName: "Sydney",
+        locationTitle: "Sydney Kingsford Smith (SYD) · Sydney, Australia",
+        locationAirport: "Sydney Kingsford Smith",
+        locationIata: "SYD",
+        locationCity: "Sydney",
+        locationCountry: "Australia",
         lat: -33.874,
         lon: 151.206,
         aircraftCount: 1,
