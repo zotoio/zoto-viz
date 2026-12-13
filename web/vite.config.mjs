@@ -74,6 +74,16 @@ export default defineConfig({
         },
       },
       {
+        // Shared pack/host SDK unit tests (astronomy, geo, weather meta, …).
+        extends: true,
+        test: {
+          name: "sdk",
+          dir: path.join(repoRoot, "plugins/sdk"),
+          environment: "node",
+          include: ["rtl-sdr-airspace-*.test.ts", "talker-slots.test.ts", "pack-*.test.ts", "host-mesh-frame.test.ts"],
+        },
+      },
+      {
         extends: true,
         test: {
           name: "tz-sydney",

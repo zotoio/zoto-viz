@@ -1,9 +1,25 @@
 import * as THREE from "three";
 import {
+  altAzToEnu,
+  atmosphericExtinction,
+  bvToRgb,
+  equatorialToAltAz,
+  lunarPosition,
+  solarPosition,
+  starBrightnessFromMag,
+  starSizeFromMag,
+  starVisibilityFromSolarElevation,
+} from "../../../plugins/sdk/rtl-sdr-airspace-astro";
+import { BRIGHT_STAR_CATALOG } from "../../../plugins/sdk/rtl-sdr-airspace-stars";
+import {
   isPrecipCode,
   isStormCode,
   type ParsedWeatherMeta,
 } from "../../../plugins/sdk/rtl-sdr-airspace-weather-meta";
+
+const SKY_RADIUS = 24_000;
+const STAR_RADIUS = 22_000;
+const MOON_RADIUS = 21_200;
 
 const SKY_V = `
 varying vec3 vWorld;
@@ -22,6 +38,8 @@ uniform float uCloud;
 uniform float uHaze;
 uniform float uStormFlash;
 uniform float uTime;
+uniform vec3 uMoonDir;
+uniform float uMoonStrength;
 varying vec3 vWorld;
 
 float hash21(vec2 p) {
@@ -70,11 +88,22 @@ void main() {
 
   vec3 sdir = normalize(uSunDir);
   float sun = max(0.0, dot(dir, sdir));
-  // Mie solar glow + crisp solar disc
+  // Mie solar glow + crisp solar disc — dusk/dawn tint follows solar altitude (sdir.y)
   float halo = pow(sun, 14.0) * 0.28 * uSunStrength;
   float disc = smoothstep(0.9965, 0.9993, sun) * uSunStrength;
   vec3 sunTint = mix(vec3(1.0, 0.62, 0.34), vec3(1.0, 0.95, 0.84), smoothstep(0.0, 0.35, sdir.y));
+  // Horizon warm-up on the sun side (western dusk / eastern dawn)
+  float sunSide = max(0.0, dot(normalize(dir.xz), normalize(sdir.xz + 1e-5)));
+  float duskGlow = smoothstep(0.15, 0.0, abs(sdir.y)) * smoothstep(-0.12, 0.08, dir.y) * sunSide;
   col += sunTint * (halo + disc * 2.1);
+  col = mix(col, sunTint * 0.85 + uHorizon * 0.4, duskGlow * uSunStrength * 0.42);
+
+  // Soft moonlight wash when the sun is down
+  if (uMoonStrength > 0.01) {
+    vec3 mdir = normalize(uMoonDir);
+    float moonDot = max(0.0, dot(dir, mdir));
+    col += vec3(0.62, 0.72, 0.92) * pow(moonDot, 40.0) * uMoonStrength * 0.22;
+  }
 
   // Subtle upper-sky wispy cloud veil
   if (dir.y > 0.03 && uCloud > 0.02) {
@@ -147,6 +176,77 @@ void main() {
   gl_FragColor = vec4(shaded, a);
 }`;
 
+const STAR_V = `
+attribute float aSize;
+attribute vec3 aColor;
+attribute float aBright;
+uniform float uOpacity;
+uniform float uPixelRatio;
+varying vec3 vColor;
+varying float vBright;
+void main() {
+  vColor = aColor;
+  vBright = aBright;
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mv;
+  float distScale = clamp(220.0 / max(1.0, -mv.z), 0.35, 2.4);
+  gl_PointSize = aSize * uPixelRatio * distScale * (0.55 + 0.45 * uOpacity);
+}`;
+
+const STAR_F = `
+uniform float uOpacity;
+varying vec3 vColor;
+varying float vBright;
+void main() {
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  float r2 = dot(p, p);
+  if (r2 > 1.0) discard;
+  float core = exp(-r2 * 3.8);
+  float a = core * uOpacity * clamp(vBright, 0.0, 2.5);
+  if (a < 0.012) discard;
+  gl_FragColor = vec4(vColor, a);
+}`;
+
+const MOON_V = `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+const MOON_F = `
+uniform float uPhase;          // illuminated fraction 0..1
+uniform float uLimbAngle;      // radians, bright-limb PA
+uniform float uOpacity;
+uniform vec3 uLit;
+uniform vec3 uEarthshine;
+varying vec2 vUv;
+
+void main() {
+  vec2 p = vUv * 2.0 - 1.0;
+  float r = length(p);
+  if (r > 1.0) discard;
+  // Soft limb
+  float disc = smoothstep(1.0, 0.92, r);
+  // Rotate UV so +X faces the bright limb
+  float ca = cos(uLimbAngle);
+  float sa = sin(uLimbAngle);
+  vec2 q = vec2(ca * p.x - sa * p.y, sa * p.x + ca * p.y);
+  // Phase terminator: uPhase 0=new, 0.5=quarter, 1=full
+  // lit when q.x is on the sunward side past the terminator offset
+  float term = (uPhase * 2.0 - 1.0); // -1..+1
+  float litMask = smoothstep(-0.04, 0.04, q.x * sign(term + 1e-5) + abs(term) - (1.0 - abs(term)) * 0.0);
+  // For waxing/waning use circular terminator approximation
+  float terminator = q.x - term * sqrt(max(0.0, 1.0 - q.y * q.y));
+  litMask = smoothstep(-0.035, 0.035, terminator);
+  float shade = mix(0.08, 1.0, litMask);
+  vec3 col = mix(uEarthshine, uLit, shade);
+  // Subtle limb brightening
+  col += uLit * 0.12 * smoothstep(0.75, 1.0, r) * litMask;
+  float a = disc * uOpacity;
+  gl_FragColor = vec4(col, a);
+}`;
+
 function damp(cur: number, tgt: number, dt: number, tau: number): number {
   const a = 1 - Math.exp(-Math.max(0, dt) / Math.max(0.001, tau));
   return cur + (tgt - cur) * a;
@@ -171,7 +271,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   const root = new THREE.Group();
   root.name = "rtl-weather-sky";
 
-  const skyGeo = new THREE.SphereGeometry(24_000, 48, 32);
+  const skyGeo = new THREE.SphereGeometry(SKY_RADIUS, 48, 32);
   const skyUni = {
     uZenith: { value: new THREE.Color(0x164a8c) },
     uHorizon: { value: new THREE.Color(0x8dbce8) },
@@ -181,6 +281,8 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     uHaze: { value: 0.15 },
     uStormFlash: { value: 0 },
     uTime: { value: 0 },
+    uMoonDir: { value: new THREE.Vector3(0, 1, 0) },
+    uMoonStrength: { value: 0 },
   };
   const skyMat = new THREE.ShaderMaterial({
     vertexShader: SKY_V,
@@ -217,34 +319,72 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   clouds.frustumCulled = false;
   root.add(clouds);
 
-  const starCount = 520;
+  // --- Real starfield (single Points + BufferGeometry, no per-frame alloc) ---
+  const starCount = BRIGHT_STAR_CATALOG.length;
   const starPos = new Float32Array(starCount * 3);
+  const starSize = new Float32Array(starCount);
+  const starColor = new Float32Array(starCount * 3);
+  const starBright = new Float32Array(starCount);
+  // Placeholder positions; refreshed each update from observer lat/lon/time
   for (let i = 0; i < starCount; i++) {
-    const u = hash01(i * 1.13 + 0.7);
-    const v = hash01(i * 2.71 + 0.3) * 0.58 + 0.42;
-    const theta = 2 * Math.PI * u;
-    const phi = Math.acos(1 - v);
-    const r = 22_000;
-    starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-    starPos[i * 3 + 1] = r * Math.cos(phi);
-    starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+    const s = BRIGHT_STAR_CATALOG[i]!;
+    starPos[i * 3] = 0;
+    starPos[i * 3 + 1] = STAR_RADIUS;
+    starPos[i * 3 + 2] = 0;
+    starSize[i] = starSizeFromMag(s.mag, 2.8);
+    const [r, g, b] = bvToRgb(s.bv);
+    starColor[i * 3] = r;
+    starColor[i * 3 + 1] = g;
+    starColor[i * 3 + 2] = b;
+    starBright[i] = starBrightnessFromMag(s.mag);
   }
   const starGeo = new THREE.BufferGeometry();
   starGeo.setAttribute("position", new THREE.BufferAttribute(starPos, 3));
-  const stars = new THREE.Points(
-    starGeo,
-    new THREE.PointsMaterial({
-      color: 0xdde8ff,
-      size: 2.6,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      depthTest: false,
-    }),
-  );
+  starGeo.setAttribute("aSize", new THREE.BufferAttribute(starSize, 1));
+  starGeo.setAttribute("aColor", new THREE.BufferAttribute(starColor, 3));
+  starGeo.setAttribute("aBright", new THREE.BufferAttribute(starBright, 1));
+  const starUni = {
+    uOpacity: { value: 0 },
+    uPixelRatio: {
+      value: typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1,
+    },
+  };
+  const starMat = new THREE.ShaderMaterial({
+    vertexShader: STAR_V,
+    fragmentShader: STAR_F,
+    uniforms: starUni,
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const stars = new THREE.Points(starGeo, starMat);
   stars.renderOrder = -2;
   stars.frustumCulled = false;
   root.add(stars);
+
+  // --- Phased moon disc ---
+  const moonGeo = new THREE.PlaneGeometry(420, 420);
+  const moonUni = {
+    uPhase: { value: 0.5 },
+    uLimbAngle: { value: 0 },
+    uOpacity: { value: 0 },
+    uLit: { value: new THREE.Color(0xf2f0e6) },
+    uEarthshine: { value: new THREE.Color(0x1a2233) },
+  };
+  const moonMat = new THREE.ShaderMaterial({
+    vertexShader: MOON_V,
+    fragmentShader: MOON_F,
+    uniforms: moonUni,
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,
+    side: THREE.DoubleSide,
+  });
+  const moon = new THREE.Mesh(moonGeo, moonMat);
+  moon.renderOrder = -1;
+  moon.frustumCulled = false;
+  root.add(moon);
 
   const rainMax = 600;
   const rainVerts = new Float32Array(rainMax * 2 * 3);
@@ -265,9 +405,14 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   const horT = new THREE.Color();
   const cloudTintT = new THREE.Color();
   const sunVec = new THREE.Vector3();
+  const moonVec = new THREE.Vector3();
+  const moonLook = new THREE.Vector3();
   let stormAcc = 0;
   let flash = 0;
   let currentSkyBright = 0.7;
+  let lastStarUpdateMs = 0;
+  let lastStarLat = NaN;
+  let lastStarLon = NaN;
 
   // High-craft 4-point atmospheric light rig synced to live sun/moon & weather
   const key = new THREE.DirectionalLight(0xfff5e8, 1.95);
@@ -277,13 +422,66 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   const rim = new THREE.DirectionalLight(0xa8ccf4, 0.6);
   rim.position.set(0, 320, -900);
   const hemi = new THREE.HemisphereLight(0xb8d4f8, 0x263448, 0.76);
-  root.add(hemi, key, fill, rim);
+  const moonLight = new THREE.DirectionalLight(0xc8d6f0, 0);
+  moonLight.position.set(0, 800, 0);
+  root.add(hemi, key, fill, rim, moonLight);
 
   // Subtle aerial-perspective fog: crisp over the 50 km basin, gracefully dissolving the 1,000 km horizon
   const fog = new THREE.FogExp2(0x9ab8d0, 0.000055);
 
-  function palette(w: ParsedWeatherMeta, dt: number): void {
-    const el = w.solarElevationDeg;
+  function effectiveSolarElevation(w: ParsedWeatherMeta, trueAlt: number): number {
+    // Weather overrides intentionally pin elevation for QA palettes; keep true azimuth.
+    return w.weatherOverride === "live" ? trueAlt : w.solarElevationDeg;
+  }
+
+  function refreshStars(lat: number, lon: number, when: Date, force: boolean): void {
+    const now = when.getTime();
+    if (
+      !force &&
+      now - lastStarUpdateMs < 30_000 &&
+      Math.abs(lat - lastStarLat) < 0.05 &&
+      Math.abs(lon - lastStarLon) < 0.05
+    ) {
+      return;
+    }
+    lastStarUpdateMs = now;
+    lastStarLat = lat;
+    lastStarLon = lon;
+    const posAttr = starGeo.getAttribute("position") as THREE.BufferAttribute;
+    const brightAttr = starGeo.getAttribute("aBright") as THREE.BufferAttribute;
+    for (let i = 0; i < starCount; i++) {
+      const s = BRIGHT_STAR_CATALOG[i]!;
+      const { altitudeDeg, azimuthDeg } = equatorialToAltAz(s.raHours, s.decDeg, lat, lon, when);
+      if (altitudeDeg < -1.5) {
+        // Park below horizon far away so the point is never visible
+        starPos[i * 3] = 0;
+        starPos[i * 3 + 1] = -STAR_RADIUS;
+        starPos[i * 3 + 2] = 0;
+        starBright[i] = 0;
+      } else {
+        const enu = altAzToEnu(altitudeDeg, azimuthDeg);
+        starPos[i * 3] = enu.x * STAR_RADIUS;
+        starPos[i * 3 + 1] = enu.y * STAR_RADIUS;
+        starPos[i * 3 + 2] = enu.z * STAR_RADIUS;
+        const ext = atmosphericExtinction(altitudeDeg);
+        starBright[i] = starBrightnessFromMag(s.mag) * ext;
+      }
+    }
+    posAttr.needsUpdate = true;
+    brightAttr.needsUpdate = true;
+  }
+
+  function palette(w: ParsedWeatherMeta, dt: number, when: Date): void {
+    const sunTrue = solarPosition(w.receiverLat, w.receiverLon, when);
+    const moonTrue = lunarPosition(w.receiverLat, w.receiverLon, when);
+    const el = effectiveSolarElevation(w, sunTrue.altitudeDeg);
+    const az = sunTrue.azimuthDeg;
+    // For overrides, keep true azimuth (E/W correctness) but pin altitude to override.
+    const sunDir =
+      w.weatherOverride === "live"
+        ? sunTrue.dir
+        : altAzToEnu(el, az);
+
     const cloud = Math.max(0, Math.min(1, w.cloudCover / 100));
     const storm = isStormCode(w.weatherCode);
     const overcast = cloud > 0.65 || w.weatherCode === 3;
@@ -298,6 +496,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     } else if (twilight) {
       const tw = (el + 8) / 16;
       zenT.setRGB(0.14 + tw * 0.12, 0.18 + tw * 0.16, 0.38 + tw * 0.22);
+      // Horizon warmth leans toward the sun azimuth (east at dawn, west at dusk)
       horT.setRGB(0.94, 0.52 + tw * 0.18, 0.3 + tw * 0.22);
       cloudTintT.setRGB(0.98, 0.76 + tw * 0.16, 0.62 + tw * 0.26);
       currentSkyBright = 0.36 + tw * 0.3;
@@ -318,33 +517,62 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
       horT.multiplyScalar(0.82);
     }
 
-    const az = ((w.receiverLon + 151) * 0.02 + 0.55) % (Math.PI * 2);
-    const elR = Math.max(-0.18, Math.sin((el * Math.PI) / 180));
-    skyUni.uSunDir.value.set(Math.cos(az) * 0.75, elR, Math.sin(az) * 0.75);
+    skyUni.uSunDir.value.set(sunDir.x, sunDir.y, sunDir.z);
     skyUni.uSunStrength.value = el > -10 ? Math.min(1.3, 0.32 + Math.max(0, el + 6) / 36) : 0;
     skyUni.uCloud.value = cloud;
     skyUni.uHaze.value = isPrecipCode(w.weatherCode) ? 0.52 : overcast ? 0.36 : 0.12 + cloud * 0.22;
     cloudUni.uCloud.value = cloud;
     cloudUni.uWind.value = Math.min(1, w.windSpeedKmh / 45);
-    stars.material.opacity = el < -4 ? 0.76 * (1 - cloud * 0.78) : 0;
 
-    sunVec.copy(skyUni.uSunDir.value).normalize();
+    // Moon
+    moonVec.set(moonTrue.dir.x, moonTrue.dir.y, moonTrue.dir.z);
+    skyUni.uMoonDir.value.copy(moonVec);
+    const moonAbove = moonTrue.altitudeDeg > 0;
+    const moonVis = moonAbove ? Math.min(1, moonTrue.altitudeDeg / 12) * moonTrue.phaseFraction : 0;
+    const moonNightBoost = night || twilight ? 1 : 0.15;
+    skyUni.uMoonStrength.value = moonVis * moonNightBoost * (1 - cloud * 0.7);
+
+    moon.position.set(moonVec.x * MOON_RADIUS, moonVec.y * MOON_RADIUS, moonVec.z * MOON_RADIUS);
+    moonLook.set(0, 0, 0);
+    moon.lookAt(moonLook);
+    moonUni.uPhase.value = moonTrue.phaseFraction;
+    // Bright-limb PA: convert sky PA (east of north) into disc plane rotation.
+    // Scene: +X east, +Z south — a PA of 0° (bright limb to north) rotates toward −Z.
+    moonUni.uLimbAngle.value = (moonTrue.brightLimbAngleDeg * Math.PI) / 180;
+    const moonOpacity =
+      moonAbove && el < 6
+        ? 0.92 * Math.min(1, (moonTrue.altitudeDeg + 1) / 8) * (0.35 + 0.65 * moonTrue.phaseFraction) * (1 - cloud * 0.55)
+        : 0;
+    moonUni.uOpacity.value = damp(moonUni.uOpacity.value, moonOpacity, Math.max(0.016, dt), 1.1);
+
+    // Stars — twilight fade from true solar elevation
+    const starVis = starVisibilityFromSolarElevation(el) * (1 - cloud * 0.78);
+    starUni.uOpacity.value = damp(starUni.uOpacity.value, starVis, Math.max(0.016, dt), 1.4);
+    refreshStars(w.receiverLat, w.receiverLon, when, false);
+
+    sunVec.set(sunDir.x, sunDir.y, sunDir.z).normalize();
     const lightY = Math.max(0.38, Math.abs(sunVec.y));
     key.position.set(sunVec.x * 1450, lightY * 1450, sunVec.z * 1450);
     fill.position.set(-sunVec.x * 980, 480, -sunVec.z * 980);
     rim.position.set(-sunVec.z * 1050, 360, sunVec.x * 1050);
 
+    if (moonAbove) {
+      moonLight.position.set(moonVec.x * 1200, Math.max(0.2, moonVec.y) * 1200, moonVec.z * 1200);
+    }
+
     const stepDt = Math.max(0.016, dt);
     if (night) {
       key.color.setRGB(0.76, 0.86, 1.0);
-      key.intensity = damp(key.intensity, 0.86, stepDt, 1.2);
+      key.intensity = damp(key.intensity, 0.22 + moonVis * 0.55, stepDt, 1.2);
       fill.color.setRGB(0.38, 0.5, 0.72);
-      fill.intensity = damp(fill.intensity, 0.52, stepDt, 1.2);
+      fill.intensity = damp(fill.intensity, 0.42 + moonVis * 0.18, stepDt, 1.2);
       rim.color.setRGB(0.62, 0.78, 1.0);
-      rim.intensity = damp(rim.intensity, 0.62, stepDt, 1.2);
+      rim.intensity = damp(rim.intensity, 0.48, stepDt, 1.2);
       hemi.color.setRGB(0.36, 0.48, 0.72);
       hemi.groundColor.setRGB(0.14, 0.18, 0.26);
-      hemi.intensity = damp(hemi.intensity, 0.58, stepDt, 1.2);
+      hemi.intensity = damp(hemi.intensity, 0.5 + moonVis * 0.12, stepDt, 1.2);
+      moonLight.color.setRGB(0.72, 0.8, 0.95);
+      moonLight.intensity = damp(moonLight.intensity, moonVis * 0.55, stepDt, 1.2);
     } else if (twilight) {
       key.color.setRGB(1.0, 0.78, 0.56);
       key.intensity = damp(key.intensity, 1.65, stepDt, 1.2);
@@ -355,6 +583,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
       hemi.color.setRGB(0.78, 0.72, 0.88);
       hemi.groundColor.setRGB(0.24, 0.22, 0.26);
       hemi.intensity = damp(hemi.intensity, 0.72, stepDt, 1.2);
+      moonLight.intensity = damp(moonLight.intensity, moonVis * 0.2, stepDt, 1.2);
     } else {
       key.color.setRGB(1.0, 0.97, 0.91);
       key.intensity = damp(key.intensity, overcast ? 1.5 : 2.05, stepDt, 1.2);
@@ -365,6 +594,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
       hemi.color.setRGB(0.76, 0.88, 1.0);
       hemi.groundColor.setRGB(0.26, 0.34, 0.38);
       hemi.intensity = damp(hemi.intensity, 0.76 + cloud * 0.16, stepDt, 1.2);
+      moonLight.intensity = damp(moonLight.intensity, 0, stepDt, 1.2);
     }
 
     fog.color.copy(skyUni.uHorizon.value);
@@ -408,7 +638,9 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   }
 
   function update(weather: ParsedWeatherMeta, dt: number, reducedMotion: boolean, packClock: number): void {
-    palette(weather, dt);
+    // Astronomy uses real UTC wall clock (packClock is scene-local sim time only).
+    const when = new Date();
+    palette(weather, dt, when);
     smoothColor(skyUni.uZenith.value, zenT, dt);
     smoothColor(skyUni.uHorizon.value, horT, dt);
     smoothColor(cloudUni.uTint.value, cloudTintT, dt);
@@ -432,7 +664,9 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     cloudGeo.dispose();
     cloudMat.dispose();
     starGeo.dispose();
-    (stars.material as THREE.Material).dispose();
+    starMat.dispose();
+    moonGeo.dispose();
+    moonMat.dispose();
     rainGeo.dispose();
     rainMat.dispose();
   }
