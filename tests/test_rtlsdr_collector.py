@@ -312,6 +312,24 @@ def test_earth_tile_content_type_sniffs_jpeg_and_png(monkeypatch: pytest.MonkeyP
     assert resp_elev.content_type == "image/png"
 
 
+def test_viirs_tiles_are_separate_and_never_cache_an_outage(tmp_path, monkeypatch):
+    from service import rtlsdr_earth as earth
+
+    monkeypatch.setattr(earth, "_cache_root", lambda: tmp_path)
+    url = earth.VIIRS_LIGHTS.format(z=8, x=235, y=153)
+    calls = []
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 128
+    results = iter([None, b"not a tile", png])
+    monkeypatch.setattr(earth, "_fetch_url", lambda u: calls.append(u) or next(results))
+    assert earth.fetch_tile_bytes("lights", 8, 235, 153) == b""
+    assert earth.fetch_tile_bytes("lights", 8, 235, 153) == b""
+    assert earth.fetch_tile_bytes("lights", 8, 235, 153) == png
+    assert earth.fetch_tile_bytes("lights", 8, 235, 153) == png
+    assert calls == [url] * 3
+    assert url.endswith("/8/153/235.png")
+    assert not earth._tile_cache_path("elevation", 8, 235, 153).exists()
+
+
 def test_virtual_location_config_and_geocoding_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from service import paths, rtlsdr_earth, rtlsdr_location
 

@@ -7,7 +7,7 @@ import { SweepHistory } from "./rtl-sdr-spectrum";
 import { mockPartial } from "../../test-support/mock-partial";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import { createAircraftPool, syncAircraftVisual, updateAircraftLighting } from "./rtl-sdr-airspace-aircraft";
-import { createEarthGroundScenery } from "./rtl-sdr-airspace-earth-ground";
+import { createEarthGroundScenery, shadeNightLights } from "./rtl-sdr-airspace-earth-ground";
 import { buildRtlSdrAirspaceScenery } from "./rtl-sdr-airspace-scenery";
 
 const AIR_FLOATS = 16;
@@ -147,6 +147,47 @@ describe("rtl-sdr-airspace scenery", () => {
 });
 
 describe("rtl-sdr-airspace satellite earth ground loader", () => {
+  it("only lights measured land and keeps the pattern stable", () => {
+    const ground = new Uint8ClampedArray([140, 124, 115, 255, 14, 38, 61, 255, 170, 160, 155, 255]);
+    const lights = new Uint8ClampedArray([240, 240, 240, 255, 230, 230, 230, 255, 255, 255, 255, 0]);
+    const again = lights.slice();
+    shadeNightLights(lights, ground);
+    shadeNightLights(again, ground);
+    expect(lights).toEqual(again);
+    expect(lights[0]).toBeGreaterThan(lights[1]!);
+    expect([...lights.slice(4)]).toEqual([0, 0, 0, 255, 0, 0, 0, 255]);
+  });
+
+  it("loads lights only at dusk, fades them by day and drops the previous receiver's map", async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const data = new Uint8ClampedArray([255, 255, 255, 255]);
+    const ctx = { getImageData: () => ({ data: data.slice() }), putImageData: vi.fn() };
+    vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    const loader = vi.fn(async (lat: number, lon: number) => ({ ...makeFakeEarthTextures(lat, lon), imagery: canvas }));
+    const lightLoader = vi.fn(async () => canvas);
+    const earth = createEarthGroundScenery({ enabled: true, loader, lightLoader });
+    const mat = earth.mesh.material as THREE.MeshStandardMaterial;
+    earth.updateReceiver(-33, 151, 30);
+    await Promise.resolve();
+    expect(lightLoader).not.toHaveBeenCalled();
+    earth.updateReceiver(-33, 151, -20);
+    await Promise.resolve();
+    expect(mat.emissiveMap).not.toBeNull();
+    const dispose = vi.spyOn(mat.emissiveMap!, "dispose");
+    const night = mat.emissiveIntensity;
+    earth.updateReceiver(-33, 151, -3);
+    expect(mat.emissiveIntensity).toBeGreaterThan(0);
+    expect(mat.emissiveIntensity).toBeLessThan(night);
+    earth.updateReceiver(-33, 151, 25);
+    expect(mat.emissiveIntensity).toBe(0);
+    expect(lightLoader).toHaveBeenCalledTimes(1);
+    earth.updateReceiver(51, 0, 25);
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(mat.emissiveMap).toBeNull();
+    earth.dispose();
+  });
+
   it("deduplicates in-flight and completed receiver updates so repeated ticks fire only one fetch batch", async () => {
     let resolveLoad!: (tex: EarthGroundTextures) => void;
     let firstSignal: AbortSignal | undefined;
