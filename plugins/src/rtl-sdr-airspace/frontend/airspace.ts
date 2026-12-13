@@ -314,7 +314,8 @@ export function packAirspaceSlots(
     row[base + 1] = st.y / RS_VERT_SCENE_METRES;
     row[base + 2] = st.z / RS_HORIZ_METRES;
     row[base + 3] = displayRssi;
-    row[base + 4] = st.track / 360;
+    // Pack −1 when track is not confident so scenery never falls back to 0° North.
+    row[base + 4] = st.trackConfident ? st.track / 360 : -1;
     row[base + 5] = (liveryId as number) / 10;
     row[base + 6] = airframe;
     row[base + 7] = vertRateNorm(vert);

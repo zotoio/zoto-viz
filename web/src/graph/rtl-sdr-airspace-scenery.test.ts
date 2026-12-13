@@ -1,7 +1,9 @@
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import type { EarthGroundTextures } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
+import { aircraftBasisFromHeading } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
 import { RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import { trackKeyFromHash01 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
 import { instruments, RS_META_INSTRUMENT, RS_META_SWEEP } from "../../../plugins/sdk/rtl-sdr-spectrum";
 import { SweepHistory } from "./rtl-sdr-spectrum";
 import { mockPartial } from "../../test-support/mock-partial";
@@ -162,8 +164,12 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 1;
     const data = new Uint8ClampedArray([255, 255, 255, 255]);
-    const ctx = { getImageData: () => ({ data: data.slice() }), putImageData: vi.fn() };
-    vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    vi.spyOn(canvas, "getContext").mockReturnValue(
+      mockPartial<CanvasRenderingContext2D>({
+        getImageData: () => mockPartial<ImageData>({ data: data.slice(), width: 1, height: 1 }),
+        putImageData: vi.fn(),
+      }),
+    );
     const loader = vi.fn(async (lat: number, lon: number) => ({ ...makeFakeEarthTextures(lat, lon), imagery: canvas }));
     const lightLoader = vi.fn(async () => canvas);
     const earth = createEarthGroundScenery({ enabled: true, loader, lightLoader });
@@ -480,5 +486,140 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     const elevAt20kmIn100Range = earth.sampleElevationAt((20_000 / 100_000) * RS_WORLD_SPAN, 0);
     expect(elevAt20kmIn100Range).toBeCloseTo(elevAt20kmIn50Range, 4);
     earth.dispose();
+  });
+
+  it("BUG 1: pool orientation stays keyed by aircraft hash across RSSI rank swaps", () => {
+    const sc = buildRtlSdrAirspaceScenery();
+    const slots: number[][] = Array.from({ length: 6 }, () => new Array(64).fill(0));
+    slots[0]![0] = 0;
+    slots[0]![4] = 2;
+    slots[0]![10] = 20;
+    slots[0]![16] = -33.874;
+    slots[0]![17] = 151.206;
+
+    // Three aircraft with distinct hashes, headings (0°/90°/180°), and positions.
+    const craft = [
+      { idx: 0, hash01: 0.11, hdg: 0 / 360, x: -0.2, z: -0.2, rssi: 0.9 },
+      { idx: 1, hash01: 0.22, hdg: 90 / 360, x: 0.0, z: 0.15, rssi: 0.7 },
+      { idx: 2, hash01: 0.33, hdg: 180 / 360, x: 0.2, z: -0.1, rssi: 0.5 },
+    ].map((c) => ({ ...c, key: trackKeyFromHash01(c.hash01) }));
+    for (const c of craft) {
+      fillAircraft(slots, 1, c.idx, {
+        0: c.x,
+        1: 0.22,
+        2: c.z,
+        3: c.rssi,
+        4: c.hdg,
+        5: 0.1,
+        6: 0,
+        7: 0.5, // vertRateNorm mid = 0 fpm (level) — avoid default 0 → −3000 fpm pitch
+        8: c.hash01,
+        14: 400 / 600,
+        15: 24_000 / 50_000,
+      });
+    }
+
+    const read = (slot: number, index: number) => slots[slot]?.[index] ?? 0;
+    const nose = new THREE.Vector3();
+    const expected = new THREE.Vector3();
+    const prevQ = new Map<number, THREE.Quaternion>();
+
+    function meshForKey(key: number): THREE.Object3D | null {
+      let found: THREE.Object3D | null = null;
+      sc.root.traverse((o) => {
+        if (o.userData?.airHash === key && o.visible) found = o;
+      });
+      return found;
+    }
+
+    function angleDeg(a: THREE.Vector3, b: THREE.Vector3): number {
+      return (Math.acos(Math.max(-1, Math.min(1, a.dot(b)))) * 180) / Math.PI;
+    }
+
+    // Warm up tracks / orientation.
+    for (let f = 0; f < 90; f++) sc.update(read, 1 / 60);
+
+    const rssiPerms = [
+      [0.9, 0.7, 0.5],
+      [0.4, 0.95, 0.6],
+      [0.55, 0.45, 0.98],
+      [0.8, 0.85, 0.3],
+      [0.2, 0.5, 0.9],
+      [0.95, 0.4, 0.7],
+    ];
+
+    for (let p = 0; p < rssiPerms.length; p++) {
+      const perm = rssiPerms[p]!;
+      for (let i = 0; i < craft.length; i++) {
+        const base = craft[i]!.idx * AIR_FLOATS;
+        slots[1]![base + 3] = perm[i]!;
+      }
+      // Periodically swap physical slot rows so order ≠ identity either.
+      if (p % 2 === 1) {
+        const a = 0 * AIR_FLOATS;
+        const b = 2 * AIR_FLOATS;
+        for (let k = 0; k < AIR_FLOATS; k++) {
+          const tmp = slots[1]![a + k]!;
+          slots[1]![a + k] = slots[1]![b + k]!;
+          slots[1]![b + k] = tmp;
+        }
+        const tmpIdx = craft[0]!.idx;
+        craft[0]!.idx = craft[2]!.idx;
+        craft[2]!.idx = tmpIdx;
+      }
+
+      sc.update(read, 1 / 60);
+
+      for (const c of craft) {
+        const mesh = meshForKey(c.key);
+        expect(mesh).toBeInstanceOf(THREE.Object3D);
+        if (!(mesh instanceof THREE.Object3D)) continue;
+        const headingDeg = c.hdg * 360;
+        const basis = aircraftBasisFromHeading(headingDeg, 0);
+        expected.set(basis.fwd3[0], basis.fwd3[1], basis.fwd3[2]).normalize();
+        nose.set(1, 0, 0).applyQuaternion(mesh.quaternion).normalize();
+        expect(angleDeg(nose, expected)).toBeLessThan(1);
+
+        const prev = prevQ.get(c.key);
+        if (prev) {
+          const stepDeg = (prev.angleTo(mesh.quaternion) * 180) / Math.PI;
+          expect(stepDeg).toBeLessThan(3);
+        }
+        prevQ.set(c.key, mesh.quaternion.clone());
+      }
+    }
+
+    // Removing aircraft 0.11 leaves remaining aircraft quaternions continuous.
+    const dropKey = trackKeyFromHash01(0.11);
+    const keep = craft.filter((c) => c.key !== dropKey);
+    for (const c of craft) {
+      if (c.key === dropKey) {
+        const base = c.idx * AIR_FLOATS;
+        for (let k = 0; k < AIR_FLOATS; k++) {
+          const row = slots[1];
+          if (row) row[base + k] = 0;
+        }
+      }
+    }
+    const before = new Map<number, THREE.Quaternion>();
+    for (const c of keep) {
+      const m = meshForKey(c.key);
+      expect(m).toBeInstanceOf(THREE.Object3D);
+      if (!(m instanceof THREE.Object3D)) continue;
+      before.set(c.key, m.quaternion.clone());
+    }
+    for (let f = 0; f < 30; f++) sc.update(read, 1 / 60);
+    for (const c of keep) {
+      const m = meshForKey(c.key);
+      const prior = before.get(c.key);
+      expect(m).toBeInstanceOf(THREE.Object3D);
+      expect(prior).toBeInstanceOf(THREE.Quaternion);
+      if (!(m instanceof THREE.Object3D) || !(prior instanceof THREE.Quaternion)) continue;
+      const stepDeg = (prior.angleTo(m.quaternion) * 180) / Math.PI;
+      // 30 frames at ≤90°/s cap → bound; with stable pool should stay tiny for straight flight.
+      expect(stepDeg).toBeLessThan(5);
+    }
+
+    sc.dispose();
   });
 });

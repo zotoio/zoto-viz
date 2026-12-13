@@ -4,14 +4,17 @@ import {
   clampPlayoutBufferS,
   createContinuousTrack,
   DEFAULT_PLAYOUT_BUFFER_S,
+  evalHermiteInterval,
   evalZeroPhaseTrajectory,
   getTrackTelemetry,
   gsKtToWorldSpeed,
   ingestContinuousSample,
   lerpHeadingDeg,
   MAX_PLAYOUT_DELAY_S,
+  pitchFromPhysical,
   POSITION_DEDUP_WU,
   seedContinuousTrackHistory,
+  shortestHeadingDeltaDeg,
   stepContinuousTrack,
   summarizeMotionTelemetry,
   unwrapHeadingDeg,
@@ -1038,6 +1041,7 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
         y: 100,
         z: 0,
         heading: 90,
+        headingKnown: true,
         gsKt: 420,
         vertRateFpm: 0,
         speedWorld: 3.5,
@@ -1052,6 +1056,7 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
         y: 100,
         z: 0,
         heading: 90,
+        headingKnown: true,
         gsKt: 420,
         vertRateFpm: 0,
         speedWorld: 3.5,
@@ -1066,6 +1071,7 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
         y: 100,
         z: 0,
         heading: 90,
+        headingKnown: true,
         gsKt: 420,
         vertRateFpm: 0,
         speedWorld: 3.5,
@@ -1136,6 +1142,158 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(mean).toBeLessThan(vWorld * 1.3);
     // Pre-taper spikes were ~3.5× cruise (~12 wu/s); keep peaks well below that band.
     expect(peak).toBeLessThan(vWorld * 2.5);
+  });
+
+  it("Edge 2: track-less first fix uses chord heading (no 0° North Hermite hook)", () => {
+    const horizMetres = 50_000;
+    // Southbound: world −Z is North, so +Z displacement is South (180°).
+    const vWorld = gsKtToWorldSpeed(360, horizMetres);
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 140, z: 0, heading: null, gsKt: 360, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 12 },
+    );
+    expect(track.buffer[0]!.headingKnown).toBe(false);
+
+    for (let i = 1; i <= 6; i++) {
+      ingestContinuousSample(
+        track,
+        {
+          t: i,
+          x: 0,
+          y: 140,
+          z: vWorld * i,
+          heading: null,
+          gsKt: 360,
+          vertRateFpm: 0,
+          lifecycle: 1,
+        },
+        horizMetres,
+      );
+    }
+    expect(track.buffer[0]!.headingKnown).toBe(true);
+    expect(Math.abs(shortestHeadingDeltaDeg(track.buffer[0]!.heading - 180))).toBeLessThan(5);
+
+    const s0 = track.buffer[0]!;
+    const s1 = track.buffer[1]!;
+    let maxDev = 0;
+    for (let k = 0; k <= 20; k++) {
+      const u = k / 20;
+      const t = s0.t + (s1.t - s0.t) * u;
+      const pose = evalHermiteInterval(s0, s1, t);
+      if (k === 0) {
+        expect(Math.abs(shortestHeadingDeltaDeg(pose.heading - 180))).toBeLessThan(5);
+      }
+      maxDev = Math.max(maxDev, Math.abs(shortestHeadingDeltaDeg(pose.heading - 180)));
+    }
+    expect(maxDev).toBeLessThan(20);
+  });
+
+  it("Edge 3: blendTrackAndTangentHeading is continuous across the 70° gate", () => {
+    let prev = blendTrackAndTangentHeading(0, 60, 5.0, 0.55, 70);
+    let maxStep = 0;
+    for (let d = 60.1; d <= 80; d += 0.1) {
+      const next = blendTrackAndTangentHeading(0, d, 5.0, 0.55, 70);
+      const step = Math.abs(shortestHeadingDeltaDeg(next - prev));
+      maxStep = Math.max(maxStep, step);
+      prev = next;
+    }
+    expect(maxStep).toBeLessThan(1);
+  });
+
+  it("Edge 4: bank follows filtered rendered yaw, not raw knot track noise", () => {
+    const horizMetres = 50_000;
+    const vWorld = gsKtToWorldSpeed(400, horizMetres);
+    const dt = 1 / 60;
+
+    // Noisy track around constant 90° — wings should stay nearly level.
+    const noisy = createContinuousTrack(
+      { t: 0, x: 0, y: 160, z: 0, heading: 90, gsKt: 400, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 12, seedHistoryS: 8 },
+    );
+    const noise = [8, -6, 12, -10, 5, -9, 7, -11, 4, -8];
+    let nextT = 1;
+    for (let f = 1; f <= 900; f++) {
+      const simT = f * dt;
+      if (simT >= nextT) {
+        const n = noise[Math.floor(nextT) % noise.length]!;
+        ingestContinuousSample(
+          noisy,
+          {
+            t: nextT,
+            x: vWorld * nextT,
+            y: 160,
+            z: 0,
+            heading: 90 + n,
+            gsKt: 400,
+            vertRateFpm: 0,
+            lifecycle: 1,
+          },
+          horizMetres,
+        );
+        nextT += 1;
+      }
+      const pose = stepContinuousTrack(noisy, simT, dt, false, { targetDelayS: 12 });
+      if (f > 300) {
+        expect(Math.abs(pose.roll)).toBeLessThan(1.5);
+      }
+    }
+
+    // Steady 2°/s right turn → positive bank (right wing down).
+    const turning = createContinuousTrack(
+      { t: 0, x: 0, y: 160, z: 0, heading: 0, gsKt: 400, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 12, seedHistoryS: 8 },
+    );
+    const omega = (2 * Math.PI) / 180; // rad/s for 2°/s
+    const turnR = vWorld / omega;
+    nextT = 1;
+    let lastRoll = 0;
+    for (let f = 1; f <= 1200; f++) {
+      const simT = f * dt;
+      if (simT >= nextT) {
+        // Right turn: integrate velocity (sin θ, −cos θ) → x = r(1−cos), z = −r sin.
+        ingestContinuousSample(
+          turning,
+          {
+            t: nextT,
+            x: turnR * (1 - Math.cos(omega * nextT)),
+            y: 160,
+            z: -turnR * Math.sin(omega * nextT),
+            heading: (2 * nextT) % 360,
+            gsKt: 400,
+            vertRateFpm: 0,
+            lifecycle: 1,
+          },
+          horizMetres,
+        );
+        nextT += 1;
+      }
+      const pose = stepContinuousTrack(turning, simT, dt, false, { targetDelayS: 12 });
+      lastRoll = pose.roll;
+    }
+    expect(lastRoll).toBeGreaterThan(0.5);
+  });
+
+  it("Edge 6: unwrapHeadingDeg is O(1) and guards non-finite / huge deltas", () => {
+    expect(unwrapHeadingDeg(0, Number.NaN)).toBe(0);
+    expect(unwrapHeadingDeg(10, Number.POSITIVE_INFINITY)).toBe(10);
+    expect(unwrapHeadingDeg(0, 1e9)).toBeCloseTo(shortestHeadingDeltaDeg(1e9), 5);
+    expect(Math.abs(shortestHeadingDeltaDeg(180))).toBe(180);
+    expect(Math.abs(shortestHeadingDeltaDeg(-180))).toBe(180);
+    expect(shortestHeadingDeltaDeg(Number.NaN)).toBe(0);
+    expect(shortestHeadingDeltaDeg(Number.NEGATIVE_INFINITY)).toBe(0);
+  });
+
+  it("pitchFromPhysical is range-independent (no over-pitch at wide radar spans)", () => {
+    const p50 = pitchFromPhysical(2000, 400);
+    const p150 = pitchFromPhysical(2000, 400);
+    expect(p50).toBeCloseTo(p150, 5);
+    expect(p50).toBeGreaterThan(2);
+    expect(p50).toBeLessThan(16);
+    // Level flight
+    expect(Math.abs(pitchFromPhysical(0, 400))).toBeLessThan(0.1);
   });
 
   it("demo/sim seeded startup has no 27–73 wu/s initial speed jump", () => {

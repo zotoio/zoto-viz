@@ -104,6 +104,48 @@ describe("rtl-sdr-airspace pack", () => {
     expect(slots[0]![4]).toBeGreaterThan(0);
   });
 
+  it("packs −1 heading sentinel when ADS-B track is missing", () => {
+    resetAirspaceTracks();
+    const opts = parseAirspaceOptions({ harmony: "Y", feed: "adsb" });
+    const frame: VizDataFrame = {
+      t: 1,
+      dt: 1,
+      audio: 0.1,
+      packets: [],
+      rf: [],
+      talkers: [],
+      headlines: [],
+      rtlsdr: {
+        mode: "adsb",
+        live: true,
+        simulated: false,
+        receiver: { lat: -33.87, lon: 151.2 },
+        aircraft: [
+          {
+            icao: "7c6db2",
+            callsign: "QFA1",
+            lat: -33.66,
+            lon: 151.12,
+            altFt: 5000,
+            track: null,
+            gsKt: 280,
+            vertRateFpm: 0,
+            rssi: 0.8,
+          },
+        ],
+        spectrum: [],
+      },
+    };
+    ingestRtlFeed(frame, 1, opts);
+    const slots = packAirspaceSlots(frame.rtlsdr, frame, opts, 1, 2);
+    expect(slots[1]![4]).toBe(-1);
+    // Later confident track overwrites the sentinel.
+    frame.rtlsdr!.aircraft[0]!.track = 180;
+    ingestRtlFeed(frame, 1, opts);
+    const slots2 = packAirspaceSlots(frame.rtlsdr, frame, opts, 2, 2);
+    expect(slots2[1]![4]).toBeCloseTo(180 / 360, 5);
+  });
+
   it("normalises Sydney demo aircraft into roughly one scene span", () => {
     resetAirspaceTracks();
     const opts = parseAirspaceOptions({ harmony: "Y", feed: "adsb" });

@@ -296,11 +296,43 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   const director = new AirspaceCameraDirector();
   const tracks = new Map<number, ContinuousTrackState>();
   const trailRings = new Map<number, TrailRing>();
+  // Stable pool slots keyed by aircraft identity (hash) — never by RSSI rank.
+  const hashToPool = new Map<number, number>();
+  const freePoolIdx: number[] = [];
+  for (let i = MAX_AIR - 1; i >= 0; i--) freePoolIdx.push(i);
   const displayOpacity = new Float32Array(MAX_AIR);
   const displayScale = new Float32Array(MAX_AIR);
-  // Per-slot visual orientation (slerp) so a one-frame Hermite/heading glitch cannot snap the mesh 180°.
+  // Per-pool-slot visual orientation (slerp) so RSSI reordering cannot inherit another aircraft's quat.
   const orientQuats = Array.from({ length: MAX_AIR }, () => new THREE.Quaternion());
   const orientReady = new Uint8Array(MAX_AIR);
+
+  function acquirePoolIdx(hash: number): number | null {
+    const existing = hashToPool.get(hash);
+    if (existing !== undefined) return existing;
+    const idx = freePoolIdx.pop();
+    if (idx === undefined) return null;
+    hashToPool.set(hash, idx);
+    orientReady[idx] = 0;
+    displayOpacity[idx] = 0;
+    displayScale[idx] = 0;
+    return idx;
+  }
+
+  function releasePoolIdx(hash: number): void {
+    const idx = hashToPool.get(hash);
+    if (idx === undefined) return;
+    hashToPool.delete(hash);
+    freePoolIdx.push(idx);
+    orientReady[idx] = 0;
+    displayOpacity[idx] = 0;
+    displayScale[idx] = 0;
+    pool.jets[idx]!.visible = false;
+    pool.regionals[idx]!.visible = false;
+  }
+
+  function clearPoolIdentity(): void {
+    for (const hash of [...hashToPool.keys()]) releasePoolIdx(hash);
+  }
 
   let liveFeed: VizRtlSdrFeed | undefined;
   const liveByHash = new Map<number, VizRtlSdrAircraft>();
@@ -374,8 +406,13 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const sEff = s * (0.4 + rs.opacity * 0.6);
       rs.mesh.scale.setScalar(sEff);
 
-      const tAc = activeAircraft[rs.index];
-      if (tAc) tAc.visualScale = s;
+      // `rs.index` is the stable pool slot, not the RSSI-rank position in `activeAircraft`.
+      for (const tAc of activeAircraft) {
+        if (tAc.hash === rs.hash) {
+          tAc.visualScale = s;
+          break;
+        }
+      }
 
       const pts = rs.trail;
       const aBase = activeRibbonCount * ribbonVertsPerAir;
@@ -457,6 +494,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       if (gapS > 2) {
         tracks.clear();
         trailRings.clear();
+        clearPoolIdentity();
         safeDt = Math.min(0.05, safeDt);
       } else if (gapS > 0) {
         safeDt = Math.min(0.2, gapS);
@@ -507,7 +545,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     if ((lastRecvKey && lastRecvKey !== recvKey) || (lastOverlayRangeKey >= 0 && rangeKey !== lastOverlayRangeKey)) {
       tracks.clear();
       trailRings.clear();
-      orientReady.fill(0);
+      clearPoolIdentity();
     }
     lastRecvKey = recvKey;
 
@@ -608,15 +646,21 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         seenHashes.add(trackKey);
 
         const liveAc = liveByHash.get(trackKey);
-        const slotHeadingDeg = read(slot, base + 4) * 360;
-        // Prefer live track; null/undefined must stay missing (never coerce to 0° North).
+        // Slot float 4 packs track/360, or −1 sentinel when track is not confident.
+        const headingPacked = read(slot, base + 4);
+        const slotHeadingKnown = Number.isFinite(headingPacked) && headingPacked >= 0;
+        const slotHeadingDeg = slotHeadingKnown ? headingPacked * 360 : 0;
+        // Prefer live track; null/undefined/sentinel must stay missing (never coerce to 0° North).
         const liveTrack = liveAc?.track;
-        const headingDeg =
-          liveTrack != null && Number.isFinite(liveTrack) ? Number(liveTrack) : slotHeadingDeg;
-        const headingForIngest: number | null =
-          liveAc && (liveTrack == null || !Number.isFinite(liveTrack))
-            ? null
-            : headingDeg;
+        const liveTrackKnown = liveTrack != null && Number.isFinite(liveTrack);
+        const headingDeg = liveTrackKnown ? Number(liveTrack) : slotHeadingDeg;
+        const headingForIngest: number | null = liveAc
+          ? liveTrackKnown
+            ? Number(liveTrack)
+            : null
+          : slotHeadingKnown
+            ? slotHeadingDeg
+            : null;
         const vertFpm = liveAc ? liveAc.vertRateFpm : vertRateFromNorm(read(slot, base + 7));
         const lifecycle = read(slot, base + 9);
         const gsSlot = read(slot, base + 14);
@@ -692,23 +736,33 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       }
     }
 
-    for (const key of tracks.keys()) {
-      if (!seenHashes.has(key)) tracks.delete(key);
+    for (const key of [...tracks.keys()]) {
+      if (!seenHashes.has(key)) {
+        tracks.delete(key);
+        releasePoolIdx(key);
+      }
     }
-    for (const key of trailRings.keys()) {
+    for (const key of [...trailRings.keys()]) {
       if (!seenHashes.has(key)) trailRings.delete(key);
+    }
+    for (const key of [...hashToPool.keys()]) {
+      if (!seenHashes.has(key)) releasePoolIdx(key);
     }
 
     rows.sort((a, b) => b.rssi - a.rssi);
     const nextTracked: TrackedAircraft[] = [];
     const nextRendered: RenderedSlot[] = [];
-    let count = 0;
+    let ringCount = 0;
     let dropI = 0;
+    const usedPools = new Set<number>();
 
     for (const row of rows) {
-      if (count >= MAX_AIR) break;
+      if (ringCount >= MAX_AIR) break;
       const trState = tracks.get(row.hash);
       if (!trState) continue;
+      const poolIdx = acquirePoolIdx(row.hash);
+      if (poolIdx === null) continue;
+      usedPools.add(poolIdx);
 
       // Advance normalised ~30s playout / Hermite tween every animation frame.
       const pose = stepContinuousTrack(trState, simClock, safeDt, reducedMotion, {
@@ -721,11 +775,13 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
 
       const rangeFade = horizRangeOpacity(pose.x, pose.z, WORLD_SPAN);
       const targetOp = row.lifecycle * rangeFade;
-      const prevOp = displayOpacity[count] ?? 0;
+      const prevOp = displayOpacity[poolIdx] ?? 0;
       const nextOp = prevOp > 0.001 ? dampEase(prevOp, targetOp, safeDt, 0.45) : targetOp;
-      displayOpacity[count] = nextOp;
+      displayOpacity[poolIdx] = nextOp;
 
-      const mesh = syncAircraftVisual(pool, count, row.livery, row.airframe);
+      const mesh = syncAircraftVisual(pool, poolIdx, row.livery, row.airframe);
+      mesh.userData.airHash = row.hash;
+      mesh.userData.poolIdx = poolIdx;
       mesh.visible = nextOp > 0.04;
 
       // Exact aviation orientation: local +X nose, +Y up, +Z starboard; world North = -Z, East = +X.
@@ -736,10 +792,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         "YZX",
       );
       quat.setFromEuler(euler);
-      const prevQ = orientQuats[count]!;
-      if (!orientReady[count]) {
+      const prevQ = orientQuats[poolIdx]!;
+      if (!orientReady[poolIdx]) {
         prevQ.copy(quat);
-        orientReady[count] = 1;
+        orientReady[poolIdx] = 1;
       } else if (safeDt > 0) {
         // Cap visual yaw rate (~90°/s) and ease toward the target so spurious 180° heading
         // spikes never appear as an instant nose reverse on the airframe.
@@ -772,8 +828,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       // Distance/time-spaced 32-segment contrail spine anchored strictly behind tail exhaust
       const basis = aircraftBasisFromHeading(pose.heading, pose.pitch);
       const estScale =
-        displayScale[count] && displayScale[count]! > 1
-          ? displayScale[count]!
+        displayScale[poolIdx] && displayScale[poolIdx]! > 1
+          ? displayScale[poolIdx]!
           : distanceAwareAircraftScale(
               Math.hypot(pose.x - lastCamPos[0], worldY - lastCamPos[1], pose.z - lastCamPos[2]),
               row.rssi,
@@ -831,7 +887,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const ringS = 1.05 + row.rssi * 0.55 * pulse;
       scale.set(ringS, 1, ringS);
       m.compose(pos, surfQuat, scale);
-      groundRings.setMatrixAt(count, m);
+      groundRings.setMatrixAt(ringCount, m);
 
       nextTracked.push({
         hash: row.hash,
@@ -846,7 +902,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         visualScale: estScale,
       });
       nextRendered.push({
-        index: count,
+        index: poolIdx,
         hash: row.hash,
         mesh,
         x: pose.x,
@@ -869,23 +925,21 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         trail: tr.points,
       });
 
-      count++;
+      ringCount++;
     }
 
-    for (let i = count; i < MAX_AIR; i++) {
+    for (let i = 0; i < MAX_AIR; i++) {
+      if (usedPools.has(i)) continue;
       pool.jets[i]!.visible = false;
       pool.regionals[i]!.visible = false;
-      displayOpacity[i] = dampEase(displayOpacity[i] ?? 0, 0, safeDt, 0.35);
-      displayScale[i] = 0;
-      orientReady[i] = 0;
     }
 
     activeAircraft = nextTracked;
     renderedSlots = nextRendered;
 
-    groundRings.count = count;
+    groundRings.count = ringCount;
     groundRings.instanceMatrix.needsUpdate = true;
-    dropGeo.setDrawRange(0, count * 2);
+    dropGeo.setDrawRange(0, ringCount * 2);
     dropGeo.attributes.position!.needsUpdate = true;
 
     lastMotionTelemetry = summarizeMotionTelemetry(tracks.values());
