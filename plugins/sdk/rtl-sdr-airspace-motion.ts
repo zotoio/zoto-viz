@@ -163,6 +163,28 @@ export function lerpHeadingDeg(a: number, b: number, t: number): number {
   return a + (bUnwrapped - a) * t;
 }
 
+/**
+ * Softly blend Hermite spline tangent heading into the ADS-B track heading.
+ *
+ * When the cubic overshoots and the instantaneous tangent reverses (~180° from track),
+ * blending would yank the nose around even though position still advances along-track.
+ * Only blend when the shortest-arc delta stays within `maxDeltaDeg`.
+ */
+export function blendTrackAndTangentHeading(
+  interpHdg: number,
+  tangentHdg: number,
+  horizSpeed: number,
+  blendWeight = 0.35,
+  maxDeltaDeg = 70,
+): number {
+  const track = normalizeHeadingDeg(interpHdg);
+  if (!(horizSpeed > 0.25)) return track;
+  const delta = Math.abs(unwrapHeadingDeg(track, tangentHdg) - track);
+  if (!(delta <= maxDeltaDeg)) return track;
+  const w = Math.max(0, Math.min(1, blendWeight));
+  return normalizeHeadingDeg(lerpHeadingDeg(track, tangentHdg, w));
+}
+
 /** Convert groundspeed / airspeed (knots) into world units per second for a given radar span. */
 export function gsKtToWorldSpeed(gsKt: number, horizMetres: number = RS_HORIZ_METRES): number {
   const kt = Math.max(0, Number.isFinite(gsKt) ? gsKt : 0);
@@ -479,9 +501,10 @@ function evalHermiteInterval(
   );
   const interpHdg = normalizeHeadingDeg(s0.heading + (h1Unwrapped - s0.heading) * u);
   const horizSpeed = Math.hypot(vx, vz);
-  const tangentHdg = horizSpeed > 0.12 ? normalizeHeadingDeg((Math.atan2(vx, -vz) * 180) / Math.PI) : interpHdg;
-  // Blend analytical spline tangent heading with unwrapped track heading for crisp nose alignment
-  const heading = normalizeHeadingDeg(lerpHeadingDeg(interpHdg, tangentHdg, horizSpeed > 0.25 ? 0.65 : 0));
+  const tangentHdg =
+    horizSpeed > 0.12 ? normalizeHeadingDeg((Math.atan2(vx, -vz) * 180) / Math.PI) : interpHdg;
+  // Gate tangent blend so Hermite cusps / velocity reversals cannot snap the nose 180°.
+  const heading = blendTrackAndTangentHeading(interpHdg, tangentHdg, horizSpeed);
 
   const lifecycle = s0.lifecycle + (s1.lifecycle - s0.lifecycle) * u;
   return { x, y, z, vx, vy, vz, heading, turnRateDegS, lifecycle };

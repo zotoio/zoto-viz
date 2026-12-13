@@ -290,6 +290,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   const trailRings = new Map<number, TrailRing>();
   const displayOpacity = new Float32Array(MAX_AIR);
   const displayScale = new Float32Array(MAX_AIR);
+  // Per-slot visual orientation (slerp) so a one-frame Hermite/heading glitch cannot snap the mesh 180°.
+  const orientQuats = Array.from({ length: MAX_AIR }, () => new THREE.Quaternion());
+  const orientReady = new Uint8Array(MAX_AIR);
 
   let liveFeed: VizRtlSdrFeed | undefined;
   const liveByHash = new Map<number, VizRtlSdrAircraft>();
@@ -478,6 +481,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     if ((lastRecvKey && lastRecvKey !== recvKey) || (lastOverlayRangeKey >= 0 && rangeKey !== lastOverlayRangeKey)) {
       tracks.clear();
       trailRings.clear();
+      orientReady.fill(0);
     }
     lastRecvKey = recvKey;
 
@@ -684,10 +688,29 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         "YZX",
       );
       quat.setFromEuler(euler);
+      const prevQ = orientQuats[count]!;
+      if (!orientReady[count]) {
+        prevQ.copy(quat);
+        orientReady[count] = 1;
+      } else if (safeDt > 0) {
+        // Cap visual yaw rate (~90°/s) and ease toward the target so spurious 180° heading
+        // spikes never appear as an instant nose reverse on the airframe.
+        const ang = prevQ.angleTo(quat);
+        if (ang > 1e-5) {
+          const maxStep = ((90 * Math.PI) / 180) * safeDt;
+          const rateT = maxStep / ang;
+          const easeT = 1 - Math.exp(-safeDt / 0.16);
+          prevQ.slerp(quat, Math.min(1, easeT, rateT));
+        } else {
+          prevQ.copy(quat);
+        }
+      } else {
+        prevQ.copy(quat);
+      }
       pos.set(pose.x, worldY, pose.z);
       mesh.matrixAutoUpdate = true;
       mesh.position.copy(pos);
-      mesh.quaternion.copy(quat);
+      mesh.quaternion.copy(prevQ);
 
       updateAircraftLighting(
         mesh,
@@ -805,6 +828,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       pool.regionals[i]!.visible = false;
       displayOpacity[i] = dampEase(displayOpacity[i] ?? 0, 0, safeDt, 0.35);
       displayScale[i] = 0;
+      orientReady[i] = 0;
     }
 
     activeAircraft = nextTracked;
