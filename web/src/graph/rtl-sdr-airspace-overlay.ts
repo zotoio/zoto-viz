@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { llToLocal, RS_HORIZ_METRES, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 import { apiFetch } from "../core/http";
+import { createAirspaceRadio } from "./rtl-sdr-airspace-radio";
 
 export type GroundPlace = {
   name: string;
@@ -266,6 +267,17 @@ function ensureOverlayStyles(): void {
 .rs-hud-pill:hover {
   border-color: rgba(168, 224, 255, 0.62);
 }
+.rs-hud-bar {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rs-radio[hidden] { display: none; }
+.rs-radio.playing { color: #69f2c7; border-color: #50c6ac; }
+.rs-radio-panel p { margin: 6px 0 10px; line-height: 1.45; color: #bbd5ec; }
+.rs-radio-panel label { display: flex; align-items: center; gap: 8px; }
+.rs-radio-panel input[type=range] { flex: 1; accent-color: #75d9ef; }
+.rs-radio-panel [role=status]:not(:empty) { display: block; margin-top: 6px; color: #9bdff7; }
 .rs-hud-dot {
   width: 7px;
   height: 7px;
@@ -459,6 +471,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   let acLayerEl: HTMLDivElement | null = null;
   let townLayerEl: HTMLDivElement | null = null;
   let hudWrapEl: HTMLDivElement | null = null;
+  let radio: ReturnType<typeof createAirspaceRadio> | null = null;
   let hudPillEl: HTMLButtonElement | null = null;
   let hudPopEl: HTMLDivElement | null = null;
   let popOpen = false;
@@ -678,6 +691,9 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   function ensureMounted(container: HTMLElement): void {
     if (typeof document === "undefined") return;
     if (hostEl === container && rootEl && container.contains(rootEl)) return;
+    radio?.dispose();
+    lastHudSig = "";
+    popOpen = false;
     if (rootEl) rootEl.remove();
     ensureOverlayStyles();
     hostEl = container;
@@ -713,13 +729,18 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
       if (hudPopEl) hudPopEl.hidden = !popOpen;
     });
 
-    hudWrapEl.append(hudPopEl, hudPillEl);
+    radio = createAirspaceRadio();
+    const bar = document.createElement("div");
+    bar.className = "rs-hud-bar";
+    bar.append(hudPillEl, radio.button);
+    hudWrapEl.append(hudPopEl, radio.panel, bar);
     rootEl.append(svgEl, townLayerEl, acLayerEl, hudWrapEl);
     container.appendChild(rootEl);
   }
 
   function updateHud(hud: AirspaceHudStatus): void {
     if (!hudPillEl) return;
+    radio?.update(hud.mode === "adsb" ? `${hud.source}:${hud.lat.toFixed(3)}:${hud.lon.toFixed(3)}` : "");
     const bufBucket = hud.bufferDelayMs ? Math.round(hud.bufferDelayMs / 100) : 0;
     const sig = `${hud.source}|${hud.live}|${hud.simulated}|${hud.locationName}|${hud.lat.toFixed(3)}|${hud.lon.toFixed(3)}|${hud.aircraftCount}|${hud.cameraPhase}|${hud.followedCallsign ?? ""}|${hud.mode}|${hud.rangeKm}|${bufBucket}`;
     if (sig === lastHudSig) return;
@@ -982,6 +1003,8 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
 
   function dispose(): void {
     disposed = true;
+    radio?.dispose();
+    radio = null;
     placesAbort?.abort();
     placesAbort = null;
     rootEl?.remove();
@@ -1005,6 +1028,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     getPlaces: () => places,
     render,
     setHidden(hidden) {
+      if (hidden) radio?.update("");
       if (rootEl) rootEl.hidden = hidden;
     },
     dispose,
