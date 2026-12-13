@@ -2289,6 +2289,10 @@ def make_app(
         "/api/plugins/{id}/earth-tile/{kind}/{z}/{x}/{y}.png",
         rtlsdr_earth.api_earth_tile_http,
     )
+    app.router.add_get(
+        "/api/plugins/{id}/terrain-tile/{layer}/{z}/{x}/{y}",
+        rtlsdr_earth.api_terrain_tile_http,
+    )
     app.router.add_get("/api/plugins/{id}/weather", rtlsdr_earth.api_weather_http)
     app.router.add_get("/api/plugins/{id}/ground-imagery", rtlsdr_earth.api_ground_imagery_http)
     app.router.add_get("/api/plugins/{id}/places", rtlsdr_places.api_places_http)

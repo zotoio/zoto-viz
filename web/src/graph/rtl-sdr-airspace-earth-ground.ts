@@ -10,18 +10,21 @@ import {
   stitchEarthImageryRing,
   type EarthGroundTextures,
 } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
+import { earthCurvatureDropWorld, RS_HORIZ_METRES, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 import {
-  earthCurvatureDropWorld,
-  RS_HORIZ_METRES,
-  RS_WORLD_SPAN,
-  terrariumHeightM,
-} from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+  capturePlaneBaseXZ,
+  configureSatelliteTexture,
+  detectMaxAnisotropy,
+  displaceTerrainPlane,
+  sampleHeightfieldWorld,
+} from "./rtl-sdr-airspace-terrain";
 
-const INNER_SEG = 96;
-const MID_SEG = 64;
-const OUTER_SEG = 72;
-const TERRAIN_HEIGHT_SCALE = 0.85;
-const MAX_TERRAIN_DISP_M = 1100;
+/** Dense inner DEM mesh (~193² verts) for harbour/coast detail. */
+const INNER_SEG = 192;
+/** Mid DEM+satellite LOD toward the horizon (~129² verts). */
+const MID_SEG = 128;
+/** Outer atmospheric imagery skirt. */
+const OUTER_SEG = 96;
 const BASE_RETRY_BACKOFF_MS = 4_000;
 const MAX_RETRY_BACKOFF_MS = 30_000;
 
@@ -65,36 +68,6 @@ function buildRadialAlphaMap(innerFrac: number, outerFrac: number): THREE.Canvas
   return tex;
 }
 
-/** Displace a horizontal plane onto the shared parabolic Earth curvature shell at a geographic range scale. */
-function applyEarthCurvatureToPlane(
-  geo: THREE.PlaneGeometry,
-  baseXZ: Float32Array,
-  horizScale: number,
-  yOffset = 0,
-  elevFn?: (wx: number, wz: number) => number,
-): void {
-  const pos = geo.attributes.position as THREE.BufferAttribute;
-  for (let i = 0; i < pos.count; i++) {
-    const wx = baseXZ[i * 2]! * horizScale;
-    const wz = baseXZ[i * 2 + 1]! * horizScale;
-    const drop = earthCurvatureDropWorld(wx, wz);
-    const elev = elevFn ? elevFn(wx, wz) : 0;
-    pos.setXYZ(i, wx, drop + elev + yOffset, wz);
-  }
-  pos.needsUpdate = true;
-  geo.computeVertexNormals();
-}
-
-function captureBaseXZ(geo: THREE.PlaneGeometry): Float32Array {
-  const pos = geo.attributes.position as THREE.BufferAttribute;
-  const out = new Float32Array(pos.count * 2);
-  for (let i = 0; i < pos.count; i++) {
-    out[i * 2] = pos.getX(i);
-    out[i * 2 + 1] = pos.getZ(i);
-  }
-  return out;
-}
-
 export type EarthGroundLoader = (
   lat: number,
   lon: number,
@@ -108,6 +81,8 @@ export type EarthGroundOptions = {
   lightLoader?: typeof stitchEarthImageryRing;
   now?: () => number;
   spanM?: number;
+  /** Override GPU anisotropy (tests); default probes `EXT_texture_filter_anisotropic` up to 16×. */
+  anisotropy?: number;
 };
 
 /** VIIRS is a greyscale, partially transparent radiance composite. Use daytime
@@ -115,8 +90,10 @@ export type EarthGroundOptions = {
  * Only pixels with measured light emit; the fine variation is illustrative. */
 export function shadeNightLights(lights: Uint8ClampedArray, ground: Uint8ClampedArray): void {
   for (let i = 0; i < lights.length; i += 4) {
-    const power = lights[i]! * lights[i + 3]! / 65025;
-    const r = ground[i]!, g = ground[i + 1]!, b = ground[i + 2]!;
+    const power = (lights[i]! * lights[i + 3]!) / 65025;
+    const r = ground[i]!,
+      g = ground[i + 1]!,
+      b = ground[i + 2]!;
     const water = b > r + 9 && b > g && r < 80;
     const texture = Math.min(1, (r + g + b) / 420);
     // Stable sub-pixel highlights, baked once per receiver rather than flickering each frame.
@@ -163,6 +140,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   const lightLoader = opts?.lightLoader ?? stitchEarthImageryRing;
   const now = opts?.now ?? (() => Date.now());
   const tilesEnabled = opts?.enabled ?? earthTilesEnabled();
+  const maxAniso = opts?.anisotropy ?? detectMaxAnisotropy(16);
 
   let activeHorizScale = 1.0;
 
@@ -170,15 +148,15 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   group.name = "curved-earth-group";
 
   // Smooth circular radial feather masks — zero visible square borders from any camera angle
-  const innerAlpha = buildRadialAlphaMap(0.76, 0.99);
-  const midAlpha = buildRadialAlphaMap(0.72, 0.99);
+  const innerAlpha = buildRadialAlphaMap(0.78, 0.99);
+  const midAlpha = buildRadialAlphaMap(0.7, 0.99);
   const outerAlpha = buildRadialAlphaMap(0.58, 0.98);
 
-  // Layer 1: Inner high-resolution satellite + Terrarium relief disc (±53 km)
+  // Layer 1: Inner high-resolution satellite + Terrarium relief disc
   const geo = new THREE.PlaneGeometry(spanWorld, spanWorld, INNER_SEG, INNER_SEG);
   geo.rotateX(-Math.PI / 2);
-  const innerBaseXZ = captureBaseXZ(geo);
-  applyEarthCurvatureToPlane(geo, innerBaseXZ, activeHorizScale, 0);
+  const innerBaseXZ = capturePlaneBaseXZ(geo);
+  displaceTerrainPlane(geo, { baseXZ: innerBaseXZ, horizScale: activeHorizScale, yOffset: 0 });
 
   const mat = new THREE.MeshStandardMaterial({
     color: 0x1b2d42,
@@ -191,6 +169,10 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     alphaTest: 0.04,
     depthWrite: true,
     depthTest: true,
+    // Keep the crisp inner disc above the mid LOD without z-fighting at the seam.
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
   });
 
   const mesh = new THREE.Mesh(geo, mat);
@@ -199,11 +181,11 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   mesh.frustumCulled = false;
   mesh.name = "earth-ground";
 
-  // Layer 2: Mid-regional satellite ring (±230 km, zoom ~7–8) smoothly underlying Layer 1's feathered rim
+  // Layer 2: Mid high-res DEM+satellite ring (Blue Mountains / Wollongong / Newcastle scale)
   const midGeo = new THREE.PlaneGeometry(midSpanWorld, midSpanWorld, MID_SEG, MID_SEG);
   midGeo.rotateX(-Math.PI / 2);
-  const midBaseXZ = captureBaseXZ(midGeo);
-  applyEarthCurvatureToPlane(midGeo, midBaseXZ, activeHorizScale, -1.6);
+  const midBaseXZ = capturePlaneBaseXZ(midGeo);
+  displaceTerrainPlane(midGeo, { baseXZ: midBaseXZ, horizScale: activeHorizScale, yOffset: -0.8 });
 
   const midMat = new THREE.MeshStandardMaterial({
     color: 0x192a3f,
@@ -217,17 +199,20 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     // Mid feather must not write depth — near-zero alpha corners were punching the outer skirt.
     depthWrite: false,
     depthTest: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
   });
   const midMesh = new THREE.Mesh(midGeo, midMat);
   midMesh.renderOrder = 1;
   midMesh.frustumCulled = false;
   midMesh.name = "earth-ground-mid";
 
-  // Layer 3: Outer planetary curvature skirt (±950 km, zoom ~4–5) curving cleanly down into atmospheric haze
+  // Layer 3: Outer planetary curvature skirt (imagery + atmospheric haze only)
   const outerGeo = new THREE.PlaneGeometry(outerSpanWorld, outerSpanWorld, OUTER_SEG, OUTER_SEG);
   outerGeo.rotateX(-Math.PI / 2);
-  const outerBaseXZ = captureBaseXZ(outerGeo);
-  applyEarthCurvatureToPlane(outerGeo, outerBaseXZ, activeHorizScale, -4.5);
+  const outerBaseXZ = capturePlaneBaseXZ(outerGeo);
+  displaceTerrainPlane(outerGeo, { baseXZ: outerBaseXZ, horizScale: activeHorizScale, yOffset: -4.5 });
 
   const outerMat = new THREE.MeshStandardMaterial({
     color: 0x16273c,
@@ -248,8 +233,8 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   // Subtle curved planetary atmospheric limb backdrop beneath the outer skirt so no black gap ever appears
   const limbGeo = new THREE.PlaneGeometry(outerSpanWorld * 1.38, outerSpanWorld * 1.38, 48, 48);
   limbGeo.rotateX(-Math.PI / 2);
-  const limbBaseXZ = captureBaseXZ(limbGeo);
-  applyEarthCurvatureToPlane(limbGeo, limbBaseXZ, 1.0, -14);
+  const limbBaseXZ = capturePlaneBaseXZ(limbGeo);
+  displaceTerrainPlane(limbGeo, { baseXZ: limbBaseXZ, horizScale: 1.0, yOffset: -14 });
   const limbMat = new THREE.MeshBasicMaterial({
     color: 0x4c78a8,
     transparent: true,
@@ -263,12 +248,32 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   limbMesh.frustumCulled = false;
   limbMesh.name = "earth-horizon-limb";
 
-  group.add(limbMesh, outerMesh, midMesh, mesh);
+  // Quiet sea-level specular plane so coastal edges stay sharp over dark ocean DEM zeros.
+  const seaGeo = new THREE.CircleGeometry(spanWorld * 0.52, 64);
+  seaGeo.rotateX(-Math.PI / 2);
+  const seaMat = new THREE.MeshStandardMaterial({
+    color: 0x0a2740,
+    metalness: 0.55,
+    roughness: 0.28,
+    transparent: true,
+    opacity: 0.22,
+    depthWrite: false,
+  });
+  const seaMesh = new THREE.Mesh(seaGeo, seaMat);
+  seaMesh.position.y = 0.15;
+  seaMesh.renderOrder = 1.5;
+  seaMesh.frustumCulled = false;
+  seaMesh.name = "earth-sea-sheen";
+
+  group.add(limbMesh, outerMesh, midMesh, seaMesh, mesh);
 
   let textures: EarthGroundTextures | null = null;
   let elevRgba: Uint8ClampedArray | null = null;
   let elevW = 0;
   let elevH = 0;
+  let midElevRgba: Uint8ClampedArray | null = null;
+  let midElevW = 0;
+  let midElevH = 0;
 
   let loadGen = 0;
   let abort: AbortController | null = null;
@@ -287,19 +292,34 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   let lightsRequested = false;
 
   function sampleElevRaw(worldX: number, worldZ: number): number {
-    if (!elevRgba || elevW <= 0 || elevH <= 0) return 0;
-    const activeSpanWorld = spanWorld * activeHorizScale;
-    const half = activeSpanWorld * 0.5;
-    if (half <= 0 || Math.abs(worldX) > half || Math.abs(worldZ) > half) return 0;
-    const u = Math.max(0, Math.min(elevW - 1, Math.floor((worldX / activeSpanWorld + 0.5) * elevW)));
-    const v = Math.max(0, Math.min(elevH - 1, Math.floor((worldZ / activeSpanWorld + 0.5) * elevH)));
-    const idx = (v * elevW + u) * 4;
-    const hM = terrariumHeightM(elevRgba[idx]!, elevRgba[idx + 1]!, elevRgba[idx + 2]!);
-    const clamped = Math.max(0, Math.min(MAX_TERRAIN_DISP_M, hM));
-    // Smoothly taper relief near the inner disc's outer rim so it meets the mid-regional layer cleanly
-    const rFrac = Math.hypot(worldX, worldZ) / half;
-    const rimTaper = rFrac > 0.72 ? Math.max(0, 1 - (rFrac - 0.72) / 0.28) : 1;
-    return clamped * (RS_WORLD_SPAN / RS_HORIZ_METRES) * TERRAIN_HEIGHT_SCALE * rimTaper;
+    const activeInnerSpan = spanWorld * activeHorizScale;
+    const activeMidSpan = midSpanWorld * activeHorizScale;
+    const innerHalf = activeInnerSpan * 0.5;
+    const r = Math.hypot(worldX, worldZ);
+
+    // Prefer crisp inner DEM inside ~92% of the inner disc; blend to mid DEM across the seam.
+    // When mid DEM is present, sample inner untapered so the blend weight is applied once
+    // (avoid a circular depression from double-tapering identical heightfields).
+    if (elevRgba && elevW > 0 && elevH > 0 && r <= innerHalf) {
+      const blending = r > innerHalf * 0.88 && !!midElevRgba;
+      const inner = sampleHeightfieldWorld(
+        elevRgba,
+        elevW,
+        elevH,
+        worldX,
+        worldZ,
+        activeInnerSpan,
+        blending ? 1 : 0.88,
+      );
+      if (!blending) return inner;
+      const mid = sampleHeightfieldWorld(midElevRgba!, midElevW, midElevH, worldX, worldZ, activeMidSpan, 0.78);
+      const t = (r / innerHalf - 0.88) / 0.12;
+      return inner * (1 - t) + mid * t;
+    }
+    if (midElevRgba && midElevW > 0 && midElevH > 0) {
+      return sampleHeightfieldWorld(midElevRgba, midElevW, midElevH, worldX, worldZ, activeMidSpan, 0.78);
+    }
+    return 0;
   }
 
   function sampleSurfaceYAt(worldX: number, worldZ: number): number {
@@ -307,10 +327,25 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   }
 
   function rebuildRangeGeometry(): void {
-    applyEarthCurvatureToPlane(geo, innerBaseXZ, activeHorizScale, 0, sampleElevRaw);
-    applyEarthCurvatureToPlane(midGeo, midBaseXZ, activeHorizScale, -1.6);
-    applyEarthCurvatureToPlane(outerGeo, outerBaseXZ, activeHorizScale, -4.5);
-    applyEarthCurvatureToPlane(limbGeo, limbBaseXZ, Math.max(1.0, activeHorizScale), -14);
+    displaceTerrainPlane(geo, {
+      baseXZ: innerBaseXZ,
+      horizScale: activeHorizScale,
+      yOffset: 0,
+      elevFn: sampleElevRaw,
+    });
+    displaceTerrainPlane(midGeo, {
+      baseXZ: midBaseXZ,
+      horizScale: activeHorizScale,
+      yOffset: -0.8,
+      elevFn: sampleElevRaw,
+    });
+    displaceTerrainPlane(outerGeo, { baseXZ: outerBaseXZ, horizScale: activeHorizScale, yOffset: -4.5 });
+    displaceTerrainPlane(limbGeo, {
+      baseXZ: limbBaseXZ,
+      horizScale: Math.max(1.0, activeHorizScale),
+      yOffset: -14,
+    });
+    seaMesh.scale.setScalar(activeHorizScale);
     surfaceRevision += 1;
   }
 
@@ -322,29 +357,48 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     rebuildRangeGeometry();
   }
 
-  function applyHeights(elev: HTMLCanvasElement): void {
-    elevW = elev.width;
-    elevH = elev.height;
-    elevRgba = null;
-    if (elevW > 0 && elevH > 0) {
-      try {
-        const ctx = elev.getContext("2d");
-        if (ctx) {
-          elevRgba = ctx.getImageData(0, 0, elevW, elevH).data;
-        }
-      } catch {
-        elevRgba = null;
-      }
+  function readElevCanvas(elev: HTMLCanvasElement): { rgba: Uint8ClampedArray | null; w: number; h: number } {
+    const w = elev.width;
+    const h = elev.height;
+    if (w <= 0 || h <= 0) return { rgba: null, w: 0, h: 0 };
+    try {
+      const ctx = elev.getContext("2d");
+      if (!ctx) return { rgba: null, w: 0, h: 0 };
+      return { rgba: ctx.getImageData(0, 0, w, h).data, w, h };
+    } catch {
+      return { rgba: null, w: 0, h: 0 };
     }
-    applyEarthCurvatureToPlane(geo, innerBaseXZ, activeHorizScale, 0, sampleElevRaw);
+  }
+
+  function applyHeights(elev: HTMLCanvasElement, midElev?: HTMLCanvasElement): void {
+    const inner = readElevCanvas(elev);
+    elevRgba = inner.rgba;
+    elevW = inner.w;
+    elevH = inner.h;
+    if (midElev) {
+      const mid = readElevCanvas(midElev);
+      midElevRgba = mid.rgba;
+      midElevW = mid.w;
+      midElevH = mid.h;
+    }
+    displaceTerrainPlane(geo, {
+      baseXZ: innerBaseXZ,
+      horizScale: activeHorizScale,
+      yOffset: 0,
+      elevFn: sampleElevRaw,
+    });
+    displaceTerrainPlane(midGeo, {
+      baseXZ: midBaseXZ,
+      horizScale: activeHorizScale,
+      yOffset: -0.8,
+      elevFn: sampleElevRaw,
+    });
     surfaceRevision += 1;
   }
 
-  function applyImageryTo(targetMat: THREE.MeshStandardMaterial, canvas: HTMLCanvasElement, anisotropy = 8): void {
+  function applyImageryTo(targetMat: THREE.MeshStandardMaterial, canvas: HTMLCanvasElement, anisotropy = maxAniso): void {
     const tex = new THREE.CanvasTexture(canvas);
-    tex.anisotropy = anisotropy;
-    tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
-    tex.colorSpace = THREE.SRGBColorSpace;
+    configureSatelliteTexture(tex, anisotropy);
     if (targetMat.map) targetMat.map.dispose();
     targetMat.map = tex;
     targetMat.needsUpdate = true;
@@ -383,6 +437,8 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     tintSurface(mat, 0);
     tintSurface(midMat, 0.12);
     tintSurface(outerMat, 0.34);
+    seaMat.opacity = solarElevationDeg < -4 ? 0.08 : 0.18 + night * 0.04;
+    seaMat.color.setRGB(0.04 * bright, 0.14 * bright, 0.24 * bright);
 
     if (horizonColor) {
       limbMat.color.copy(horizonColor).lerp(new THREE.Color(0x162b44), 0.35);
@@ -392,10 +448,17 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   }
 
   async function loadLights(
-    target: THREE.MeshStandardMaterial, imagery: HTMLCanvasElement, span: number, signal: AbortSignal,
+    target: THREE.MeshStandardMaterial,
+    imagery: HTMLCanvasElement,
+    span: number,
+    signal: AbortSignal,
   ): Promise<void> {
     const canvas = await lightLoader(loadedLat, loadedLon, span, {
-      kind: "lights", signal, outSize: imagery.width, maxTiles: 16, minZoom: 2,
+      kind: "lights",
+      signal,
+      outSize: imagery.width,
+      maxTiles: 16,
+      minZoom: 2,
     });
     if (disposed || signal.aborted) return;
     const ctx = canvas.getContext("2d");
@@ -405,7 +468,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     shadeNightLights(pixels.data, surface.getImageData(0, 0, canvas.width, canvas.height).data);
     ctx.putImageData(pixels, 0, 0);
     const map = new THREE.CanvasTexture(canvas);
-    map.anisotropy = 4;
+    configureSatelliteTexture(map, Math.min(4, maxAniso));
     target.emissiveMap = map;
     target.needsUpdate = true;
     applyDayNight(lastSolarEl);
@@ -448,9 +511,13 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     elevRgba = null;
     elevW = 0;
     elevH = 0;
+    midElevRgba = null;
+    midElevW = 0;
+    midElevH = 0;
     textures = null;
     loadedKey = null;
-    applyEarthCurvatureToPlane(geo, innerBaseXZ, activeHorizScale, 0);
+    displaceTerrainPlane(geo, { baseXZ: innerBaseXZ, horizScale: activeHorizScale, yOffset: 0 });
+    displaceTerrainPlane(midGeo, { baseXZ: midBaseXZ, horizScale: activeHorizScale, yOffset: -0.8 });
     surfaceRevision += 1;
     mat.needsUpdate = true;
     midMat.needsUpdate = true;
@@ -473,10 +540,10 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
       const stitched = await loader(lat, lon, spanM, { signal: ctrl.signal });
       if (disposed || gen !== loadGen || ctrl.signal.aborted) return;
       textures = stitched;
-      applyImageryTo(mat, stitched.imagery, 8);
-      if (stitched.midImagery) applyImageryTo(midMat, stitched.midImagery, 4);
-      if (stitched.outerImagery) applyImageryTo(outerMat, stitched.outerImagery, 2);
-      applyHeights(stitched.elevation);
+      applyImageryTo(mat, stitched.imagery, maxAniso);
+      if (stitched.midImagery) applyImageryTo(midMat, stitched.midImagery, Math.min(maxAniso, 12));
+      if (stitched.outerImagery) applyImageryTo(outerMat, stitched.outerImagery, Math.min(maxAniso, 8));
+      applyHeights(stitched.elevation, stitched.midElevation);
       loadedKey = key;
       loadedLat = lat;
       loadedLon = lon;
@@ -557,6 +624,8 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     outerMat.dispose();
     limbGeo.dispose();
     limbMat.dispose();
+    seaGeo.dispose();
+    seaMat.dispose();
     innerAlpha?.dispose();
     midAlpha?.dispose();
     outerAlpha?.dispose();

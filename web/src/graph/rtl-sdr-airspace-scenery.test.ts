@@ -30,7 +30,13 @@ function makeFakeEarthTextures(lat: number, lon: number): EarthGroundTextures {
   const elevation = document.createElement("canvas");
   elevation.width = 4;
   elevation.height = 4;
-  return { imagery, elevation, zoom: 10, lat, lon };
+  const midImagery = document.createElement("canvas");
+  midImagery.width = 4;
+  midImagery.height = 4;
+  const midElevation = document.createElement("canvas");
+  midElevation.width = 4;
+  midElevation.height = 4;
+  return { imagery, elevation, midImagery, midElevation, zoom: 11, lat, lon };
 }
 
 describe("rtl-sdr-airspace scenery", () => {
@@ -187,7 +193,8 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     expect(mat.emissiveIntensity).toBeLessThan(night);
     earth.updateReceiver(-33, 151, 25);
     expect(mat.emissiveIntensity).toBe(0);
-    expect(lightLoader).toHaveBeenCalledTimes(1);
+    // Inner + mid DEM rings each request a lights overlay once dusk is confirmed.
+    expect(lightLoader).toHaveBeenCalledTimes(2);
     earth.updateReceiver(51, 0, 25);
     expect(dispose).toHaveBeenCalledOnce();
     expect(mat.emissiveMap).toBeNull();
@@ -457,13 +464,14 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
 
     const earth = createEarthGroundScenery({
       enabled: true,
+      // Keep the historic 106 km span so the synthetic ridge at +20 km stays inside the inner DEM.
+      spanM: 106_000,
       loader: async () => ({
         imagery: imgCanvas,
         elevation: elevCanvas,
         zoom: 10,
         lat: -33.874,
         lon: 151.206,
-        spanM: 106_000,
       }),
     });
 

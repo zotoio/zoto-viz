@@ -7,8 +7,9 @@ hint: >-
 description: >-
   Collector drives readsb (1090 MHz JSON, auto gain, no network ports), live public web ADS-B feeds
   around any searched virtual location, or one-shot rtl_power sweeps (VHF airband, FM, AU ISM, Band III, UHF TV
-  or 900 MHz downlink). Host scenery renders steady-rate 3D aircraft, curved multi-LOD satellite Earth to the
-  horizon, live telemetry callouts, and decluttered town labels on stalks.
+  or 900 MHz downlink). Host scenery renders steady-rate 3D aircraft, high-res multi-LOD satellite imagery
+  draped over real DEM elevation out toward the horizon, live telemetry callouts, and decluttered town labels
+  on stalks.
 capabilities:
   - viz.read
   - viz.write
