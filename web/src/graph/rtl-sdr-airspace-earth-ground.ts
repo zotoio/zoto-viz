@@ -127,6 +127,8 @@ export type EarthGroundScenery = {
   sampleElevationAt(worldX: number, worldZ: number): number;
   /** Full curved Earth surface Y (`earthCurvatureDropWorld + terrainRelief`) at `(worldX, worldZ)`. */
   sampleSurfaceYAt(worldX: number, worldZ: number): number;
+  /** Monotonic counter bumped when elevation data or range geometry changes (for overlay rebuild gates). */
+  surfaceRevision: number;
   dispose(): void;
 };
 
@@ -255,6 +257,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   let retryCount = 0;
   let lastSolarEl = 25;
   let disposed = false;
+  let surfaceRevision = 0;
 
   function sampleElevRaw(worldX: number, worldZ: number): number {
     if (!elevRgba || elevW <= 0 || elevH <= 0) return 0;
@@ -281,6 +284,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     applyEarthCurvatureToPlane(midGeo, midBaseXZ, activeHorizScale, -1.6);
     applyEarthCurvatureToPlane(outerGeo, outerBaseXZ, activeHorizScale, -4.5);
     applyEarthCurvatureToPlane(limbGeo, limbBaseXZ, Math.max(1.0, activeHorizScale), -14);
+    surfaceRevision += 1;
   }
 
   function setRangeKm(rangeKm: number): void {
@@ -306,6 +310,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
       }
     }
     applyEarthCurvatureToPlane(geo, innerBaseXZ, activeHorizScale, 0, sampleElevRaw);
+    surfaceRevision += 1;
   }
 
   function applyImageryTo(targetMat: THREE.MeshStandardMaterial, canvas: HTMLCanvasElement, anisotropy = 8): void {
@@ -450,7 +455,19 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     outerAlpha?.dispose();
   }
 
-  return { mesh, group, applyDayNight, setRangeKm, updateReceiver, sampleElevationAt, sampleSurfaceYAt, dispose };
+  return {
+    mesh,
+    group,
+    applyDayNight,
+    setRangeKm,
+    updateReceiver,
+    sampleElevationAt,
+    sampleSurfaceYAt,
+    get surfaceRevision() {
+      return surfaceRevision;
+    },
+    dispose,
+  };
 }
 
 /**
@@ -458,7 +475,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
  * seamlessly over the curved satellite surface with zero floating or z-fighting.
  */
 export function createRangeOverlays(root: THREE.Group): {
-  updateRange(rangeKm: number, surfaceY?: (x: number, z: number) => number): void;
+  updateRange(rangeKm: number, surfaceY?: (x: number, z: number) => number, surfaceRev?: number): void;
   dispose(): void;
 } {
   const ringMatBase = new THREE.LineBasicMaterial({
@@ -500,10 +517,14 @@ export function createRangeOverlays(root: THREE.Group): {
   root.add(spokes);
 
   let lastRangeKey = -1;
-  function updateRange(rangeKm: number, surfaceY?: (x: number, z: number) => number): void {
+  let lastSurfaceRev = -1;
+  function updateRange(rangeKm: number, surfaceY?: (x: number, z: number) => number, surfaceRev?: number): void {
     const rKey = Math.round(rangeKm);
-    if (rKey === lastRangeKey && !surfaceY) return;
+    const rev = typeof surfaceRev === "number" ? surfaceRev : lastSurfaceRev;
+    // Rebuild only when rangeKm or elevation surface revision changes — never every frame.
+    if (rKey === lastRangeKey && rev === lastSurfaceRev) return;
     lastRangeKey = rKey;
+    lastSurfaceRev = rev;
     const yAt = (x: number, z: number) => (surfaceY ? surfaceY(x, z) : earthCurvatureDropWorld(x, z)) + 2.4;
 
     for (let idx = 0; idx < ringFracs.length; idx++) {

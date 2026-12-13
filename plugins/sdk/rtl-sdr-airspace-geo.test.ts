@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   altFtToSceneMetres,
   altFtToWorldHeight,
+  clampHorizRange,
   earthCurvatureDropWorld,
   earthCurvatureNormal,
+  horizRangeOpacity,
   llToLocal,
   localToLatLon,
   pickEarthZoom,
+  RS_HORIZ_METRES,
 } from "./rtl-sdr-airspace-geo";
 
 describe("rtl-sdr-airspace curved Earth & altitude calibration", () => {
@@ -77,5 +80,22 @@ describe("rtl-sdr-airspace curved Earth & altitude calibration", () => {
     expect(zInner).toBeGreaterThan(zMid);
     expect(zMid).toBeGreaterThanOrEqual(zOuter);
     expect(zOuter).toBeGreaterThanOrEqual(4);
+  });
+
+  it("keeps linear horizontal motion out to 1.12× range with a soft opacity fade (no boundary pile-up)", () => {
+    const span = RS_HORIZ_METRES;
+    // Inside range: identity
+    expect(clampHorizRange(10_000, 0, span)).toEqual([10_000, 0]);
+    // Between 1.0× and 1.12×: still linear (no soft-knee compression)
+    const [xMid] = clampHorizRange(span * 1.06, 0, span);
+    expect(xMid).toBeCloseTo(span * 1.06, 6);
+    // Beyond 1.12×: hard-capped
+    const [xFar] = clampHorizRange(span * 2, 0, span);
+    expect(xFar).toBeCloseTo(span * 1.12, 6);
+
+    expect(horizRangeOpacity(0, 0, span)).toBe(1);
+    expect(horizRangeOpacity(span, 0, span)).toBe(1);
+    expect(horizRangeOpacity(span * 1.06, 0, span)).toBeCloseTo(0.5, 5);
+    expect(horizRangeOpacity(span * 1.12, 0, span)).toBe(0);
   });
 });

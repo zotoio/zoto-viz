@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { llToLocal, RS_HORIZ_METRES, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import { apiFetch } from "../core/http";
 
 export type GroundPlace = {
   name: string;
@@ -465,7 +466,12 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   let lastHudSig = "";
 
   const acPool = new Map<number, HTMLDivElement>();
-  const townPool: HTMLDivElement[] = [];
+  /** Town labels keyed by stable place id (lat/lon) — avoids index-swap flicker when declutter order changes. */
+  const townPool = new Map<string, HTMLDivElement>();
+  /** Sticky last-chosen screen rect per aircraft hash for hysteresis against declutter jitter. */
+  const acStickyRect = new Map<number, Rect2D>();
+  const acFade = new Map<number, number>();
+  const townFade = new Map<string, number>();
 
   let places: GroundPlace[] = [];
   let lastPlacesKey = "";
@@ -473,6 +479,10 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   let disposed = false;
 
   const proj = new THREE.Vector3();
+
+  function placeId(p: GroundPlace): string {
+    return `${p.lat.toFixed(4)},${p.lon.toFixed(4)}`;
+  }
 
   function buildPlacesFromRaw(
     raw: ReadonlyArray<{ name: string; lat: number; lon: number; kind: string; importance: number }>,
@@ -514,6 +524,11 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     if (key === lastPlacesKey) return;
     lastPlacesKey = key;
 
+    // Drop stale town pins from the previous virtual location so labels don't linger.
+    for (const el of townPool.values()) el.remove();
+    townPool.clear();
+    townFade.clear();
+
     // Immediately populate from built-in hub catalog so ground labels appear on frame 1
     places = buildPlacesFromRaw(FALLBACK_HUB_PLACES, lat, lon, rangeKm);
 
@@ -522,9 +537,9 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     const ctrl = new AbortController();
     placesAbort = ctrl;
     const radKm = Math.max(55, Math.min(130, Math.round(rangeKm * 1.4)));
-    void fetch(
+    void apiFetch(
       `/api/plugins/rtl-sdr-airspace/places?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&radiusKm=${radKm}`,
-      { signal: ctrl.signal, credentials: "same-origin" },
+      { signal: ctrl.signal },
     )
       .then((res) => (res.ok ? res.json() : null))
       .then((doc: { places?: Array<{ name: string; lat: number; lon: number; kind: string; importance: number }> } | null) => {
@@ -539,10 +554,9 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   async function applyLocationPatch(patch: Record<string, unknown>): Promise<void> {
     if (!networkEnabled()) return;
     try {
-      await fetch("/api/plugins/rtl-sdr-airspace/location", {
+      await apiFetch("/api/plugins/rtl-sdr-airspace/location", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
         body: JSON.stringify(patch),
       });
     } catch {
@@ -595,9 +609,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
       searchBusy = true;
       goBtn.textContent = "…";
       try {
-        const res = await fetch(`/api/plugins/rtl-sdr-airspace/geocode?q=${encodeURIComponent(q)}`, {
-          credentials: "same-origin",
-        });
+        const res = await apiFetch(`/api/plugins/rtl-sdr-airspace/geocode?q=${encodeURIComponent(q)}`);
         const doc = (await res.json()) as { results?: GeocodeCandidate[] };
         searchResults = Array.isArray(doc.results) ? doc.results : [];
         renderResults();
@@ -798,7 +810,6 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         }
         el.classList.toggle("is-followed", ac.isFollowed);
         el.style.borderLeftColor = ac.hudAccent;
-        el.style.opacity = String(Math.min(1, ac.opacity * 1.1));
 
         const title = ac.callsign || `ICAO-${ac.hash.toString(16).slice(0, 6).toUpperCase()}`;
         const l2 = formatAltitudeLine(ac.altFt, ac.vertRateFpm, ac.gsKt, ac.heading);
@@ -825,13 +836,28 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
           [sx - tagW * 0.5, sy - tagH - 36],
         ];
         let chosen: Rect2D | null = null;
-        for (const [cx, cy] of candidates) {
-          const rx = Math.max(8, Math.min(w - tagW - 8, cx));
-          const ry = Math.max(46, Math.min(h - tagH - 12, cy));
-          const rect = { x: rx, y: ry, w: tagW, h: tagH };
-          if (!occupied.some((o) => rectsOverlap(rect, o, 8))) {
-            chosen = rect;
-            break;
+        // Sticky hysteresis: reuse previous screen offset from the aircraft if still free.
+        const sticky = acStickyRect.get(ac.hash);
+        if (sticky) {
+          const prefer: Rect2D = {
+            x: Math.max(8, Math.min(w - tagW - 8, sx + sticky.x)),
+            y: Math.max(46, Math.min(h - tagH - 12, sy + sticky.y)),
+            w: tagW,
+            h: tagH,
+          };
+          if (!occupied.some((o) => rectsOverlap(prefer, o, 4))) {
+            chosen = prefer;
+          }
+        }
+        if (!chosen) {
+          for (const [cx, cy] of candidates) {
+            const rx = Math.max(8, Math.min(w - tagW - 8, cx));
+            const ry = Math.max(46, Math.min(h - tagH - 12, cy));
+            const rect = { x: rx, y: ry, w: tagW, h: tagH };
+            if (!occupied.some((o) => rectsOverlap(rect, o, 8))) {
+              chosen = rect;
+              break;
+            }
           }
         }
         if (!chosen) {
@@ -840,8 +866,14 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
           const ry = Math.max(46, Math.min(h - tagH - 12, sy + baseDy));
           chosen = { x: rx, y: ry, w: tagW, h: tagH };
         }
+        // Store offset from aircraft screen pos (not absolute) so stickiness tracks motion.
+        acStickyRect.set(ac.hash, { x: chosen.x - sx, y: chosen.y - sy, w: tagW, h: tagH });
         occupied.push(chosen);
+        const prevFade = acFade.get(ac.hash) ?? 0;
+        const nextFade = Math.min(1, prevFade + 0.18);
+        acFade.set(ac.hash, nextFade);
         el.style.display = "";
+        el.style.opacity = String(Math.min(1, ac.opacity * 1.1) * nextFade);
         el.style.transform = `translate3d(${Math.round(chosen.x)}px, ${Math.round(chosen.y)}px, 0)`;
 
         // Crisp SVG leader line + precision reticle from aircraft center to nearest tag edge
@@ -857,13 +889,21 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
 
     for (const [hash, el] of acPool) {
       if (!seenAc.has(hash)) {
-        el.style.display = "none";
+        const fade = Math.max(0, (acFade.get(hash) ?? 0) - 0.22);
+        acFade.set(hash, fade);
+        if (fade <= 0.02) {
+          el.style.display = "none";
+          acStickyRect.delete(hash);
+          acFade.delete(hash);
+        } else {
+          el.style.opacity = fade.toFixed(2);
+        }
       }
     }
 
     // 2. Ground town, suburb, city, airport & landmark labels anchored on 3D stalks
     const visiblePlaceIndices: number[] = [];
-    let usedTownEls = 0;
+    const seenTowns = new Set<string>();
 
     if (params.showGroundLabels && params.hud.mode === "adsb" && places.length > 0) {
       const camPos = params.camera.position;
@@ -897,29 +937,42 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         occupied.push(rect);
         visiblePlaceIndices.push(c.idx);
 
-        let el = townPool[usedTownEls];
+        const id = placeId(c.place);
+        seenTowns.add(id);
+        let el = townPool.get(id);
         if (!el) {
           el = document.createElement("div");
           el.className = "rs-town-tag";
           el.setAttribute("data-airspace-town-label", "1");
           townLayerEl.appendChild(el);
-          townPool.push(el);
+          townPool.set(id, el);
         }
-        usedTownEls++;
         const icon =
           c.place.kind === "airport" ? "✈" : c.place.kind === "city" ? "●" : c.place.kind === "landmark" ? "◆" : "◦";
         el.className = `rs-town-tag kind-${c.place.kind}`;
         const label = `${icon} ${c.place.name}`;
         if (el.textContent !== label) el.textContent = label;
         const distFade = Math.max(0.45, Math.min(1, 1.25 - c.dist / 3600));
-        el.style.opacity = distFade.toFixed(2);
+        const prevFade = townFade.get(id) ?? 0;
+        const nextFade = Math.min(1, prevFade + 0.2);
+        townFade.set(id, nextFade);
+        el.style.opacity = (distFade * nextFade).toFixed(2);
         el.style.display = "";
         el.style.transform = `translate3d(${Math.round(rx)}px, ${Math.round(ry)}px, 0)`;
       }
     }
 
-    for (let i = usedTownEls; i < townPool.length; i++) {
-      townPool[i]!.style.display = "none";
+    for (const [id, el] of townPool) {
+      if (!seenTowns.has(id)) {
+        const fade = Math.max(0, (townFade.get(id) ?? 0) - 0.25);
+        townFade.set(id, fade);
+        if (fade <= 0.02) {
+          el.style.display = "none";
+          townFade.delete(id);
+        } else {
+          el.style.opacity = fade.toFixed(2);
+        }
+      }
     }
 
     svgEl.innerHTML = svgParts.join("");
@@ -940,7 +993,10 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     hudPopEl = null;
     hostEl = null;
     acPool.clear();
-    townPool.length = 0;
+    townPool.clear();
+    acStickyRect.clear();
+    acFade.clear();
+    townFade.clear();
   }
 
   return {

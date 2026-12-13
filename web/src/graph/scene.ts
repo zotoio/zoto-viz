@@ -4405,7 +4405,9 @@ export class NetScene implements HostedView, RenderScalePane {
         this.controls.update();
         this.followUserCameraCoast();
         this.hostMeshLane.tick(dt);
-        this.hostMeshLane.updateScenery((slot, index) => this.backdrop.pluginSlot(slot, index), rawDt);
+        // Keep the shared scenery `dt` clamp (0.05) so aquarium boids / spring graphs stay stable;
+        // airspace scenery advances its own injectable wall clock inside `update()`.
+        this.hostMeshLane.updateScenery((slot, index) => this.backdrop.pluginSlot(slot, index), dt);
         // Fish GLBs and scenery stages own their camera pose (skipping the level-horizon lock).
         if (!this.applyStageMeshCamera(rawDt) && !this.userOwnsCamera()) {
           const t = this.controls.target;

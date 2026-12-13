@@ -311,13 +311,13 @@ export function ingestContinuousSample(
 
   const posDelta = Math.hypot(sample.x - prev.x, sample.z - prev.z, sample.y - prev.y);
   const hdgDelta = Math.abs(unwrapHeadingDeg(prev.heading, sample.heading) - prev.heading);
-  const elapsed = sample.t - prev.t;
+  const arrivalElapsed = sample.t - prev.t;
 
   // Ignore identical repeated frames from the 60 Hz slot buffer while telemetry hasn't updated.
   if (posDelta < 1e-4 && hdgDelta < 0.05) {
     return false;
   }
-  if (elapsed <= 1e-3) {
+  if (arrivalElapsed <= 1e-3) {
     return false;
   }
 
@@ -327,7 +327,21 @@ export function ingestContinuousSample(
     return true;
   }
 
-  const next = buildBufferedSample(sample, horizMetres);
+  // Kinematic knot re-timing: place the new sample at prev.t + d/v (reported airspeed)
+  // so arrival jitter stretches the adaptive playout delay EWMA, not Hermite chord speed.
+  // Stronger drift correction (35% arrival) keeps the media timeline anchored to wall clock
+  // so playoutT = nowT - delay stays inside the buffer under typical ADS-B jitter.
+  const provisionalSpeed = gsKtToWorldSpeed(sample.gsKt, horizMetres);
+  let kinematicDt = arrivalElapsed;
+  if (provisionalSpeed > 0.05 && posDelta > 0.05) {
+    kinematicDt = posDelta / provisionalSpeed;
+  }
+  // Clamp kinematic dt so a GPS glitch can't collapse or explode the media timeline.
+  kinematicDt = Math.max(arrivalElapsed * 0.55, Math.min(arrivalElapsed * 1.65, kinematicDt));
+  const blendedDt = Math.max(0.18, Math.min(12.0, kinematicDt * 0.65 + arrivalElapsed * 0.35));
+  const retimedSample = { ...sample, t: prev.t + blendedDt };
+  const next = buildBufferedSample(retimedSample, horizMetres);
+  const elapsed = Math.max(1e-3, next.t - prev.t);
 
   // If reported gsKt is missing or zero while the aircraft clearly moved, infer speed from chord.
   const chordVx = (next.x - prev.x) / elapsed;
@@ -340,8 +354,9 @@ export function ingestContinuousSample(
     next.vz = uz * chordSpeed;
   }
 
-  // Update inter-arrival interval & RFC 3550-style jitter EWMA.
-  const dtStat = Math.max(0.15, Math.min(15.0, elapsed));
+  // Update inter-arrival interval & RFC 3550-style jitter EWMA from *arrival* spacing
+  // (the playout delay should track packet jitter, not the retimed knot spacing).
+  const dtStat = Math.max(0.15, Math.min(15.0, arrivalElapsed));
   if (tr.intervalCount === 0) {
     tr.ewmaIntervalS = dtStat;
     tr.ewmaJitterS = Math.min(0.35, dtStat * 0.05);

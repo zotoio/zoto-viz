@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -13,7 +14,12 @@ from pathlib import Path
 from typing import Any
 
 WEATHER_CACHE_SEC = 600
-FETCH_TIMEOUT_S = 4.0
+WEATHER_NEG_CACHE_SEC = 45.0
+FETCH_TIMEOUT_S = 3.5
+_MEM_WEATHER: dict[str, tuple[float, dict[str, Any]]] = {}
+_MEM_NEG: dict[str, float] = {}
+_WEATHER_LOCK = threading.Lock()
+_WEATHER_INFLIGHT: set[str] = set()
 
 WMO_DESCRIPTIONS: dict[int, str] = {
     0: "Clear",
@@ -121,18 +127,12 @@ def _parse_open_meteo(doc: dict[str, Any], lat: float, lon: float) -> dict[str, 
     }
 
 
-def fetch_weather(lat: float, lon: float, *, now: float | None = None) -> dict[str, Any]:
-    """Cached Open-Meteo fetch; returns fallback on error or offline."""
-    ts = now if now is not None else time.time()
-    cache = _weather_cache_path(lat, lon)
-    if cache.is_file():
-        try:
-            hit = json.loads(cache.read_text(encoding="utf-8"))
-            if isinstance(hit, dict) and ts - float(hit.get("cachedAt") or 0) < WEATHER_CACHE_SEC:
-                return hit.get("weather") or fallback_weather(lat, lon, ts)
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
-            pass
+def _weather_key(lat: float, lon: float) -> str:
+    return f"{lat:.3f},{lon:.3f}"
 
+
+def _fetch_weather_network(lat: float, lon: float, ts: float) -> dict[str, Any]:
+    """Blocking Open-Meteo fetch used by the background refresher (never call on the event loop)."""
     params = urllib.parse.urlencode(
         {
             "latitude": f"{lat:.5f}",
@@ -156,25 +156,88 @@ def fetch_weather(lat: float, lon: float, *, now: float | None = None) -> dict[s
         }
     )
     url = f"https://api.open-meteo.com/v1/forecast?{params}"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "zoto-viz/rtl-sdr-airspace"})
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
-            raw = resp.read()
-        doc = json.loads(raw.decode("utf-8"))
-        if not isinstance(doc, dict):
-            raise ValueError("invalid json")
-        weather = _parse_open_meteo(doc, lat, lon)
-    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError, TypeError):
-        return fallback_weather(lat, lon, ts)
-
-    try:
-        cache.write_text(
-            json.dumps({"cachedAt": ts, "weather": weather}, indent=0) + "\n",
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
+    req = urllib.request.Request(url, headers={"User-Agent": "zoto-viz/rtl-sdr-airspace"})
+    with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
+        raw = resp.read()
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("invalid json")
+    weather = _parse_open_meteo(doc, lat, lon)
+    weather["ts"] = ts
     return weather
+
+
+def _weather_worker(key: str, lat: float, lon: float) -> None:
+    ts = time.time()
+    try:
+        weather = _fetch_weather_network(lat, lon, ts)
+        with _WEATHER_LOCK:
+            _MEM_WEATHER[key] = (ts, weather)
+            _MEM_NEG.pop(key, None)
+        try:
+            cache = _weather_cache_path(lat, lon)
+            cache.write_text(
+                json.dumps({"cachedAt": ts, "weather": weather}, indent=0) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError, TypeError):
+        with _WEATHER_LOCK:
+            _MEM_NEG[key] = ts
+    finally:
+        with _WEATHER_LOCK:
+            _WEATHER_INFLIGHT.discard(key)
+
+
+def fetch_weather(lat: float, lon: float, *, now: float | None = None) -> dict[str, Any]:
+    """Return cached / fallback weather immediately; refresh Open-Meteo on a background thread.
+
+    Safe to call from the aiohttp event-loop path (`publish_state` → `svc.tick`) — never blocks
+    on the Open-Meteo HTTP round-trip. Uses in-memory + disk cache with negative backoff.
+    """
+    ts = now if now is not None else time.time()
+    key = _weather_key(lat, lon)
+
+    # 1. Fresh in-memory hit
+    with _WEATHER_LOCK:
+        mem = _MEM_WEATHER.get(key)
+        if mem and ts - mem[0] < WEATHER_CACHE_SEC:
+            return dict(mem[1])
+        in_neg = key in _MEM_NEG and (ts - _MEM_NEG[key]) < WEATHER_NEG_CACHE_SEC
+
+    # 2. Disk cache (also seed memory)
+    disk_weather: dict[str, Any] | None = None
+    cache = _weather_cache_path(lat, lon)
+    if cache.is_file():
+        try:
+            hit = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(hit, dict) and ts - float(hit.get("cachedAt") or 0) < WEATHER_CACHE_SEC:
+                w = hit.get("weather")
+                if isinstance(w, dict):
+                    disk_weather = w
+                    with _WEATHER_LOCK:
+                        _MEM_WEATHER[key] = (float(hit.get("cachedAt") or ts), w)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    # 3. Schedule background refresh when stale / missing and not negatively cached
+    with _WEATHER_LOCK:
+        mem = _MEM_WEATHER.get(key)
+        fresh = bool(mem and ts - mem[0] < WEATHER_CACHE_SEC * 0.85)
+        should_spawn = (not fresh) and (not in_neg) and (key not in _WEATHER_INFLIGHT)
+        if should_spawn:
+            _WEATHER_INFLIGHT.add(key)
+    if should_spawn:
+        threading.Thread(target=_weather_worker, args=(key, lat, lon), daemon=True).start()
+
+    if disk_weather is not None:
+        return dict(disk_weather)
+    with _WEATHER_LOCK:
+        mem = _MEM_WEATHER.get(key)
+        if mem:
+            return dict(mem[1])
+    return fallback_weather(lat, lon, ts)
 
 
 def serialise_weather(w: dict[str, Any]) -> dict[str, Any]:

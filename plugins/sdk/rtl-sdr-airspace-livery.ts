@@ -293,7 +293,14 @@ export function trackHash01(icao: string): number {
     h ^= icao.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return (h >>> 0) / 4294967296;
+  // Round-trip through Float32 so host Float32Array slot packing and live-feed
+  // Map lookups always share the same key (double→float32 truncates ~±0.03–0.06 at 1e6 scale).
+  return Math.fround((h >>> 0) / 4294967296);
+}
+
+/** Integer track key used for Maps / trail rings — must wrap both sides in fround. */
+export function trackKeyFromHash01(hash01: number): number {
+  return Math.round(Math.fround(hash01) * 1e6);
 }
 
 export function liveryIdFromSlot(v: number): LiveryId {

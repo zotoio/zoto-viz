@@ -66,22 +66,28 @@ export function altFtToWorldHeight(altFt: number): number {
 }
 
 /**
- * Keep horizontal local metres linear inside 84% of `horizMetres` and softly compress distant
- * live ADS-B hits toward the outer radar ring so tracks stay over high-res terrain.
+ * Keep horizontal local metres linear out to 1.12× `horizMetres` (no boundary pile-up).
+ * Beyond that hard-cap so far traffic still maps onto the outer terrain skirt.
+ * Pair with {@link horizRangeOpacity} to fade aircraft between 1.0× and 1.12×.
  */
 export function clampHorizRange(xM: number, zM: number, horizMetres: number = RS_HORIZ_METRES): [number, number] {
   const x = Number.isFinite(xM) ? xM : 0;
   const z = Number.isFinite(zM) ? zM : 0;
   const span = Math.max(10_000, Number.isFinite(horizMetres) ? horizMetres : RS_HORIZ_METRES);
   const r = Math.hypot(x, z);
-  const knee = span * 0.84;
-  const cap = span * 0.99;
-  if (r <= knee || r < 1e-6) return [x, z];
-  const excess = r - knee;
-  const headroom = cap - knee;
-  const compressed = knee + headroom * (1 - Math.exp(-excess / (headroom * 2.5)));
-  const k = compressed / r;
+  const cap = span * 1.12;
+  if (r <= cap || r < 1e-6) return [x, z];
+  const k = cap / r;
   return [x * k, z * k];
+}
+
+/** Soft opacity fade for aircraft between 1.0× and 1.12× radar range (world units or metres). */
+export function horizRangeOpacity(x: number, z: number, span: number = RS_WORLD_SPAN): number {
+  const s = Math.max(1, Number.isFinite(span) ? span : RS_WORLD_SPAN);
+  const r = Math.hypot(Number.isFinite(x) ? x : 0, Number.isFinite(z) ? z : 0);
+  if (r <= s) return 1;
+  if (r >= s * 1.12) return 0;
+  return Math.max(0, Math.min(1, 1 - (r - s) / (s * 0.12)));
 }
 
 export function llToLocal(

@@ -16,8 +16,10 @@ Colliding ids remint. Neither tool ``git add`` / ``git commit``.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -818,10 +820,10 @@ SET_AIRSPACE_LOCATION_TOOL: dict[str, Any] = {
         "properties": {
             "source": {"type": "string", "enum": ["local", "virtual"]},
             "query": {"type": "string", "description": "Place name or 'lat, lon' to resolve and activate"},
-            "lat": {"type": "number", "minimum": -90, "maximum": 90},
+            "lat": {"type": "number", "minimum": -85, "maximum": 85},
             "lon": {"type": "number", "minimum": -180, "maximum": 180},
             "name": {"type": "string", "description": "Display name for the virtual location"},
-            "rangeNm": {"type": "number", "minimum": 10, "maximum": 120},
+            "rangeNm": {"type": "number", "minimum": 10, "maximum": 150},
             "activate": {"type": "boolean", "default": False, "description": "Also switch the open view to plugin:rtl-sdr-airspace"},
         },
     },
@@ -872,7 +874,7 @@ SET_AIRSPACE_CONTROLS_TOOL: dict[str, Any] = {
             "activate": {"type": "boolean", "default": False, "description": "Switch the active monitor view to plugin:rtl-sdr-airspace"},
             "source": {"type": "string", "enum": ["local", "virtual"]},
             "query": {"type": "string", "description": "Optional place search query to move virtual ADS-B location"},
-            "lat": {"type": "number", "minimum": -90, "maximum": 90},
+            "lat": {"type": "number", "minimum": -85, "maximum": 85},
             "lon": {"type": "number", "minimum": -180, "maximum": 180},
             "name": {"type": "string"},
         },
@@ -1444,9 +1446,15 @@ def _apply_airspace_location(args: dict[str, Any]) -> dict[str, Any]:
     if source is not None:
         patch_loc["source"] = str(source)
     if isinstance(lat, (int, float)):
-        patch_loc["lat"] = float(lat)
+        lat_f = float(lat)
+        if not math.isfinite(lat_f) or not (-85.0 <= lat_f <= 85.0):
+            raise ValueError("lat must be a finite number between -85 and 85")
+        patch_loc["lat"] = lat_f
     if isinstance(lon, (int, float)):
-        patch_loc["lon"] = float(lon)
+        lon_f = float(lon)
+        if not math.isfinite(lon_f) or not (-180.0 <= lon_f <= 180.0):
+            raise ValueError("lon must be a finite number between -180 and 180")
+        patch_loc["lon"] = lon_f
     if isinstance(name, str) and name.strip():
         patch_loc["name"] = name.strip()
     if isinstance(range_nm, (int, float)):
@@ -1793,12 +1801,31 @@ def call_tool(name: str, arguments: dict[str, Any] | None, app: web.Application 
                 if not h_val:
                     raise ValueError(f"unsupported harmony {h_raw!r}; expected X, V, Y, T, or L")
                 knobs["harmony"] = h_val
-            for k in (
-                "focusAircraft", "showGroundLabels", "showAircraftLabels",
-                "weatherOverride", "rangeKm", "reducedMotion",
-            ):
+            if "rangeKm" in args:
+                try:
+                    rk = float(args["rangeKm"])
+                except (TypeError, ValueError) as e:
+                    raise ValueError("rangeKm must be a finite number between 25 and 150") from e
+                if not math.isfinite(rk) or rk < 25 or rk > 150:
+                    raise ValueError("rangeKm must be a finite number between 25 and 150")
+                knobs["rangeKm"] = _coerce_knob_value(rk)
+            if "weatherOverride" in args:
+                wo = str(args["weatherOverride"] or "").strip().lower()
+                if wo not in {"live", "clear-day", "sunset", "overcast", "storm", "night"}:
+                    raise ValueError(
+                        "weatherOverride must be one of live, clear-day, sunset, overcast, storm, night"
+                    )
+                knobs["weatherOverride"] = wo
+            for k in ("showGroundLabels", "showAircraftLabels", "reducedMotion"):
                 if k in args:
+                    if not isinstance(args[k], bool):
+                        raise ValueError(f"{k} must be a boolean")
                     knobs[k] = _coerce_knob_value(args[k])
+            if "focusAircraft" in args:
+                focus = str(args["focusAircraft"] or "").strip().upper()
+                if len(focus) > 16:
+                    raise ValueError("focusAircraft must be at most 16 characters")
+                knobs["focusAircraft"] = focus
             if "focusAircraft" in args and "cameraMode" not in args:
                 if str(args["focusAircraft"] or "").strip():
                     knobs["cameraMode"] = "follow"
@@ -2076,12 +2103,38 @@ async def api_mcp(req: web.Request) -> web.StreamResponse:
     except Exception:
         return web.json_response(_err(None, -32700, "parse error"), status=400)
     app_obj = app if isinstance(app, web.Application) else None
+
+    def _rpc_needs_thread(msg: dict[str, Any]) -> bool:
+        """Nominatim geocode can block ~5s — run those tool calls off the event loop."""
+        if msg.get("method") != "tools/call":
+            return False
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        name = str(params.get("name") or "")
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        if name == "search_airspace_places":
+            return True
+        if name == "set_airspace_location" and (args.get("query") or not (args.get("lat") is not None and args.get("lon") is not None)):
+            return True
+        if name == "set_airspace_controls" and args.get("query"):
+            return True
+        return False
+
     if isinstance(body, list):
-        out = [handle_rpc(m, app=app_obj) for m in body if isinstance(m, dict)]
+        out: list[dict[str, Any] | None] = []
+        for m in body:
+            if not isinstance(m, dict):
+                continue
+            if _rpc_needs_thread(m):
+                out.append(await asyncio.to_thread(handle_rpc, m, app_obj))
+            else:
+                out.append(handle_rpc(m, app=app_obj))
         return web.json_response([x for x in out if x is not None])
     if not isinstance(body, dict):
         return web.json_response(_err(None, -32600, "object required"), status=400)
-    result = handle_rpc(body, app=app_obj)
+    if _rpc_needs_thread(body):
+        result = await asyncio.to_thread(handle_rpc, body, app_obj)
+    else:
+        result = handle_rpc(body, app=app_obj)
     if result is None:
         return web.Response(status=204)
     return web.json_response(result)

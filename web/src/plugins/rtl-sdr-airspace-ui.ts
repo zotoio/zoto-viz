@@ -1,3 +1,5 @@
+import { apiFetch } from "../core/http";
+
 type LocationPreset = {
   name: string;
   lat: number;
@@ -140,15 +142,16 @@ export function mountRtlSdrLocationSection(host: HTMLElement): void {
     }
     statusLine.textContent = "Updating location…";
     try {
-      const res = await fetch(`${API_BASE}/location`, {
+      const res = await apiFetch(`${API_BASE}/location`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
         body: JSON.stringify(patch),
       });
       if (res.ok) {
         const doc = (await res.json()) as LocationDoc;
         paintState(doc);
+      } else {
+        statusLine.textContent = `Location update failed (${res.status}).`;
       }
     } catch {
       statusLine.textContent = "Location update failed (offline).";
@@ -162,9 +165,7 @@ export function mountRtlSdrLocationSection(host: HTMLElement): void {
     searchBtn.disabled = true;
     searchBtn.textContent = "…";
     try {
-      const res = await fetch(`${API_BASE}/geocode?q=${encodeURIComponent(q)}`, {
-        credentials: "same-origin",
-      });
+      const res = await apiFetch(`${API_BASE}/geocode?q=${encodeURIComponent(q)}`);
       const doc = (await res.json()) as { results?: GeocodeResult[] };
       const rows = Array.isArray(doc.results) ? doc.results : [];
       suggestions.replaceChildren();
@@ -239,7 +240,7 @@ export function mountRtlSdrLocationSection(host: HTMLElement): void {
 
   paintState(currentDoc);
   if (canCallApi()) {
-    void fetch(`${API_BASE}/location`, { credentials: "same-origin" })
+    void apiFetch(`${API_BASE}/location`)
       .then((res) => (res.ok ? res.json() : null))
       .then((doc: LocationDoc | null) => {
         if (doc) paintState(doc);

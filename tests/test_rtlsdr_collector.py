@@ -322,6 +322,23 @@ def test_virtual_location_config_and_geocoding_isolated(tmp_path: Path, monkeypa
     assert updated["name"] == "London Heathrow"
     assert (tmp_path / "cfg" / "rtl-sdr-airspace-location.json").is_file()
 
+    # Non-finite rangeNm is rejected (NaN would otherwise clamp oddly via min/max)
+    import math as _math
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="finite"):
+        rtlsdr_location.write_location_config({"rangeNm": float("nan")})
+    with _pytest.raises(ValueError, match="finite"):
+        rtlsdr_location.write_location_config({"rangeNm": float("inf")})
+    assert _math.isfinite(rtlsdr_location.read_location_config()["rangeNm"])
+
+    # Atomic write leaves no .tmp sibling and never half-written JSON
+    cfg_path = tmp_path / "cfg" / "rtl-sdr-airspace-location.json"
+    assert cfg_path.is_file()
+    assert not cfg_path.with_suffix(cfg_path.suffix + ".tmp").exists()
+    raw = cfg_path.read_text(encoding="utf-8")
+    assert json.loads(raw)["name"] == "London Heathrow"
+
 
 def test_virtual_adsb_parsing_and_graceful_fallback(core, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from service import paths, rtlsdr_earth, rtlsdr_location

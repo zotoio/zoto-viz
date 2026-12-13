@@ -21,7 +21,14 @@ TERRARIUM = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}
 TILE_TIMEOUT_S = 12.0
 
 
+_WEATHER_MOD = None
+
+
 def _load_weather_module():
+    """Memoized load of the plugin weather module (avoid re-exec on every tile/cache path)."""
+    global _WEATHER_MOD
+    if _WEATHER_MOD is not None:
+        return _WEATHER_MOD
     import importlib.util
     import sys
     from pathlib import Path
@@ -34,6 +41,7 @@ def _load_weather_module():
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
+    _WEATHER_MOD = mod
     return mod
 
 

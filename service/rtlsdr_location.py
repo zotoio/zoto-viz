@@ -42,7 +42,13 @@ OPENSKY_URL = "https://opensky-network.org/api/states/all?lamin={lamin:.4f}&lomi
 GEOCODE_CACHE_TTL_S = 14 * 86400
 VIRTUAL_POLL_MIN_S = 3.5
 VIRTUAL_STALE_S = 25.0
-WEB_TIMEOUT_S = 4.0
+WEB_TIMEOUT_S = 3.5
+OPENSKY_TIMEOUT_S = 3.0
+PROVIDER_BACKOFF_S = {
+    "adsb.lol": 8.0,
+    "airplanes.live": 20.0,
+    "opensky": 30.0,
+}
 
 PRESET_LOCATIONS: tuple[dict[str, Any], ...] = (
     {"id": "sydney", "name": "Sydney", "displayName": "Sydney, Australia", "lat": -33.874, "lon": 151.206, "country": "Australia"},
@@ -133,11 +139,17 @@ def write_location_config(patch: dict[str, Any]) -> dict[str, Any]:
             cur["name"] = nm[:80]
     if "rangeNm" in patch and patch["rangeNm"] is not None:
         rnm = float(patch["rangeNm"])
+        if not math.isfinite(rnm):
+            raise ValueError("rangeNm must be a finite number")
         cur["rangeNm"] = round(max(10.0, min(150.0, rnm)), 1)
 
     p = location_config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+    # Atomic replace so concurrent readers never observe a half-written JSON (which
+    # briefly snaps the airspace origin back to the Sydney defaults).
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
     invalidate_virtual_adsb_cache()
     return cur
 
@@ -204,15 +216,27 @@ def geocode_place(query: str, *, allow_network: bool = True, limit: int = 6) -> 
     except (OSError, json.JSONDecodeError):
         pass
 
+    # Cache a fixed result count, then slice by the caller's limit so concurrent
+    # geocodes with different limits still share one Nominatim round-trip.
+    cache_limit = max(12, min(24, int(limit) if limit else 6))
     net_results: list[dict[str, Any]] = []
     if allow_network and not os.environ.get("ZOTO_VIZ_RTLSDR_NO_NET"):
         global _LAST_NOMINATIM_TS
+        # Rate-limit outside the lock so concurrent waiters don't stack sleeps while holding it.
         with _NOMINATIM_LOCK:
             wait = 1.0 - (time.monotonic() - _LAST_NOMINATIM_TS)
-            if 0 < wait <= 1.0:
-                time.sleep(wait)
+        if 0 < wait <= 1.0:
+            time.sleep(wait)
+        with _NOMINATIM_LOCK:
+            # Re-check after sleep: another waiter may have just issued a request.
+            wait2 = 1.0 - (time.monotonic() - _LAST_NOMINATIM_TS)
+            if wait2 > 0:
+                # Drop through to cache/presets rather than stacking another sleep under load.
+                return _combine_geo(presets, [], limit)
             _LAST_NOMINATIM_TS = time.monotonic()
-        params = urllib.parse.urlencode({"format": "jsonv2", "limit": str(limit), "q": q, "addressdetails": "1"})
+        params = urllib.parse.urlencode(
+            {"format": "jsonv2", "limit": str(cache_limit), "q": q, "addressdetails": "1"}
+        )
         req = urllib.request.Request(
             f"{NOMINATIM_URL}?{params}",
             headers={"User-Agent": USER_AGENT, "Accept-Language": "en"},
@@ -243,6 +267,9 @@ def geocode_place(query: str, *, allow_network: bool = True, limit: int = 6) -> 
                         }
                     )
         except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+            # Negative-cache empty results briefly so a Nominatim outage does not
+            # hammer the event-loop thread pool on every MCP / HUD search.
+            _MEM_GEO_CACHE[norm_q] = (now, [])
             net_results = []
 
         if net_results:
@@ -384,10 +411,28 @@ def _parse_opensky(doc: dict[str, Any], *, max_aircraft: int = 24) -> list[dict[
     return out[:max_aircraft]
 
 
+_PROVIDER_FAIL_UNTIL: dict[str, float] = {}
+_PROVIDER_FAIL_LOCK = threading.Lock()
+
+
+def _provider_available(name: str) -> bool:
+    with _PROVIDER_FAIL_LOCK:
+        until = _PROVIDER_FAIL_UNTIL.get(name, 0.0)
+        return time.monotonic() >= until
+
+
+def _mark_provider_failed(name: str) -> None:
+    backoff = PROVIDER_BACKOFF_S.get(name, 15.0)
+    with _PROVIDER_FAIL_LOCK:
+        _PROVIDER_FAIL_UNTIL[name] = time.monotonic() + backoff
+
+
 def _http_get_json(url: str, timeout: float = WEB_TIMEOUT_S) -> dict[str, Any] | None:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) and int(getattr(resp, "status", 200)) >= 400:
+                return None
             doc = json.loads(resp.read().decode("utf-8"))
         return doc if isinstance(doc, dict) else None
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
@@ -401,33 +446,42 @@ def fetch_virtual_adsb_sync(lat: float, lon: float, range_nm: float = DEFAULT_RA
     nm = int(max(10, min(150, round(range_nm))))
 
     # 1. Primary: adsb.lol v2
-    doc = _http_get_json(ADSB_LOL_URL.format(lat=lat, lon=lon, nm=nm))
-    if doc:
-        ac = _parse_adsbx_v2(doc)
-        if ac:
-            return ac, "adsb.lol"
+    if _provider_available("adsb.lol"):
+        doc = _http_get_json(ADSB_LOL_URL.format(lat=lat, lon=lon, nm=nm), timeout=WEB_TIMEOUT_S)
+        if doc:
+            ac = _parse_adsbx_v2(doc)
+            if ac:
+                return ac, "adsb.lol"
+        else:
+            _mark_provider_failed("adsb.lol")
 
-    # 2. Secondary: airplanes.live v2
-    doc = _http_get_json(AIRPLANES_LIVE_URL.format(lat=lat, lon=lon, nm=nm))
-    if doc:
-        ac = _parse_adsbx_v2(doc)
-        if ac:
-            return ac, "airplanes.live"
+    # 2. Secondary: airplanes.live v2 (often 403s — backoff aggressively)
+    if _provider_available("airplanes.live"):
+        doc = _http_get_json(AIRPLANES_LIVE_URL.format(lat=lat, lon=lon, nm=nm), timeout=WEB_TIMEOUT_S)
+        if doc:
+            ac = _parse_adsbx_v2(doc)
+            if ac:
+                return ac, "airplanes.live"
+        else:
+            _mark_provider_failed("airplanes.live")
 
-    # 3. Tertiary: OpenSky Network bounding box
-    deg_lat = (nm * 1.852) / 111.32
-    deg_lon = deg_lat / max(0.2, math.cos(math.radians(lat)))
-    url = OPENSKY_URL.format(
-        lamin=max(-85.0, lat - deg_lat),
-        lomin=max(-180.0, lon - deg_lon),
-        lamax=min(85.0, lat + deg_lat),
-        lomax=min(180.0, lon + deg_lon),
-    )
-    doc = _http_get_json(url)
-    if doc:
-        ac = _parse_opensky(doc)
-        if ac:
-            return ac, "opensky"
+    # 3. Tertiary: OpenSky Network bounding box (tight timeout — can hang for 12s+)
+    if _provider_available("opensky"):
+        deg_lat = (nm * 1.852) / 111.32
+        deg_lon = deg_lat / max(0.2, math.cos(math.radians(lat)))
+        url = OPENSKY_URL.format(
+            lamin=max(-85.0, lat - deg_lat),
+            lomin=max(-180.0, lon - deg_lon),
+            lamax=min(85.0, lat + deg_lat),
+            lomax=min(180.0, lon + deg_lon),
+        )
+        doc = _http_get_json(url, timeout=OPENSKY_TIMEOUT_S)
+        if doc:
+            ac = _parse_opensky(doc)
+            if ac:
+                return ac, "opensky"
+        else:
+            _mark_provider_failed("opensky")
 
     return [], "unavailable"
 

@@ -242,7 +242,9 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     const summary = summarizeMotionTelemetry([track]);
     expect(summary.trackedCount).toBe(1);
     expect(summary.avgDelayMs).toBeGreaterThan(500);
-    expect(summary.avgIntervalMs).toBeGreaterThan(900);
+    // Arrival EWMA stays near the 1 Hz ingest cadence (chord vs arc can pull media knots slightly).
+    expect(summary.avgIntervalMs).toBeGreaterThan(700);
+    expect(summary.avgIntervalMs).toBeLessThan(1400);
   });
 
   it("snaps cleanly on large teleport jumps without flying backwards across the map", () => {
@@ -257,5 +259,54 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     );
     const pose = stepContinuousTrack(track, 1.016, 1 / 60, false);
     expect(Math.hypot(pose.x - 500, pose.z - 500)).toBeLessThan(10);
+  });
+
+  it("retimes jittered arrivals kinematically so cruise speed tracks reported airspeed", () => {
+    // True fixes every 1.0s at constant airspeed, but delivery timestamps jitter ±0.4s.
+    // Without kinematic re-timing, chord speed would stretch/compress with arrival jitter.
+    const horizMetres = 50_000;
+    const gsKt = 400;
+    const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 180, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+    );
+
+    const jitter = [0, 0.35, -0.25, 0.4, -0.15, 0.3, -0.35, 0.2, -0.1, 0.25];
+    for (let i = 1; i < jitter.length; i++) {
+      const trueT = i * 1.0;
+      const arrivalT = trueT + jitter[i]!;
+      ingestContinuousSample(
+        track,
+        {
+          t: arrivalT,
+          x: vWorld * trueT,
+          y: 180,
+          z: 0,
+          heading: 90,
+          gsKt,
+          vertRateFpm: 0,
+          lifecycle: 1,
+        },
+        horizMetres,
+      );
+    }
+
+    const dt = 1 / 60;
+    const speeds: number[] = [];
+    let prevX = track.x;
+    for (let f = 1; f <= 600; f++) {
+      const simT = f * dt;
+      const pose = stepContinuousTrack(track, simT, dt, false);
+      if (f >= 180 && pose.playoutMode === "interpolating") {
+        speeds.push(Math.abs(pose.x - prevX) / dt);
+      }
+      prevX = pose.x;
+    }
+    expect(speeds.length).toBeGreaterThan(60);
+    const mean = speeds.reduce((s, v) => s + v, 0) / speeds.length;
+    // Kinematic re-timing absorbs ±0.4s arrival jitter; allow a modest band around true airspeed.
+    expect(mean).toBeGreaterThan(vWorld * 0.82);
+    expect(mean).toBeLessThan(vWorld * 1.18);
   });
 });

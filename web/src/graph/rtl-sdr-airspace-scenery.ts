@@ -11,6 +11,7 @@ import {
 import {
   altFtToWorldHeight,
   earthCurvatureNormal,
+  horizRangeOpacity,
   localToLatLon,
   RS_HORIZ_METRES,
   RS_WORLD_SPAN,
@@ -19,6 +20,7 @@ import {
   getLiverySpec,
   liveryIdFromSlot,
   trackHash01,
+  trackKeyFromHash01,
   vertRateFromNorm,
 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
 import {
@@ -310,7 +312,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   let lastFollowedHash: number | null = null;
   let lastRecvKey = "";
   let simClock = 0;
+  let lastWallMs = 0;
   let lastMotionTelemetry: MotionTelemetrySummary = summarizeMotionTelemetry([]);
+  let lastOverlayRangeKey = -1;
+  let lastOverlaySurfaceRev = -1;
 
   const m = new THREE.Matrix4();
   const pos = new THREE.Vector3();
@@ -331,7 +336,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     liveByHash.clear();
     if (!feed?.aircraft) return;
     for (const ac of feed.aircraft) {
-      liveByHash.set(Math.round(trackHash01(ac.icao) * 1e6), ac);
+      liveByHash.set(trackKeyFromHash01(trackHash01(ac.icao)), ac);
     }
   }
 
@@ -422,7 +427,24 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   }
 
   function update(read: SlotReader, dt: number): void {
-    const safeDt = Math.max(0, Math.min(0.2, Number.isFinite(dt) ? dt : 1 / 60));
+    // Injectable wall clock: absorb hidden-tab resume gaps without rubber-banding tracks,
+    // while scene.ts keeps the shared scenery `dt` clamp for other plugins (aquarium etc.).
+    const wallMs =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+    let safeDt = Math.max(0, Math.min(0.2, Number.isFinite(dt) ? dt : 1 / 60));
+    if (lastWallMs > 0) {
+      const gapS = (wallMs - lastWallMs) / 1000;
+      if (gapS > 2) {
+        tracks.clear();
+        trailRings.clear();
+        safeDt = Math.min(0.05, safeDt);
+      } else if (gapS > 0) {
+        safeDt = Math.min(0.2, gapS);
+      }
+    }
+    lastWallMs = wallMs;
     simClock += safeDt;
 
     const mode = read(SLOT_META, 0) >= 0.5 ? 1 : 0;
@@ -454,7 +476,14 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     weatherSky.update(wx, safeDt, reducedMotion, simClock);
     lastSkyBright = weatherSky.skyBrightness();
     earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, wx.solarElevationDeg, weatherSky.horizonColor(), wx.rangeKm);
-    overlays.updateRange(wx.rangeKm, earthGround.sampleSurfaceYAt);
+    const rangeKey = Math.round(wx.rangeKm);
+    const surfaceRev = earthGround.surfaceRevision;
+    if (rangeKey !== lastOverlayRangeKey || surfaceRev !== lastOverlaySurfaceRev) {
+      // Rebuild rings/spokes only when rangeKm or elevation surface actually changes.
+      overlays.updateRange(wx.rangeKm, earthGround.sampleSurfaceYAt, surfaceRev);
+      lastOverlayRangeKey = rangeKey;
+      lastOverlaySurfaceRev = surfaceRev;
+    }
     airspaceOverlay.syncPlaces(wx.receiverLat, wx.receiverLon, wx.rangeKm);
 
     const isSpec = mode === 1;
@@ -538,7 +567,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         if (Math.abs(x) + Math.abs(z) < 2 && rssi < 0.02) continue;
 
         const hash = read(slot, base + 8);
-        const trackKey = Math.round(hash * 1e6);
+        const trackKey = trackKeyFromHash01(hash);
         seenHashes.add(trackKey);
 
         const liveAc = liveByHash.get(trackKey);
@@ -630,8 +659,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const surfaceY = earthGround.sampleSurfaceYAt(pose.x, pose.z);
       const worldY = surfaceY + Math.max(8, pose.y);
 
+      const rangeFade = horizRangeOpacity(pose.x, pose.z, WORLD_SPAN);
+      const targetOp = row.lifecycle * rangeFade;
       const prevOp = displayOpacity[count] ?? 0;
-      const nextOp = prevOp > 0.001 ? dampEase(prevOp, row.lifecycle, safeDt, 0.45) : row.lifecycle;
+      const nextOp = prevOp > 0.001 ? dampEase(prevOp, targetOp, safeDt, 0.45) : targetOp;
       displayOpacity[count] = nextOp;
 
       const mesh = syncAircraftVisual(pool, count, row.livery, row.airframe);
@@ -787,7 +818,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     const reducedMotion = ctx.read(SLOT_META, 3) >= 0.5;
     const yaw = ctx.read(SLOT_META, 6);
     const cameraMode = decodeCameraMode(ctx.read(SLOT_META, RS_META_CAMERA_MODE));
-    const focusHash = lastFocusHash > 0 ? Math.round(lastFocusHash * 1e6) : null;
+    const focusHash = lastFocusHash > 0 ? trackKeyFromHash01(lastFocusHash) : null;
 
     const out = director.step({
       dt: ctx.dt,

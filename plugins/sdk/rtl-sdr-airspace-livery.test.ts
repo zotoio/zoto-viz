@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { AirframeClass, LiveryId, mapCallsignToLivery, trackHash01 } from "./rtl-sdr-airspace-livery";
+import {
+  AirframeClass,
+  LiveryId,
+  mapCallsignToLivery,
+  trackHash01,
+  trackKeyFromHash01,
+} from "./rtl-sdr-airspace-livery";
 
 describe("rtl-sdr-airspace livery mapping", () => {
   it.each([
@@ -30,5 +36,21 @@ describe("rtl-sdr-airspace livery mapping", () => {
     expect(a).toBe(b);
     expect(a).toBeGreaterThanOrEqual(0);
     expect(a).toBeLessThanOrEqual(1);
+  });
+
+  it("Float32-rounded track keys match across double and slot packing", () => {
+    // Regression: without Math.fround, ~3–6% of ICAOs miss live metadata after Float32Array packing.
+    const icaos = [
+      "7c6db2", "a1b2c3", "40093b", "c0172e", "8963a8", "ab1234", "dead01", "beef42",
+      "012345", "ffffff", "000001", "7cf7c0", "3c6444", "4ca1a1", "e48c0d", "88044a",
+    ];
+    for (const icao of icaos) {
+      const h = trackHash01(icao);
+      expect(h).toBe(Math.fround(h));
+      const fromDouble = trackKeyFromHash01(h);
+      // Simulate Float32Array slot pack → host read (value already Float32)
+      const packed = new Float32Array([h])[0]!;
+      expect(trackKeyFromHash01(packed)).toBe(fromDouble);
+    }
   });
 });

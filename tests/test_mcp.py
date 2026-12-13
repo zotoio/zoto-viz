@@ -642,3 +642,10 @@ def test_set_airspace_controls_translates_feed_harmony_and_validates_camera_mode
     # Unsupported cameraMode="user" returns an explicit error instead of silently succeeding
     err = plugin_mcp.call_tool("set_airspace_controls", {"cameraMode": "user"})
     assert err["isError"] is True
+
+    # Tight validation: NaN/out-of-range rangeKm, bad weatherOverride, overlong focusAircraft, non-bool flags
+    assert plugin_mcp.call_tool("set_airspace_controls", {"rangeKm": float("nan")})["isError"] is True
+    assert plugin_mcp.call_tool("set_airspace_controls", {"rangeKm": 10})["isError"] is True
+    assert plugin_mcp.call_tool("set_airspace_controls", {"weatherOverride": "foggy"})["isError"] is True
+    assert plugin_mcp.call_tool("set_airspace_controls", {"focusAircraft": "X" * 20})["isError"] is True
+    assert plugin_mcp.call_tool("set_airspace_controls", {"showGroundLabels": "yes"})["isError"] is True
