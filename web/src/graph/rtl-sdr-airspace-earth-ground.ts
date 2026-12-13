@@ -10,7 +10,12 @@ import {
   stitchEarthImageryRing,
   type EarthGroundTextures,
 } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
-import { earthCurvatureDropWorld, RS_HORIZ_METRES, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import {
+  earthCurvatureDropWorld,
+  llToLocal,
+  RS_HORIZ_METRES,
+  RS_WORLD_SPAN,
+} from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 import {
   capturePlaneBaseXZ,
   configureSatelliteTexture,
@@ -85,26 +90,337 @@ export type EarthGroundOptions = {
   anisotropy?: number;
 };
 
-/** VIIRS is a greyscale, partially transparent radiance composite. Use daytime
- * surface detail to break up saturated urban cores and suppress coastal spill.
- * Only pixels with measured light emit; the fine variation is illustrative. */
-export function shadeNightLights(lights: Uint8ClampedArray, ground: Uint8ClampedArray): void {
-  for (let i = 0; i < lights.length; i += 4) {
-    const power = (lights[i]! * lights[i + 3]!) / 65025;
-    const r = ground[i]!,
-      g = ground[i + 1]!,
-      b = ground[i + 2]!;
-    const water = b > r + 9 && b > g && r < 80;
-    const texture = Math.min(1, (r + g + b) / 420);
-    // Stable sub-pixel highlights, baked once per receiver rather than flickering each frame.
-    const hash = Math.imul((i >>> 2) ^ 0x53c47a, 0x45d9f3b);
-    const sparkle = ((Math.imul(hash ^ (hash >>> 16), 0x45d9f3b) >>> 0) / 4294967296) ** 7;
-    const level = water ? 0 : Math.sqrt(power) * (0.1 + 0.28 * texture + 0.92 * sparkle);
-    lights[i] = 255 * level;
-    lights[i + 1] = 255 * level * (0.37 + 0.42 * sparkle);
-    lights[i + 2] = 255 * level * (0.09 + 0.46 * sparkle);
+/** Warm high-pressure sodium street lamp (aerial night photo look). */
+const SODIUM_RGB: readonly [number, number, number] = [1.0, 0.52, 0.14];
+/** Cooler white LED / modern facade mix. */
+const LED_RGB: readonly [number, number, number] = [0.78, 0.86, 1.0];
+
+export type NightLightAirport = {
+  /** Canvas UV in [0,1], +U east, +V south (matches WebMercator stitch). */
+  u: number;
+  v: number;
+  /** Approximate runway heading in degrees clockwise from north. */
+  headingDeg?: number;
+  /** Relative size of the apron/runway mark (1 ≈ regional hub). */
+  scale?: number;
+};
+
+export type ShadeNightLightsOpts = {
+  /**
+   * Extra aerial reddening / soft-core fade for mid/far LOD rings (0 = near, 1 = horizon).
+   * Distance haze itself lives in PR #390's terrain shader — this only warms the baked emissive.
+   */
+  aerialWarmth?: number;
+  /** When VIIRS radiance is missing/empty, invent lights from daytime urban structure. */
+  allowProcedural?: boolean;
+  /** Pixel width of the lights canvas (required for neighbour bloom + airports). */
+  width?: number;
+  height?: number;
+  /** Optional runway / apron accents near the configured airport. */
+  airports?: readonly NightLightAirport[];
+};
+
+/** Stable 0..1 hash from a pixel index — baked once, never time-varying (no flicker). */
+function nightHash01(pixelIndex: number, salt = 0): number {
+  let h = Math.imul(pixelIndex ^ (0x9e3779b9 + salt), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/**
+ * Classify daytime satellite RGB into water / park / road / built masks used to shape
+ * night-light density (dense cores, arterial grids, dark countryside).
+ */
+export function classifyGroundNightMask(
+  r: number,
+  g: number,
+  b: number,
+): { water: boolean; park: boolean; road: number; built: number; urban: number } {
+  const luma = (r + g + b) * (1 / 3);
+  const mx = Math.max(r, g, b);
+  const mn = Math.min(r, g, b);
+  const chroma = mx - mn;
+  const water = b > r + 9 && b > g && r < 80;
+  const park = !water && g > r + 8 && g > b + 5 && luma < 150;
+  // Asphalt / concrete corridors: low chroma, mid luma (street grids & arterials).
+  const road =
+    !water && !park && chroma < 24 && luma > 48 && luma < 165
+      ? Math.min(1, (24 - chroma) / 18) * Math.min(1, 1 - Math.abs(luma - 105) / 70)
+      : 0;
+  // Roofs / dense fabric: brighter, less green than parks.
+  const built =
+    !water && !park
+      ? Math.min(1, Math.max(0, (luma - 55) / 110) * (0.45 + 0.55 * Math.min(1, chroma / 40)))
+      : 0;
+  const urban = Math.min(1, road * 0.95 + built * 0.7 + (!water && !park && luma > 40 ? 0.12 : 0));
+  return { water, park, road, built, urban };
+}
+
+/**
+ * Turn VIIRS radiance (+ daytime satellite structure) into an aerial night-city emissive map:
+ * warm sodium + cool LED point lights, dense cores / street grids, dark water & parks,
+ * soft bloom under bright cores. Deterministic — safe to bake once per receiver.
+ */
+export function shadeNightLights(
+  lights: Uint8ClampedArray,
+  ground: Uint8ClampedArray,
+  opts?: ShadeNightLightsOpts,
+): number {
+  const n = Math.min(lights.length, ground.length);
+  const aerialWarmth = Math.max(0, Math.min(1, opts?.aerialWarmth ?? 0));
+  const allowProcedural = opts?.allowProcedural !== false;
+  const width = Math.max(1, opts?.width ?? Math.round(Math.sqrt(n / 4)));
+  const height = Math.max(1, opts?.height ?? Math.floor(n / 4 / width));
+
+  let sumPower = 0;
+  let litSamples = 0;
+  for (let i = 0; i < n; i += 4) {
+    const p = (lights[i]! * lights[i + 3]!) / 65025;
+    if (p > 0.002) {
+      sumPower += p;
+      litSamples += 1;
+    }
+  }
+  const meanPower = litSamples > 0 ? sumPower / litSamples : 0;
+  const useProcedural = allowProcedural && meanPower < 0.004;
+
+  // Scratch RGB float buffer; base lights first, then a second bloom pass so neighbours
+  // are never overwritten by later pixel writes.
+  const out = new Float32Array((n / 4) * 3);
+  const bloomSeeds: number[] = [];
+  let glowSum = 0;
+  let glowCount = 0;
+
+  for (let i = 0; i < n; i += 4) {
+    const r = ground[i]!;
+    const g = ground[i + 1]!;
+    const b = ground[i + 2]!;
+    const { water, park, road, built, urban } = classifyGroundNightMask(r, g, b);
+
+    let power = (lights[i]! * lights[i + 3]!) / 65025;
+    if (useProcedural) {
+      // Imagery-only fallback: denser lights on built/road fabric, none on water/parks.
+      const h = nightHash01(i >>> 2, 0x51);
+      power = water || park ? 0 : urban * urban * (0.18 + 0.82 * h) * (0.35 + 0.65 * built + 0.55 * road);
+    }
+
+    if (water || park || power < 1e-5) continue;
+
+    // Regional brightness from VIIRS (or procedural), shaped by urban structure.
+    const core = Math.pow(Math.min(1, power * (0.55 + 0.9 * urban)), 0.62);
+    const suburbSparse = core < 0.22 ? 0.35 + 0.65 * nightHash01(i >>> 2, 0x91) : 1;
+
+    // Tiny point lights: density follows roads / cores; countryside stays sparse.
+    // Arterials are dotted (not solid bars) — every ~2nd–3rd candidate pixel wins.
+    const hPoint = nightHash01(i >>> 2, 0xa3);
+    const hLed = nightHash01(i >>> 2, 0xb7);
+    const hLevel = nightHash01(i >>> 2, 0xc1);
+    const pointChance =
+      0.008 +
+      core * 0.28 +
+      road * 0.22 +
+      built * 0.1 -
+      (1 - urban) * 0.1;
+    const isPoint = hPoint < Math.max(0.003, pointChance) * suburbSparse;
+    const isArterial = road > 0.55 && hPoint < 0.22 + core * 0.18;
+
+    // Cooler LEDs dominate dense cores; sodium dominates sparse suburbs / older grids.
+    const ledMix = Math.min(
+      1,
+      Math.max(0, (core - 0.22) / 0.55) * 0.55 + road * 0.1 + (isArterial ? 0.18 : 0) + hLed * 0.12,
+    );
+
+    let level = 0;
+    if (isPoint || isArterial) {
+      level = (0.38 + 0.62 * hLevel) * (0.28 + 0.72 * core) * (isArterial ? 1.05 : 1);
+      // Keep points tiny: most mass in a single pixel; soft bloom added below.
+      level = Math.min(1.2, level * (0.95 + core * 0.45));
+    } else if (core > 0.38) {
+      // Soft sodium wash under bright urban cores only (subtle bloom, not a blob grid).
+      level = core * core * 0.07 * (0.35 + 0.65 * urban);
+    }
+
+    // Far LOD: redden and tame soft fill so lights dissolve into aerial haze without tiling.
+    level *= 1 - aerialWarmth * 0.28;
+    const warmG = 1 - aerialWarmth * 0.22;
+    const warmB = 1 - aerialWarmth * 0.48;
+
+    const cr = SODIUM_RGB[0]! * (1 - ledMix) + LED_RGB[0]! * ledMix;
+    const cg = (SODIUM_RGB[1]! * (1 - ledMix) + LED_RGB[1]! * ledMix) * warmG;
+    const cb = (SODIUM_RGB[2]! * (1 - ledMix) + LED_RGB[2]! * ledMix) * warmB;
+
+    const oi = (i >>> 2) * 3;
+    out[oi] = cr * level;
+    out[oi + 1] = cg * level;
+    out[oi + 2] = cb * level;
+
+    if (level > 0.7 && core > 0.45) bloomSeeds.push(i >>> 2, cr, cg, cb, level);
+
+    glowSum += level * (0.65 + 0.35 * ledMix);
+    glowCount += 1;
+  }
+
+  // Skip neighbour bloom when width/height were inferred poorly (tiny unit-test buffers).
+  if (width * height * 4 >= n && width >= 4 && height >= 4) {
+    for (let s = 0; s < bloomSeeds.length; s += 5) {
+      const idx = bloomSeeds[s]!;
+      const cr = bloomSeeds[s + 1]!;
+      const cg = bloomSeeds[s + 2]!;
+      const cb = bloomSeeds[s + 3]!;
+      const level = bloomSeeds[s + 4]!;
+      const px = idx % width;
+      const py = (idx / width) | 0;
+      const glow = level * 0.11 * (1 - aerialWarmth * 0.35);
+      const addGlow = (nx: number, ny: number, k: number) => {
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) return;
+        const gi = (ny * width + nx) * 3;
+        out[gi] = Math.min(1.5, out[gi]! + cr * glow * k);
+        out[gi + 1] = Math.min(1.5, out[gi + 1]! + cg * glow * k);
+        out[gi + 2] = Math.min(1.5, out[gi + 2]! + cb * glow * k);
+      };
+      addGlow(px - 1, py, 0.55);
+      addGlow(px + 1, py, 0.55);
+      addGlow(px, py - 1, 0.55);
+      addGlow(px, py + 1, 0.55);
+      addGlow(px - 1, py - 1, 0.28);
+      addGlow(px + 1, py - 1, 0.28);
+      addGlow(px - 1, py + 1, 0.28);
+      addGlow(px + 1, py + 1, 0.28);
+    }
+  }
+
+  if (opts?.airports?.length && width * height * 4 >= n) {
+    paintAirportNightLights(out, width, height, opts.airports, aerialWarmth);
+  }
+
+  for (let i = 0, p = 0; i < n; i += 4, p += 3) {
+    const r = ground[i]!;
+    const g = ground[i + 1]!;
+    const b = ground[i + 2]!;
+    const { water, park } = classifyGroundNightMask(r, g, b);
+    // Water / parks stay dark even if a neighbouring core bloomed into them.
+    if (water || park) {
+      lights[i] = 0;
+      lights[i + 1] = 0;
+      lights[i + 2] = 0;
+      lights[i + 3] = 255;
+      continue;
+    }
+    lights[i] = Math.min(255, Math.round(out[p]! * 255));
+    lights[i + 1] = Math.min(255, Math.round(out[p + 1]! * 255));
+    lights[i + 2] = Math.min(255, Math.round(out[p + 2]! * 255));
     lights[i + 3] = 255;
   }
+
+  return glowCount > 0 ? Math.min(1, glowSum / glowCount) : 0;
+}
+
+/** Paint cool runway edge lights + warm apron cluster for nearby airports. */
+export function paintAirportNightLights(
+  outRgb: Float32Array,
+  width: number,
+  height: number,
+  airports: readonly NightLightAirport[],
+  aerialWarmth = 0,
+): void {
+  const fade = 1 - aerialWarmth * 0.35;
+  for (const ap of airports) {
+    const cx = Math.round(ap.u * (width - 1));
+    const cy = Math.round(ap.v * (height - 1));
+    if (cx < 2 || cy < 2 || cx >= width - 2 || cy >= height - 2) continue;
+    const scale = Math.max(0.45, Math.min(1.8, ap.scale ?? 1));
+    const heading = ((ap.headingDeg ?? 70) * Math.PI) / 180;
+    const ca = Math.cos(heading);
+    const sa = Math.sin(heading);
+    // Runway length / width in pixels (relative to canvas — keeps marks tiny on far LODs).
+    const halfLen = Math.max(6, Math.round(Math.min(width, height) * 0.028 * scale));
+    const halfWid = Math.max(1, Math.round(1.2 * scale));
+
+    const setPx = (x: number, y: number, r: number, g: number, b: number) => {
+      if (x < 0 || y < 0 || x >= width || y >= height) return;
+      const i = (y * width + x) * 3;
+      outRgb[i] = Math.min(1.6, Math.max(outRgb[i]!, r));
+      outRgb[i + 1] = Math.min(1.6, Math.max(outRgb[i + 1]!, g));
+      outRgb[i + 2] = Math.min(1.6, Math.max(outRgb[i + 2]!, b));
+    };
+
+    // Runway centreline + edge LEDs (cool white).
+    for (let t = -halfLen; t <= halfLen; t++) {
+      const bx = cx + ca * t;
+      const by = cy + sa * t;
+      const onEdge = Math.abs(t) % 3 === 0;
+      const bright = onEdge ? 1.15 * fade : 0.55 * fade;
+      setPx(Math.round(bx), Math.round(by), 0.85 * bright, 0.9 * bright, 1.0 * bright);
+      setPx(Math.round(bx - sa * halfWid), Math.round(by + ca * halfWid), 0.7 * bright, 0.78 * bright, 0.95 * bright);
+      setPx(Math.round(bx + sa * halfWid), Math.round(by - ca * halfWid), 0.7 * bright, 0.78 * bright, 0.95 * bright);
+    }
+    // Warm apron / terminal pad beside the mid-runway.
+    const apronR = Math.max(3, Math.round(4.5 * scale));
+    const ox = Math.round(cx - sa * (halfWid + apronR * 0.8));
+    const oy = Math.round(cy + ca * (halfWid + apronR * 0.8));
+    for (let dy = -apronR; dy <= apronR; dy++) {
+      for (let dx = -apronR; dx <= apronR; dx++) {
+        if (dx * dx + dy * dy > apronR * apronR) continue;
+        const h = nightHash01((oy + dy) * width + (ox + dx), 0xd3);
+        if (h > 0.55) continue;
+        const warm = (0.35 + 0.55 * h) * fade;
+        setPx(ox + dx, oy + dy, 1.0 * warm, 0.55 * warm, 0.16 * warm);
+      }
+    }
+  }
+}
+
+/** Major airports used for optional runway/apron night accents when inside the ground span. */
+const NIGHT_LIGHT_AIRPORTS: readonly {
+  lat: number;
+  lon: number;
+  headingDeg: number;
+  scale: number;
+}[] = [
+  { lat: -33.9461, lon: 151.1772, headingDeg: 160, scale: 1.15 }, // SYD
+  { lat: -33.9244, lon: 150.9883, headingDeg: 110, scale: 0.7 }, // Bankstown
+  { lat: 51.47, lon: -0.4543, headingDeg: 90, scale: 1.25 }, // LHR
+  { lat: 51.1537, lon: -0.1821, headingDeg: 80, scale: 1.0 }, // LGW
+  { lat: 40.6413, lon: -73.7781, headingDeg: 40, scale: 1.2 }, // JFK
+  { lat: 40.7769, lon: -73.874, headingDeg: 40, scale: 0.85 }, // LGA
+  { lat: 40.6895, lon: -74.1745, headingDeg: 40, scale: 1.0 }, // EWR
+  { lat: 35.5494, lon: 139.7798, headingDeg: 40, scale: 1.15 }, // HND
+  { lat: 33.9416, lon: -118.4085, headingDeg: 70, scale: 1.2 }, // LAX
+  { lat: 49.0097, lon: 2.5479, headingDeg: 90, scale: 1.15 }, // CDG
+  { lat: 48.7262, lon: 2.3652, headingDeg: 70, scale: 0.9 }, // ORY
+  { lat: 10.8188, lon: 106.6519, headingDeg: 70, scale: 1.1 }, // SGN / Ho Chi Minh
+];
+
+/** Map nearby airports into canvas UV for the current receiver-centred stitch. */
+export function nightLightAirportsForReceiver(
+  lat: number,
+  lon: number,
+  spanM: number,
+): NightLightAirport[] {
+  const half = spanM * 0.5;
+  const out: NightLightAirport[] = [];
+  for (const ap of NIGHT_LIGHT_AIRPORTS) {
+    const [eastM, , southM] = llToLocal(ap.lat, ap.lon, { lat, lon });
+    if (Math.abs(eastM) > half * 0.92 || Math.abs(southM) > half * 0.92) continue;
+    out.push({
+      u: 0.5 + eastM / spanM,
+      v: 0.5 + southM / spanM,
+      headingDeg: ap.headingDeg,
+      scale: ap.scale,
+    });
+  }
+  return out;
+}
+
+/** Keep night-light points sharp; mild mips only so distant LODs don't sparkle-alias. */
+export function configureNightLightsTexture(tex: THREE.Texture, anisotropy = 2): void {
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = Math.max(1, Math.min(4, anisotropy));
+  tex.needsUpdate = true;
 }
 
 export type EarthGroundScenery = {
@@ -290,6 +606,8 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   let disposed = false;
   let surfaceRevision = 0;
   let lightsRequested = false;
+  /** Mean baked city-light level (0..1) — drives soft horizon sky glow over the urban core. */
+  let cityGlow01 = 0;
 
   function sampleElevRaw(worldX: number, worldZ: number): number {
     const activeInnerSpan = spanWorld * activeHorizScale;
@@ -440,10 +758,19 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     seaMat.opacity = solarElevationDeg < -4 ? 0.08 : 0.18 + night * 0.04;
     seaMat.color.setRGB(0.04 * bright, 0.14 * bright, 0.24 * bright);
 
+    // Soft sodium sky glow over the city near the horizon (aerial night photography).
+    const citySky = night * cityGlow01;
     if (horizonColor) {
       limbMat.color.copy(horizonColor).lerp(new THREE.Color(0x162b44), 0.35);
+      if (citySky > 0.02) {
+        limbMat.color.lerp(new THREE.Color(0xc87838), citySky * 0.22);
+      }
     } else {
-      limbMat.color.setRGB(0.16 * bright, 0.28 * bright, 0.44 * bright);
+      limbMat.color.setRGB(
+        0.16 * bright + citySky * 0.28,
+        0.28 * bright + citySky * 0.12,
+        0.44 * bright + citySky * 0.04,
+      );
     }
   }
 
@@ -452,6 +779,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     imagery: HTMLCanvasElement,
     span: number,
     signal: AbortSignal,
+    aerialWarmth: number,
   ): Promise<void> {
     const canvas = await lightLoader(loadedLat, loadedLon, span, {
       kind: "lights",
@@ -465,10 +793,22 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     const surface = imagery.getContext("2d");
     if (!ctx || !surface) return;
     const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    shadeNightLights(pixels.data, surface.getImageData(0, 0, canvas.width, canvas.height).data);
+    const ground = surface.getImageData(0, 0, canvas.width, canvas.height).data;
+    const airports =
+      aerialWarmth < 0.55 ? nightLightAirportsForReceiver(loadedLat, loadedLon, span) : [];
+    const glow = shadeNightLights(pixels.data, ground, {
+      width: canvas.width,
+      height: canvas.height,
+      aerialWarmth,
+      allowProcedural: true,
+      airports,
+    });
+    // Near ring owns the city-glow signal for the horizon limb.
+    if (aerialWarmth < 0.08) cityGlow01 = glow;
     ctx.putImageData(pixels, 0, 0);
+    if (target.emissiveMap) target.emissiveMap.dispose();
     const map = new THREE.CanvasTexture(canvas);
-    configureSatelliteTexture(map, Math.min(4, maxAniso));
+    configureNightLightsTexture(map, Math.min(2, maxAniso));
     target.emissiveMap = map;
     target.needsUpdate = true;
     applyDayNight(lastSolarEl);
@@ -482,9 +822,9 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     const { imagery, midImagery, outerImagery } = textures;
     const { signal } = abort;
     void Promise.allSettled([
-      loadLights(mat, imagery, spanM, signal),
-      midImagery && loadLights(midMat, midImagery, RS_EARTH_MID_SPAN_METRES, signal),
-      outerImagery && loadLights(outerMat, outerImagery, RS_EARTH_OUTER_SPAN_METRES, signal),
+      loadLights(mat, imagery, spanM, signal, 0),
+      midImagery && loadLights(midMat, midImagery, RS_EARTH_MID_SPAN_METRES, signal, 0.35),
+      outerImagery && loadLights(outerMat, outerImagery, RS_EARTH_OUTER_SPAN_METRES, signal, 0.72),
     ]);
   }
 
@@ -508,6 +848,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
       m.emissiveMap = null;
     }
     lightsRequested = false;
+    cityGlow01 = 0;
     elevRgba = null;
     elevW = 0;
     elevH = 0;

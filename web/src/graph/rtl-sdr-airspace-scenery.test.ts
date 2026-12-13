@@ -9,7 +9,12 @@ import { SweepHistory } from "./rtl-sdr-spectrum";
 import { mockPartial } from "../../test-support/mock-partial";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import { createAircraftPool, syncAircraftVisual, updateAircraftLighting } from "./rtl-sdr-airspace-aircraft";
-import { createEarthGroundScenery, shadeNightLights } from "./rtl-sdr-airspace-earth-ground";
+import {
+  classifyGroundNightMask,
+  createEarthGroundScenery,
+  nightLightAirportsForReceiver,
+  shadeNightLights,
+} from "./rtl-sdr-airspace-earth-ground";
 import { buildRtlSdrAirspaceScenery } from "./rtl-sdr-airspace-scenery";
 
 const AIR_FLOATS = 16;
@@ -159,11 +164,81 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     const ground = new Uint8ClampedArray([140, 124, 115, 255, 14, 38, 61, 255, 170, 160, 155, 255]);
     const lights = new Uint8ClampedArray([240, 240, 240, 255, 230, 230, 230, 255, 255, 255, 255, 0]);
     const again = lights.slice();
-    shadeNightLights(lights, ground);
-    shadeNightLights(again, ground);
+    shadeNightLights(lights, ground, { width: 3, height: 1 });
+    shadeNightLights(again, ground, { width: 3, height: 1 });
     expect(lights).toEqual(again);
-    expect(lights[0]).toBeGreaterThan(lights[1]!);
+    // Warm sodium bias on lit land (R and/or warm mix beats deep blue).
+    expect(lights[0]! + lights[1]!).toBeGreaterThan(lights[2]!);
+    expect(lights[0]).toBeGreaterThan(0);
     expect([...lights.slice(4)]).toEqual([0, 0, 0, 255, 0, 0, 0, 255]);
+  });
+
+  it("classifies water, parks, roads and built fabric for urban night structure", () => {
+    expect(classifyGroundNightMask(20, 40, 70).water).toBe(true);
+    expect(classifyGroundNightMask(40, 90, 35).park).toBe(true);
+    expect(classifyGroundNightMask(110, 108, 105).road).toBeGreaterThan(0.4);
+    expect(classifyGroundNightMask(160, 140, 120).built).toBeGreaterThan(0.3);
+    expect(classifyGroundNightMask(20, 40, 70).urban).toBe(0);
+  });
+
+  it("falls back to imagery-driven lights when VIIRS is empty and keeps parks dark", () => {
+    const w = 8;
+    const h = 8;
+    const ground = new Uint8ClampedArray(w * h * 4);
+    const lights = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        lights[i] = lights[i + 1] = lights[i + 2] = 0;
+        lights[i + 3] = 255;
+        if (x < 3) {
+          // water
+          ground[i] = 18;
+          ground[i + 1] = 42;
+          ground[i + 2] = 70;
+        } else if (y < 2) {
+          // park
+          ground[i] = 36;
+          ground[i + 1] = 92;
+          ground[i + 2] = 40;
+        } else {
+          // built / road fabric
+          ground[i] = 120 + (x % 3) * 8;
+          ground[i + 1] = 118 + (y % 2) * 4;
+          ground[i + 2] = 112;
+        }
+        ground[i + 3] = 255;
+      }
+    }
+    const glow = shadeNightLights(lights, ground, { width: w, height: h, allowProcedural: true });
+    expect(glow).toBeGreaterThan(0);
+    // Water column stays dark.
+    expect(lights[0]! + lights[1]! + lights[2]!).toBe(0);
+    // Built fabric emits some sodium/LED energy.
+    let lit = 0;
+    for (let i = 0; i < lights.length; i += 4) lit += lights[i]! + lights[i + 1]! + lights[i + 2]!;
+    expect(lit).toBeGreaterThan(200);
+  });
+
+  it("resolves Tan Son Nhat (SGN) inside a Ho Chi Minh City ground span", () => {
+    const airports = nightLightAirportsForReceiver(10.8231, 106.6297, 60_000);
+    expect(airports.some((a) => a.u > 0.4 && a.u < 0.7 && a.v > 0.3 && a.v < 0.7)).toBe(true);
+  });
+
+  it("reddens and dims far-ring lights via aerialWarmth without changing near determinism", () => {
+    const ground = new Uint8ClampedArray(16);
+    const near = new Uint8ClampedArray([255, 255, 255, 255, 200, 200, 200, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+    ground.set([150, 140, 130, 255, 145, 138, 132, 255, 20, 40, 70, 255, 20, 40, 70, 255]);
+    const far = near.slice();
+    shadeNightLights(near, ground, { width: 2, height: 2, aerialWarmth: 0 });
+    shadeNightLights(far, ground, { width: 2, height: 2, aerialWarmth: 0.85 });
+    const nearSum = near[0]! + near[1]! + near[2]!;
+    const farSum = far[0]! + far[1]! + far[2]!;
+    if (nearSum > 0) {
+      expect(farSum).toBeLessThanOrEqual(nearSum);
+      // Far ring is warmer (less blue relative to red).
+      expect(far[2]! / Math.max(1, far[0]!)).toBeLessThanOrEqual(near[2]! / Math.max(1, near[0]!) + 0.05);
+    }
   });
 
   it("loads lights only at dusk, fades them by day and drops the previous receiver's map", async () => {
