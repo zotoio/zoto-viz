@@ -1,11 +1,14 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { RS_HORIZ_METRES, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import { mockPartial } from "../../test-support/mock-partial";
 import {
   aerialFogDensity,
   aerialHazeStrength,
+  attachAerialPerspective,
   capturePlaneBaseXZ,
   configureSatelliteTexture,
+  createAerialPerspectiveUniforms,
   decodeTerrariumElevationM,
   detectMaxAnisotropy,
   displaceTerrainPlane,
@@ -172,5 +175,28 @@ describe("rtl-sdr-airspace terrain helpers", () => {
     expect(clear).toBeGreaterThan(0.00002);
     expect(hazy).toBeLessThan(0.00025);
     expect(aerialHazeStrength(-20, 0.1)).toBeLessThan(aerialHazeStrength(30, 0.8, true));
+  });
+
+  it("patches Three MeshStandard opaque_fragment with distance→horizon aerial blend", () => {
+    const mat = new THREE.MeshStandardMaterial();
+    const uniforms = createAerialPerspectiveUniforms(12_000);
+    attachAerialPerspective(mat, uniforms, 0.7);
+    const lib = THREE.ShaderLib.physical;
+    expect(lib.fragmentShader).toContain("#include <opaque_fragment>");
+    expect(lib.fragmentShader).not.toContain("#include <output_fragment>");
+    const shader = mockPartial<THREE.WebGLProgramParametersWithUniforms>({
+      vertexShader: lib.vertexShader,
+      fragmentShader: lib.fragmentShader,
+      uniforms: THREE.UniformsUtils.clone(lib.uniforms),
+    });
+    mat.onBeforeCompile(shader, mockPartial<THREE.WebGLRenderer>({}));
+    expect(shader.fragmentShader).toContain("vAerialWorldPos");
+    expect(shader.fragmentShader).toContain("mix( outgoingLight, uHorizon");
+    expect(shader.fragmentShader).toContain("#include <opaque_fragment>");
+    // Replacement must have fired — legacy output_fragment hook would leave the stock shader untouched.
+    expect(shader.fragmentShader).toContain("smoothstep( uHazeStart, uHazeEnd, aerialDist )");
+    expect(shader.uniforms.uHorizon).toBe(uniforms.uHorizon);
+    expect(shader.uniforms.uHazeRingScale?.value).toBeCloseTo(0.7, 5);
+    mat.dispose();
   });
 });

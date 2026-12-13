@@ -105,11 +105,12 @@ uniform float uHazeRingScale;
 varying vec3 vAerialWorldPos;`,
       )
       .replace(
-        "#include <output_fragment>",
+        // Three r152+ / 0.186 MeshStandardMaterial uses opaque_fragment (not legacy output_fragment).
+        "#include <opaque_fragment>",
         `float aerialDist = length( vAerialWorldPos.xz );
 float aerialT = smoothstep( uHazeStart, uHazeEnd, aerialDist ) * uHazeStrength * uHazeRingScale;
 outgoingLight = mix( outgoingLight, uHorizon, clamp( aerialT, 0.0, 0.92 ) );
-#include <output_fragment>`,
+#include <opaque_fragment>`,
       );
   };
   mat.customProgramCacheKey = () => `rs-aerial-${strengthScale.toFixed(2)}`;
