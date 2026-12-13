@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  blendTrackAndTangentHeading,
   createContinuousTrack,
   getTrackTelemetry,
   gsKtToWorldSpeed,
   ingestContinuousSample,
+  lerpHeadingDeg,
   stepContinuousTrack,
   summarizeMotionTelemetry,
+  unwrapHeadingDeg,
 } from "./rtl-sdr-airspace-motion";
+import { RS_WORLD_SPAN, altFtToSceneMetres, RS_VERT_SCENE_METRES } from "./rtl-sdr-airspace-geo";
 
 describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () => {
   it("builds adaptive playout delay on a 1 Hz feed and glides via Hermite interpolation with near-zero velocity variance", () => {
@@ -366,5 +370,141 @@ describe("rtl-sdr-airspace adaptive jitter buffer & airspeed-driven motion", () 
     // Kinematic re-timing absorbs ±0.4s arrival jitter; allow a modest band around true airspeed.
     expect(mean).toBeGreaterThan(vWorld * 0.82);
     expect(mean).toBeLessThan(vWorld * 1.18);
+  });
+
+  it("rejects reversed Hermite tangents so heading never snaps ~180° toward a cusp", () => {
+    // Track says north; spline tangent says south — classic mid-interval velocity reversal.
+    expect(blendTrackAndTangentHeading(0, 180, 5.0)).toBeCloseTo(0, 5);
+    expect(blendTrackAndTangentHeading(90, 270, 2.0)).toBeCloseTo(90, 5);
+    // Agreeing tangent still blends softly toward the spline.
+    const blended = blendTrackAndTangentHeading(90, 100, 2.0, 0.35, 70);
+    const expected = lerpHeadingDeg(90, 100, 0.35);
+    expect(Math.abs(unwrapHeadingDeg(blended, expected) - blended)).toBeLessThan(0.05);
+    // Slow / stopped: keep track heading.
+    expect(blendTrackAndTangentHeading(45, 200, 0.1)).toBeCloseTo(45, 5);
+  });
+
+  it("keeps yaw stable on steady demo elliptical flight (no spurious per-frame/per-poll flips)", () => {
+    const horizMetres = 50_000;
+    const dt = 1 / 60;
+    const p0 = 0.25;
+    const rad_m = 11_500;
+    const omega = 0.0088;
+    const base_alt = 3_200;
+    const alt_amp = 320;
+    const alt_freq = 0.032;
+
+    function sampleAt(t: number) {
+      const ang = p0 + t * omega;
+      const rx = rad_m * 1.08;
+      const rz = rad_m * 0.92;
+      const east_m = Math.cos(ang) * rx;
+      const north_m = Math.sin(ang) * rz;
+      const v_east = -omega * Math.sin(ang) * rx;
+      const v_north = omega * Math.cos(ang) * rz;
+      const track = (((Math.atan2(v_east, v_north) * 180) / Math.PI) + 360) % 360;
+      const gsKt = Math.hypot(v_east, v_north) / 0.514444;
+      const altFt = Math.max(1_200, base_alt + Math.sin(t * alt_freq + p0) * alt_amp);
+      const vertRateFpm = alt_amp * alt_freq * Math.cos(t * alt_freq + p0) * 60;
+      const x = (east_m / horizMetres) * RS_WORLD_SPAN;
+      const z = (-north_m / horizMetres) * RS_WORLD_SPAN;
+      const y = (altFtToSceneMetres(altFt) / RS_VERT_SCENE_METRES) * RS_WORLD_SPAN;
+      return { t, x, y, z, heading: track, gsKt, vertRateFpm, lifecycle: 1 };
+    }
+
+    let tr = createContinuousTrack(sampleAt(0), horizMetres);
+    let prevH: number | null = null;
+    let prevVx = 0;
+    let prevVz = 0;
+    let maxAbsDh = 0;
+    let velocityReversals = 0;
+    let largeFlipFrames = 0;
+
+    for (let f = 1; f <= 1800; f++) {
+      const simT = f * dt;
+      if (Math.abs(simT - Math.round(simT)) < 1e-9) {
+        ingestContinuousSample(tr, sampleAt(simT), horizMetres);
+      }
+      const pose = stepContinuousTrack(tr, simT, dt, false);
+      // Ignore warmup while adaptive delay is still expanding.
+      if (f < 300) {
+        prevH = pose.heading;
+        prevVx = pose.vx;
+        prevVz = pose.vz;
+        continue;
+      }
+      if (prevH != null) {
+        let dh = pose.heading - prevH;
+        while (dh > 180) dh -= 360;
+        while (dh < -180) dh += 360;
+        maxAbsDh = Math.max(maxAbsDh, Math.abs(dh));
+        if (Math.abs(dh) > 25) largeFlipFrames += 1;
+
+        const v0 = Math.hypot(prevVx, prevVz);
+        const v1 = Math.hypot(pose.vx, pose.vz);
+        const vdot = prevVx * pose.vx + prevVz * pose.vz;
+        // Position velocity may cusp; heading must not follow a 180° reverse.
+        if (v0 > 0.2 && v1 > 0.2 && vdot < 0 && Math.abs(dh) > 40) {
+          velocityReversals += 1;
+        }
+      }
+      prevH = pose.heading;
+      prevVx = pose.vx;
+      prevVz = pose.vz;
+    }
+
+    expect(largeFlipFrames).toBe(0);
+    expect(velocityReversals).toBe(0);
+    // Steady elliptical cruise: heading changes only a fraction of a degree per 60 Hz frame.
+    expect(maxAbsDh).toBeLessThan(8);
+  });
+
+  it("does not yank nose 180° when reported track opposes the position chord", () => {
+    // Eastbound fixes with a westbound reported track — Hermite endpoint velocities fight the chord.
+    const horizMetres = 50_000;
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 100, z: 0, heading: 270, gsKt: 400, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+    );
+    const dt = 1 / 60;
+    let prevH: number | null = null;
+    let maxAbsDh = 0;
+    let largeFlipFrames = 0;
+
+    for (let f = 1; f <= 600; f++) {
+      const simT = f * dt;
+      if (Math.abs(simT - Math.round(simT)) < 1e-9) {
+        ingestContinuousSample(
+          track,
+          {
+            t: simT,
+            x: 3.5 * simT,
+            y: 100,
+            z: 0,
+            heading: 270,
+            gsKt: 400,
+            vertRateFpm: 0,
+            lifecycle: 1,
+          },
+          horizMetres,
+        );
+      }
+      const pose = stepContinuousTrack(track, simT, dt, false);
+      if (f < 180) {
+        prevH = pose.heading;
+        continue;
+      }
+      if (prevH != null) {
+        let dh = pose.heading - prevH;
+        while (dh > 180) dh -= 360;
+        while (dh < -180) dh += 360;
+        maxAbsDh = Math.max(maxAbsDh, Math.abs(dh));
+        if (Math.abs(dh) > 25) largeFlipFrames += 1;
+      }
+      prevH = pose.heading;
+    }
+
+    expect(largeFlipFrames).toBe(0);
+    expect(maxAbsDh).toBeLessThan(15);
   });
 });

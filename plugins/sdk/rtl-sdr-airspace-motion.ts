@@ -141,7 +141,7 @@ const INTERVAL_EWMA_ALPHA = 0.22;
 const JITTER_EWMA_ALPHA = 0.2;
 const DELAY_EXPAND_SLEW_PER_S = 0.14;
 const DELAY_SHRINK_SLEW_PER_S = 0.06;
-const RESIDUAL_DECAY_TAU_S = 0.65;
+const RESIDUAL_DECAY_TAU_S = 0.85;
 
 export function wrapRadians(r: number): number {
   let a = r % TWO_PI;
@@ -161,6 +161,28 @@ export function unwrapHeadingDeg(a: number, b: number): number {
 export function lerpHeadingDeg(a: number, b: number, t: number): number {
   const bUnwrapped = unwrapHeadingDeg(a, b);
   return a + (bUnwrapped - a) * t;
+}
+
+/**
+ * Softly blend Hermite spline tangent heading into the ADS-B track heading.
+ *
+ * When the cubic overshoots and the instantaneous tangent reverses (~180° from track),
+ * blending would yank the nose around even though position still advances along-track.
+ * Only blend when the shortest-arc delta stays within `maxDeltaDeg`.
+ */
+export function blendTrackAndTangentHeading(
+  interpHdg: number,
+  tangentHdg: number,
+  horizSpeed: number,
+  blendWeight = 0.35,
+  maxDeltaDeg = 70,
+): number {
+  const track = normalizeHeadingDeg(interpHdg);
+  if (!(horizSpeed > 0.25)) return track;
+  const delta = Math.abs(unwrapHeadingDeg(track, tangentHdg) - track);
+  if (!(delta <= maxDeltaDeg)) return track;
+  const w = Math.max(0, Math.min(1, blendWeight));
+  return normalizeHeadingDeg(lerpHeadingDeg(track, tangentHdg, w));
 }
 
 /** Convert groundspeed / airspeed (knots) into world units per second for a given radar span. */
@@ -479,9 +501,10 @@ function evalHermiteInterval(
   );
   const interpHdg = normalizeHeadingDeg(s0.heading + (h1Unwrapped - s0.heading) * u);
   const horizSpeed = Math.hypot(vx, vz);
-  const tangentHdg = horizSpeed > 0.12 ? normalizeHeadingDeg((Math.atan2(vx, -vz) * 180) / Math.PI) : interpHdg;
-  // Blend analytical spline tangent heading with unwrapped track heading for crisp nose alignment
-  const heading = normalizeHeadingDeg(lerpHeadingDeg(interpHdg, tangentHdg, horizSpeed > 0.25 ? 0.65 : 0));
+  const tangentHdg =
+    horizSpeed > 0.12 ? normalizeHeadingDeg((Math.atan2(vx, -vz) * 180) / Math.PI) : interpHdg;
+  // Gate tangent blend so Hermite cusps / velocity reversals cannot snap the nose 180°.
+  const heading = blendTrackAndTangentHeading(interpHdg, tangentHdg, horizSpeed);
 
   const lifecycle = s0.lifecycle + (s1.lifecycle - s0.lifecycle) * u;
   return { x, y, z, vx, vy, vz, heading, turnRateDegS, lifecycle };
@@ -673,9 +696,10 @@ export function stepContinuousTrack(
   tr.vy = base.vy;
   tr.vz = base.vz;
 
-  // Smooth attitude (heading, pitch, realistic turn bank)
+  // Smooth attitude (heading, pitch, realistic turn bank) with longer taus so
+  // discrete ADS-B heading/vert-rate steps never twitch the airframe or follow-cam.
   const hUnwrapped = unwrapHeadingDeg(tr.heading, base.heading);
-  const hBlend = safeDt > 0 ? 1 - Math.exp(-safeDt / 0.22) : 1;
+  const hBlend = safeDt > 0 ? 1 - Math.exp(-safeDt / 0.38) : 1;
   tr.heading = normalizeHeadingDeg(tr.heading + (hUnwrapped - tr.heading) * hBlend);
 
   const horizSpeed = Math.hypot(base.vx, base.vz);
@@ -684,8 +708,8 @@ export function stepContinuousTrack(
     ? 0
     : Math.max(-MAX_BANK_DEG, Math.min(MAX_BANK_DEG, base.turnRateDegS * 5.2));
 
-  tr.pitch = dampEase(tr.pitch, targetPitch, safeDt, 0.35);
-  tr.roll = dampEase(tr.roll, targetRoll, safeDt, 0.4);
+  tr.pitch = dampEase(tr.pitch, targetPitch, safeDt, 0.48);
+  tr.roll = dampEase(tr.roll, targetRoll, safeDt, 0.55);
   tr.lifecycle = dampEase(tr.lifecycle, tr.targetLifecycle, safeDt, 0.45);
   tr.lastUpdateT = nowT;
 

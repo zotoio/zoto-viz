@@ -470,6 +470,9 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   const townPool = new Map<string, HTMLDivElement>();
   /** Sticky last-chosen screen rect per aircraft hash for hysteresis against declutter jitter. */
   const acStickyRect = new Map<number, Rect2D>();
+  /** Subpixel-smoothed aircraft reticle + tag screen positions (attachment stability). */
+  const acScreenSmooth = new Map<number, { sx: number; sy: number; tx: number; ty: number }>();
+  const townScreenSmooth = new Map<string, { x: number; y: number }>();
   const acFade = new Map<number, number>();
   const townFade = new Map<string, number>();
 
@@ -477,8 +480,14 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   let lastPlacesKey = "";
   let placesAbort: AbortController | null = null;
   let disposed = false;
+  let lastOverlayMs = 0;
 
   const proj = new THREE.Vector3();
+
+  function dampScreen(current: number, target: number, dt: number, tau: number): number {
+    const a = 1 - Math.exp(-Math.max(0, dt) / Math.max(0.001, tau));
+    return current + (target - current) * a;
+  }
 
   function placeId(p: GroundPlace): string {
     return `${p.lat.toFixed(4)},${p.lon.toFixed(4)}`;
@@ -528,6 +537,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     for (const el of townPool.values()) el.remove();
     townPool.clear();
     townFade.clear();
+    townScreenSmooth.clear();
 
     // Immediately populate from built-in hub catalog so ground labels appear on frame 1
     places = buildPlacesFromRaw(FALLBACK_HUB_PLACES, lat, lon, rangeKm);
@@ -778,6 +788,14 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     const h = params.container.clientHeight || 720;
     if (w < 40 || h < 40) return [];
 
+    const nowMs =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+    const overlayDt =
+      lastOverlayMs > 0 ? Math.max(0, Math.min(0.05, (nowMs - lastOverlayMs) / 1000)) : 1 / 60;
+    lastOverlayMs = nowMs;
+
     updateHud(params.hud);
 
     const occupied: Rect2D[] = [
@@ -869,20 +887,30 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         // Store offset from aircraft screen pos (not absolute) so stickiness tracks motion.
         acStickyRect.set(ac.hash, { x: chosen.x - sx, y: chosen.y - sy, w: tagW, h: tagH });
         occupied.push(chosen);
+
+        // Subpixel exponential damp of reticle + tag so labels never vibrate on integer pixels.
+        const prevScreen = acScreenSmooth.get(ac.hash);
+        const smoothSx = prevScreen ? dampScreen(prevScreen.sx, sx, overlayDt, 0.04) : sx;
+        const smoothSy = prevScreen ? dampScreen(prevScreen.sy, sy, overlayDt, 0.04) : sy;
+        const smoothTx = prevScreen ? dampScreen(prevScreen.tx, chosen.x, overlayDt, 0.05) : chosen.x;
+        const smoothTy = prevScreen ? dampScreen(prevScreen.ty, chosen.y, overlayDt, 0.05) : chosen.y;
+        acScreenSmooth.set(ac.hash, { sx: smoothSx, sy: smoothSy, tx: smoothTx, ty: smoothTy });
+
         const prevFade = acFade.get(ac.hash) ?? 0;
         const nextFade = Math.min(1, prevFade + 0.18);
         acFade.set(ac.hash, nextFade);
         el.style.display = "";
         el.style.opacity = String(Math.min(1, ac.opacity * 1.1) * nextFade);
-        el.style.transform = `translate3d(${Math.round(chosen.x)}px, ${Math.round(chosen.y)}px, 0)`;
+        el.style.transform = `translate3d(${smoothTx.toFixed(2)}px, ${smoothTy.toFixed(2)}px, 0)`;
 
         // Crisp SVG leader line + precision reticle from aircraft center to nearest tag edge
-        const anchorX = chosen.x > sx ? chosen.x : chosen.x + chosen.w < sx ? chosen.x + chosen.w : sx;
-        const anchorY = chosen.y + chosen.h * 0.5;
-        const elbowX = sx + (anchorX - sx) * 0.45;
+        const anchorX =
+          smoothTx > smoothSx ? smoothTx : smoothTx + chosen.w < smoothSx ? smoothTx + chosen.w : smoothSx;
+        const anchorY = smoothTy + chosen.h * 0.5;
+        const elbowX = smoothSx + (anchorX - smoothSx) * 0.45;
         svgParts.push(
-          `<polyline points="${sx.toFixed(1)},${sy.toFixed(1)} ${elbowX.toFixed(1)},${anchorY.toFixed(1)} ${anchorX.toFixed(1)},${anchorY.toFixed(1)}" fill="none" stroke="${ac.hudAccent}" stroke-opacity="0.72" stroke-width="1.25"/>` +
-            `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="3.2" fill="none" stroke="${ac.hudAccent}" stroke-opacity="0.88" stroke-width="1.3"/>`,
+          `<polyline points="${smoothSx.toFixed(2)},${smoothSy.toFixed(2)} ${elbowX.toFixed(2)},${anchorY.toFixed(2)} ${anchorX.toFixed(2)},${anchorY.toFixed(2)}" fill="none" stroke="${ac.hudAccent}" stroke-opacity="0.72" stroke-width="1.25"/>` +
+            `<circle cx="${smoothSx.toFixed(2)}" cy="${smoothSy.toFixed(2)}" r="3.2" fill="none" stroke="${ac.hudAccent}" stroke-opacity="0.88" stroke-width="1.3"/>`,
         );
       }
     }
@@ -894,6 +922,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         if (fade <= 0.02) {
           el.style.display = "none";
           acStickyRect.delete(hash);
+          acScreenSmooth.delete(hash);
           acFade.delete(hash);
         } else {
           el.style.opacity = fade.toFixed(2);
@@ -956,9 +985,13 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         const prevFade = townFade.get(id) ?? 0;
         const nextFade = Math.min(1, prevFade + 0.2);
         townFade.set(id, nextFade);
+        const prevTown = townScreenSmooth.get(id);
+        const smoothRx = prevTown ? dampScreen(prevTown.x, rx, overlayDt, 0.055) : rx;
+        const smoothRy = prevTown ? dampScreen(prevTown.y, ry, overlayDt, 0.055) : ry;
+        townScreenSmooth.set(id, { x: smoothRx, y: smoothRy });
         el.style.opacity = (distFade * nextFade).toFixed(2);
         el.style.display = "";
-        el.style.transform = `translate3d(${Math.round(rx)}px, ${Math.round(ry)}px, 0)`;
+        el.style.transform = `translate3d(${smoothRx.toFixed(2)}px, ${smoothRy.toFixed(2)}px, 0)`;
       }
     }
 
@@ -969,6 +1002,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         if (fade <= 0.02) {
           el.style.display = "none";
           townFade.delete(id);
+          townScreenSmooth.delete(id);
         } else {
           el.style.opacity = fade.toFixed(2);
         }
@@ -995,8 +1029,11 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     acPool.clear();
     townPool.clear();
     acStickyRect.clear();
+    acScreenSmooth.clear();
+    townScreenSmooth.clear();
     acFade.clear();
     townFade.clear();
+    lastOverlayMs = 0;
   }
 
   return {
