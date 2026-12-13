@@ -33,6 +33,12 @@ import {
   type ContinuousTrackState,
   type MotionTelemetrySummary,
 } from "../../../plugins/sdk/rtl-sdr-airspace-motion";
+import {
+  AIRSPACE_DEFAULT_LOCATION,
+  isAirspaceLocationId,
+  resolveAirspaceLocation,
+  type ResolvedAirspaceLocation,
+} from "../../../plugins/sdk/rtl-sdr-airspace-location";
 import { parseWeatherMeta } from "../../../plugins/sdk/rtl-sdr-airspace-weather-meta";
 import { instruments, RS_META_INSTRUMENT } from "../../../plugins/sdk/rtl-sdr-spectrum";
 import type { VizRtlSdrAircraft, VizRtlSdrFeed } from "../../../plugins/sdk/viz-contract";
@@ -44,9 +50,30 @@ import {
   updateAircraftLighting,
 } from "./rtl-sdr-airspace-aircraft";
 import { createEarthGroundScenery, createRangeOverlays } from "./rtl-sdr-airspace-earth-ground";
+import {
+  clearAirspaceLocationIntentIfNear,
+  peekAirspaceLocationIntent,
+} from "./rtl-sdr-airspace-location-intent";
 import { createAirspaceOverlay, formatRouteLine, type AircraftLabelInput } from "./rtl-sdr-airspace-overlay";
 import { createWeatherSkyScenery } from "./rtl-sdr-airspace-weather-sky";
 import { createSpectrumStage } from "./rtl-sdr-spectrum";
+
+/** Idle / default Sydney seed used by the pack and collector before a real origin lands. */
+export const AIRSPACE_IDLE_RECEIVER = {
+  lat: AIRSPACE_DEFAULT_LOCATION.lat,
+  lon: AIRSPACE_DEFAULT_LOCATION.lon,
+} as const;
+
+const AIRSPACE_PLUGIN_STORE = "rtl-sdr-airspace";
+const LOCATION_STORE_KEYS = [
+  "location",
+  "locationLat",
+  "locationLon",
+  "locationName",
+  "locationAirport",
+  "locationCity",
+  "locationCountry",
+] as const;
 
 function sceneryNetworkEnabled(): boolean {
   if (typeof process !== "undefined" && process.env.VITEST === "true") return false;
@@ -58,16 +85,56 @@ function sceneryNetworkEnabled(): boolean {
   return typeof fetch === "function";
 }
 
-/** Prefer a boot `/location` pin until packed meta catches up (avoids Sydney flash). */
+function coordsNear(
+  aLat: number,
+  aLon: number,
+  bLat: number,
+  bLon: number,
+  eps = 0.05,
+): boolean {
+  return Math.hypot(aLat - bLat, aLon - bLon) < eps;
+}
+
+/** Read a persisted Settings location synchronously (no network) for boot HUD/terrain. */
+export function readPersistedAirspaceLocation(): ResolvedAirspaceLocation | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const rawLoc = localStorage.getItem(`zoto-viz.plugin.${AIRSPACE_PLUGIN_STORE}.location`);
+    if (rawLoc === null) return null;
+    const cfg: Record<string, string> = {};
+    for (const key of LOCATION_STORE_KEYS) {
+      const v = localStorage.getItem(`zoto-viz.plugin.${AIRSPACE_PLUGIN_STORE}.${key}`);
+      if (v !== null) cfg[key] = v;
+    }
+    if (!isAirspaceLocationId(cfg.location)) cfg.location = "local";
+    return resolveAirspaceLocation(cfg);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Prefer a boot `/location` pin while packed meta still shows the idle Sydney seed.
+ * Once meta moves to a real different city (Settings / feed switch), abandon the pin
+ * so terrain and HUD coords follow on the first change — not after a second reload.
+ */
 export function resolveSceneryReceiver(
   metaLat: number,
   metaLon: number,
   pinned: { lat: number; lon: number } | null,
 ): { lat: number; lon: number; pinned: { lat: number; lon: number } | null } {
   if (!pinned) return { lat: metaLat, lon: metaLon, pinned: null };
-  const close = Math.hypot(metaLat - pinned.lat, metaLon - pinned.lon) < 0.05;
-  if (close) return { lat: metaLat, lon: metaLon, pinned: null };
-  return { lat: pinned.lat, lon: pinned.lon, pinned };
+  if (coordsNear(metaLat, metaLon, pinned.lat, pinned.lon)) {
+    return { lat: metaLat, lon: metaLon, pinned: null };
+  }
+  const metaIsIdleSydney = coordsNear(metaLat, metaLon, AIRSPACE_IDLE_RECEIVER.lat, AIRSPACE_IDLE_RECEIVER.lon);
+  const pinIsIdleSydney = coordsNear(pinned.lat, pinned.lon, AIRSPACE_IDLE_RECEIVER.lat, AIRSPACE_IDLE_RECEIVER.lon);
+  // Boot race: hold the GET/Settings pin while meta still paints the Sydney idle seed.
+  if (metaIsIdleSydney && !pinIsIdleSydney) {
+    return { lat: pinned.lat, lon: pinned.lon, pinned };
+  }
+  // Meta has a concrete non-pin origin (new Settings city / live feed) — follow it.
+  return { lat: metaLat, lon: metaLon, pinned: null };
 }
 
 /** Matches plugins/src/rtl-sdr-airspace/frontend/airspace.ts slot layout. */
@@ -368,32 +435,100 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   let lastCamPos: [number, number, number] = [0, 720, 1460];
   let lastSkyBright = 0.7;
   let lastFollowWeight = 0;
-  let lastReceiverLat = -33.874;
-  let lastReceiverLon = 151.206;
+  // Internal geometry may use the idle seed until GET/Settings lands; HUD stays pending
+  // so Sydney is never shown to the operator during that gap.
+  let lastReceiverLat = AIRSPACE_IDLE_RECEIVER.lat;
+  let lastReceiverLon = AIRSPACE_IDLE_RECEIVER.lon;
+  type BootPlace = {
+    name: string;
+    title: string;
+    airport: string;
+    iata: string;
+    city: string;
+    country: string;
+    source: "local" | "virtual";
+  };
+  let bootPlace: BootPlace | null = null;
   // Gate terrain / places until GET /location resolves so the first requests are not Sydney defaults.
   let locationGateOpen = !sceneryNetworkEnabled();
+  let locationHudReady = !sceneryNetworkEnabled();
   let pinnedOrigin: { lat: number; lon: number } | null = null;
+
+  const seeded = readPersistedAirspaceLocation();
+  if (seeded) {
+    pinnedOrigin = { lat: seeded.lat, lon: seeded.lon };
+    lastReceiverLat = seeded.lat;
+    lastReceiverLon = seeded.lon;
+    bootPlace = {
+      name: seeded.name,
+      title: seeded.title,
+      airport: seeded.airport,
+      iata: seeded.iata,
+      city: seeded.city,
+      country: seeded.country,
+      source: seeded.source,
+    };
+    // Settings already name a city — show it immediately; still wait on GET for terrain gate.
+    locationHudReady = true;
+  }
+
   if (sceneryNetworkEnabled()) {
     void apiFetch("/api/plugins/rtl-sdr-airspace/location")
       .then((res) => (res.ok ? res.json() : null))
-      .then((doc: { lat?: number; lon?: number } | null) => {
-        if (
-          doc &&
-          typeof doc.lat === "number" &&
-          Number.isFinite(doc.lat) &&
-          typeof doc.lon === "number" &&
-          Number.isFinite(doc.lon)
-        ) {
-          pinnedOrigin = { lat: doc.lat, lon: doc.lon };
-          lastReceiverLat = doc.lat;
-          lastReceiverLon = doc.lon;
-        }
-      })
+      .then(
+        (
+          doc: {
+            lat?: number;
+            lon?: number;
+            name?: string;
+            title?: string;
+            airport?: string;
+            iata?: string;
+            city?: string;
+            country?: string;
+            source?: string;
+          } | null,
+        ) => {
+          if (
+            doc &&
+            typeof doc.lat === "number" &&
+            Number.isFinite(doc.lat) &&
+            typeof doc.lon === "number" &&
+            Number.isFinite(doc.lon)
+          ) {
+            pinnedOrigin = { lat: doc.lat, lon: doc.lon };
+            lastReceiverLat = doc.lat;
+            lastReceiverLon = doc.lon;
+            const name = typeof doc.name === "string" && doc.name.trim() ? doc.name.trim() : bootPlace?.name || "";
+            const airport =
+              typeof doc.airport === "string" && doc.airport.trim()
+                ? doc.airport.trim()
+                : bootPlace?.airport || "";
+            const iata =
+              typeof doc.iata === "string" && doc.iata.trim()
+                ? doc.iata.trim().toUpperCase()
+                : bootPlace?.iata || "";
+            const city =
+              typeof doc.city === "string" && doc.city.trim() ? doc.city.trim() : bootPlace?.city || "";
+            const country =
+              typeof doc.country === "string" && doc.country.trim()
+                ? doc.country.trim()
+                : bootPlace?.country || "";
+            const title =
+              typeof doc.title === "string" && doc.title.trim()
+                ? doc.title.trim()
+                : bootPlace?.title || "";
+            const source = String(doc.source || "").toLowerCase() === "virtual" ? "virtual" : "local";
+            bootPlace = { name, title, airport, iata, city, country, source };
+          }
+        },
+      )
       .catch(() => {
-        /* fall through to packed meta receiver */
+        /* fall through to packed meta / seeded Settings location */
       })
       .finally(() => {
         locationGateOpen = true;
+        locationHudReady = true;
       });
   }
   let lastRangeKm = 50;
@@ -431,6 +566,32 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   function setLiveFeed(feed: VizRtlSdrFeed | undefined): void {
     liveFeed = feed;
     liveByHash.clear();
+    if (feed?.receiver && Number.isFinite(feed.receiver.lat) && Number.isFinite(feed.receiver.lon)) {
+      const lat = feed.receiver.lat;
+      const lon = feed.receiver.lon;
+      // Live feed origin is authoritative — drop a stale boot pin that disagrees so
+      // terrain / HUD coords move on the first location switch (not after a remount).
+      if (!pinnedOrigin || coordsNear(lat, lon, pinnedOrigin.lat, pinnedOrigin.lon)) {
+        pinnedOrigin = null;
+      } else {
+        pinnedOrigin = null;
+      }
+      lastReceiverLat = lat;
+      lastReceiverLon = lon;
+      locationHudReady = true;
+      locationGateOpen = true;
+      if (feed.locationName || feed.locationTitle) {
+        bootPlace = {
+          name: feed.locationName || bootPlace?.name || "",
+          title: feed.locationTitle || bootPlace?.title || "",
+          airport: feed.locationAirport || bootPlace?.airport || "",
+          iata: feed.locationIata || bootPlace?.iata || "",
+          city: feed.locationCity || bootPlace?.city || "",
+          country: feed.locationCountry || bootPlace?.country || "",
+          source: feed.source === "virtual" ? "virtual" : feed.source === "local" ? "local" : bootPlace?.source || "virtual",
+        };
+      }
+    }
     if (!feed?.aircraft) return;
     for (const ac of feed.aircraft) {
       liveByHash.set(trackKeyFromHash01(trackHash01(ac.icao)), ac);
@@ -593,10 +754,33 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     lastSourceMode = wx.sourceMode;
     lastPlayoutBufferS = wx.playoutBufferS;
 
+    // Settings / HUD PUT intent moves terrain + HUD immediately on the same switch.
+    const intent = peekAirspaceLocationIntent();
+    if (intent) {
+      pinnedOrigin = { lat: intent.lat, lon: intent.lon };
+      locationHudReady = true;
+      locationGateOpen = true;
+      bootPlace = {
+        name: intent.name || bootPlace?.name || "",
+        title: intent.title || bootPlace?.title || "",
+        airport: intent.airport || bootPlace?.airport || "",
+        iata: intent.iata || bootPlace?.iata || "",
+        city: intent.city || bootPlace?.city || "",
+        country: intent.country || bootPlace?.country || "",
+        source: intent.source || bootPlace?.source || "virtual",
+      };
+      // Drop the intent once packed meta / feed has caught up to the new city.
+      clearAirspaceLocationIntentIfNear(wx.receiverLat, wx.receiverLon);
+    }
+
     const resolved = resolveSceneryReceiver(wx.receiverLat, wx.receiverLon, pinnedOrigin);
-    pinnedOrigin = resolved.pinned;
-    const sceneryLat = resolved.lat;
-    const sceneryLon = resolved.lon;
+    // While an intent is still outstanding, it wins over lagging packed meta.
+    const activeIntent = peekAirspaceLocationIntent();
+    const sceneryLat = activeIntent ? activeIntent.lat : resolved.lat;
+    const sceneryLon = activeIntent ? activeIntent.lon : resolved.lon;
+    pinnedOrigin = activeIntent
+      ? { lat: activeIntent.lat, lon: activeIntent.lon }
+      : resolved.pinned;
     lastReceiverLat = sceneryLat;
     lastReceiverLon = sceneryLon;
 
@@ -1138,9 +1322,27 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       });
     }
 
-    const src: "local" | "virtual" | "sim" =
-      liveFeed?.source ?? (lastSourceMode === 2 ? "virtual" : lastSourceMode === 1 ? "local" : "sim");
-    const locName = liveFeed?.locationName || "Sydney, Australia";
+    const followingIntent = Boolean(peekAirspaceLocationIntent());
+    const locationPending = !locationHudReady && !liveFeed?.locationName && !bootPlace;
+    const src: "local" | "virtual" | "sim" = locationPending
+      ? "sim"
+      : followingIntent
+        ? bootPlace?.source ?? liveFeed?.source ?? "virtual"
+        : liveFeed?.source ??
+          bootPlace?.source ??
+          (lastSourceMode === 2 ? "virtual" : lastSourceMode === 1 ? "local" : "sim");
+    // Never fall back to the Sydney idle label while location is unresolved.
+    // While a Settings/HUD intent is outstanding, prefer bootPlace over a lagging feed.
+    const locName = followingIntent
+      ? bootPlace?.name || liveFeed?.locationName || ""
+      : liveFeed?.locationName ||
+        bootPlace?.name ||
+        (locationPending ? "" : "Airspace");
+    const locTitle = followingIntent
+      ? bootPlace?.title || liveFeed?.locationTitle
+      : liveFeed?.locationTitle || bootPlace?.title;
+    const hudLat = locationPending ? Number.NaN : lastReceiverLat;
+    const hudLon = locationPending ? Number.NaN : lastReceiverLon;
 
     const visiblePlaceIndices = airspaceOverlay.render({
       container,
@@ -1154,14 +1356,23 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         source: src,
         live: liveFeed ? liveFeed.live : lastLiveFlag,
         simulated: liveFeed ? liveFeed.simulated : lastSimFlag,
+        locationPending,
         locationName: locName,
-        locationTitle: liveFeed?.locationTitle,
-        locationAirport: liveFeed?.locationAirport,
-        locationIata: liveFeed?.locationIata,
-        locationCity: liveFeed?.locationCity,
-        locationCountry: liveFeed?.locationCountry,
-        lat: lastReceiverLat,
-        lon: lastReceiverLon,
+        locationTitle: locTitle,
+        locationAirport: followingIntent
+          ? bootPlace?.airport || liveFeed?.locationAirport
+          : liveFeed?.locationAirport || bootPlace?.airport,
+        locationIata: followingIntent
+          ? bootPlace?.iata || liveFeed?.locationIata
+          : liveFeed?.locationIata || bootPlace?.iata,
+        locationCity: followingIntent
+          ? bootPlace?.city || liveFeed?.locationCity
+          : liveFeed?.locationCity || bootPlace?.city,
+        locationCountry: followingIntent
+          ? bootPlace?.country || liveFeed?.locationCountry
+          : liveFeed?.locationCountry || bootPlace?.country,
+        lat: hudLat,
+        lon: hudLon,
         aircraftCount: renderedSlots.length,
         cameraPhase: lastDirectorPhase,
         followedCallsign,

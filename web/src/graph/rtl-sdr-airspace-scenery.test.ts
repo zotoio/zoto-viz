@@ -40,7 +40,7 @@ function makeFakeEarthTextures(lat: number, lon: number): EarthGroundTextures {
 }
 
 describe("rtl-sdr-airspace scenery", () => {
-  it("keeps a boot /location pin until packed meta catches up", () => {
+  it("keeps a boot /location pin until packed meta catches up from the Sydney idle seed", () => {
     const pin = { lat: -37.669, lon: 144.841 };
     const held = resolveSceneryReceiver(-33.874, 151.206, pin);
     expect(held.lat).toBeCloseTo(-37.669, 4);
@@ -49,6 +49,15 @@ describe("rtl-sdr-airspace scenery", () => {
     const caught = resolveSceneryReceiver(-37.67, 144.84, pin);
     expect(caught.pinned).toBeNull();
     expect(caught.lat).toBeCloseTo(-37.67, 4);
+  });
+
+  it("abandons a stale pin when meta moves to a different non-idle city", () => {
+    // Dubai pin + Singapore meta (Settings switch) must follow Singapore on the first change.
+    const pin = { lat: 25.2532, lon: 55.3657 };
+    const moved = resolveSceneryReceiver(1.3644, 103.9915, pin);
+    expect(moved.pinned).toBeNull();
+    expect(moved.lat).toBeCloseTo(1.3644, 4);
+    expect(moved.lon).toBeCloseTo(103.9915, 4);
   });
 
   it("retains distinct sweeps, clearing history on band or source changes", () => {
@@ -385,6 +394,18 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     cam.lookAt(0, 80, 0);
     cam.updateMatrixWorld(true);
 
+    const setLiveFeed = sc.root.userData.setLiveFeed as (feed: unknown) => void;
+    setLiveFeed({
+      mode: "adsb",
+      live: false,
+      simulated: true,
+      source: "local",
+      locationName: "Sydney, Australia",
+      locationTitle: "Sydney Kingsford Smith (SYD) · Sydney, Australia",
+      receiver: { lat: -33.874, lon: 151.206 },
+      aircraft: [],
+      spectrum: [],
+    });
     const updateOverlay = sc.root.userData.updateOverlay as (c: THREE.Camera, el: HTMLElement) => void;
     updateOverlay(cam, container);
 
