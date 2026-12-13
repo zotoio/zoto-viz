@@ -86,7 +86,12 @@ DEMO_ROUTES: dict[str, _RouteHit] = {
 
 
 def normalise_city_name(raw: str | None, *, airport_name: str | None = None) -> str | None:
-    """Prefer municipality; fall back to a cleaned airport name. Never invent cities."""
+    """Prefer municipality; fall back to a cleaned airport name. Never invent cities.
+
+    After stripping airport / international suffixes, keep the remaining phrase as-is
+    so multi-word cities like "Salt Lake City" and "Rio de Janeiro" are preserved.
+    Word-count heuristics are intentionally avoided — they truncate real city names.
+    """
     for candidate in (raw, airport_name):
         if not isinstance(candidate, str):
             continue
@@ -99,19 +104,7 @@ def normalise_city_name(raw: str | None, *, airport_name: str | None = None) -> 
         # Collapse ALL-CAPS municipality strings to title case (keep short tokens like "LA")
         if text.isupper() and len(text) > 3:
             text = text.title()
-        # Prefer the leading city token when the cleaned name still looks like
-        # "Sydney Kingsford Smith" (multi-word airport without municipality).
-        if candidate is airport_name and raw:
-            # Already tried municipality; this is fallback only.
-            pass
         if text:
-            # If still multi-token airport prose after stripping suffixes, take first token
-            # only when it looks like "CityName Something Something" (>2 tokens) and the
-            # municipality was empty — keep 1–2 token names intact ("Hong Kong", "New York").
-            parts = text.split()
-            if candidate is airport_name and not (raw and str(raw).strip()) and len(parts) > 2:
-                # e.g. "Sydney Kingsford Smith" → "Sydney"
-                text = parts[0]
             return text
     return None
 
@@ -238,15 +231,17 @@ def _worker(callsign: str, http_get: Callable[[str], tuple[int, Any]] | None) ->
     global _INFLIGHT_COUNT, _LAST_FETCH_AT
     key = _norm_callsign(callsign)
     try:
+        # Reserve the next outbound slot under the lock so concurrent workers cannot
+        # share the same start time (updating only after HTTP would race).
         with _LOCK:
-            # Polite spacing between outbound requests.
-            gap = ROUTE_MIN_INTERVAL_S - (time.monotonic() - _LAST_FETCH_AT)
-        if gap > 0:
-            time.sleep(gap)
+            now = time.monotonic()
+            start_at = max(now, _LAST_FETCH_AT + ROUTE_MIN_INTERVAL_S)
+            _LAST_FETCH_AT = start_at
+            wait = start_at - now
+        if wait > 0:
+            time.sleep(wait)
         hit = fetch_route_for_callsign(callsign, http_get=http_get)
         _cache_put(key, hit)
-        with _LOCK:
-            _LAST_FETCH_AT = time.monotonic()
     finally:
         with _LOCK:
             _INFLIGHT.discard(key)

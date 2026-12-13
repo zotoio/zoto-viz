@@ -41,16 +41,26 @@ QFA547_DOC = {
 def test_normalise_city_name_strips_airport_suffixes() -> None:
     assert routes.normalise_city_name("Sydney") == "Sydney"
     assert routes.normalise_city_name("  Melbourne  ") == "Melbourne"
+    assert routes.normalise_city_name(None, airport_name="Brisbane International Airport") == "Brisbane"
+    assert routes.normalise_city_name("HONG KONG") == "Hong Kong"
+    assert routes.normalise_city_name("Sydney Airport (SYD)", airport_name=None) == "Sydney"
+    # Prefer municipality over a long airport name.
     assert (
         routes.normalise_city_name(
-            None,
+            "Sydney",
             airport_name="Sydney Kingsford Smith International Airport",
         )
         == "Sydney"
     )
-    assert routes.normalise_city_name(None, airport_name="Brisbane International Airport") == "Brisbane"
-    assert routes.normalise_city_name("HONG KONG") == "Hong Kong"
-    assert routes.normalise_city_name("Sydney Airport (SYD)", airport_name=None) == "Sydney"
+    # Multi-word cities must survive airport-name fallback (no first-token truncation).
+    assert (
+        routes.normalise_city_name(None, airport_name="Salt Lake City International Airport")
+        == "Salt Lake City"
+    )
+    assert (
+        routes.normalise_city_name(None, airport_name="Rio de Janeiro International Airport")
+        == "Rio de Janeiro"
+    )
 
 
 def test_parse_adsbdb_route_extracts_cities_and_iata() -> None:
@@ -186,6 +196,35 @@ def test_negative_cache_for_unknown_callsign() -> None:
     )
     time.sleep(0.15)
     assert fetches == 0
+
+
+def test_rate_limiter_reserves_start_slots_atomically() -> None:
+    """Concurrent workers must not share the same outbound start slot."""
+    starts: list[float] = []
+    lock = threading.Lock()
+
+    def timed_get(_url: str):
+        with lock:
+            starts.append(time.monotonic())
+        time.sleep(0.02)
+        return 404, {"response": "unknown callsign"}
+
+    routes.enrich_aircraft_routes(
+        [
+            {"icao": "a1", "callsign": "GAP001", "lat": 0, "lon": 0},
+            {"icao": "a2", "callsign": "GAP002", "lat": 0, "lon": 0},
+        ],
+        simulated=False,
+        http_get=timed_get,
+    )
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and len(starts) < 2:
+        time.sleep(0.02)
+    assert len(starts) == 2
+    gap = abs(starts[1] - starts[0])
+    assert gap >= routes.ROUTE_MIN_INTERVAL_S * 0.9, f"request start gap {gap:.4f}s too small"
+    while routes._INFLIGHT_COUNT > 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
 
 
 def test_concurrency_cap_limits_inflight() -> None:
