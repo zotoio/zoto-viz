@@ -1,5 +1,5 @@
 /** Slot zero metadata shared by the sandbox pack and the host scenery. */
-export const RS_META_INSTRUMENT = 28;
+export const RS_META_INSTRUMENT = 30;
 export const RS_META_SWEEP = 29;
 export const RS_SPECTRUM_BINS = 63;
 

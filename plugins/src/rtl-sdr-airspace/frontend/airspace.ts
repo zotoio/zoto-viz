@@ -20,6 +20,7 @@ import {
   normaliseWeather,
   packWeatherMeta,
   RS_META_FOCUS_HASH,
+  RS_META_PLAYOUT_BUFFER_S,
   RS_META_RANGE_KM,
   RS_META_SHOW_AIRCRAFT_LABELS,
   RS_META_SHOW_GROUND_LABELS,
@@ -28,6 +29,7 @@ import {
   type WeatherOverrideMode,
 } from "plugins/sdk/rtl-sdr-airspace-weather-meta";
 import { instruments, RS_META_INSTRUMENT, RS_META_SWEEP, RS_SPECTRUM_BINS } from "plugins/sdk/rtl-sdr-spectrum";
+import { clampPlayoutBufferS, DEFAULT_PLAYOUT_BUFFER_S } from "plugins/sdk/rtl-sdr-airspace-motion";
 import { aircraftColour, harmonyHues, type HarmonyTemplate } from "./munsell";
 
 export { RS_HORIZ_METRES, RS_WORLD_SPAN } from "plugins/sdk/rtl-sdr-airspace-geo";
@@ -68,6 +70,8 @@ export type AirspaceOptions = {
   showAircraftLabels: boolean;
   rangeKm: number;
   weatherOverride: WeatherOverrideMode;
+  /** Target playout / tween buffer depth in seconds (default 30). */
+  playoutBufferSec: number;
 };
 
 const DEFAULT_OPTS: AirspaceOptions = {
@@ -80,6 +84,7 @@ const DEFAULT_OPTS: AirspaceOptions = {
   showAircraftLabels: true,
   rangeKm: 50,
   weatherOverride: "live",
+  playoutBufferSec: DEFAULT_PLAYOUT_BUFFER_S,
 };
 
 function parseBoolDefault(val: string | undefined, def: boolean): boolean {
@@ -103,6 +108,10 @@ export function parseAirspaceOptions(cfg: Record<string, string> | undefined): A
       : "live";
   const rangeNum = Number(cfg?.rangeKm);
   const rangeKm = Number.isFinite(rangeNum) && rangeNum >= 20 && rangeNum <= 200 ? rangeNum : DEFAULT_OPTS.rangeKm;
+  const playoutRaw = Number(cfg?.playoutBufferSec);
+  const playoutBufferSec = clampPlayoutBufferS(
+    Number.isFinite(playoutRaw) ? playoutRaw : DEFAULT_OPTS.playoutBufferSec,
+  );
   return {
     harmony,
     reducedMotion: cfg?.reducedMotion === "true" || cfg?.reducedMotion === "1",
@@ -113,6 +122,7 @@ export function parseAirspaceOptions(cfg: Record<string, string> | undefined): A
     showAircraftLabels: parseBoolDefault(cfg?.showAircraftLabels, true),
     rangeKm,
     weatherOverride,
+    playoutBufferSec,
   };
 }
 
@@ -253,6 +263,7 @@ export function packAirspaceSlots(
   meta[RS_META_WEATHER_OVERRIDE] = encodeWeatherOverride(opts.weatherOverride);
   meta[RS_META_SOURCE_MODE] =
     feed?.source === "virtual" ? 2 : feed?.source === "local" || (feed?.live && !feed.simulated) ? 1 : 0;
+  meta[RS_META_PLAYOUT_BUFFER_S] = opts.playoutBufferSec;
 
   let focusHash = 0;
   if (opts.focusAircraft) {

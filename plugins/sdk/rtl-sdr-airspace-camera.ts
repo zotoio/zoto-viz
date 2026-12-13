@@ -300,11 +300,11 @@ export function computeFollowPose(
   const aspect =
     viewAspect !== undefined && Number.isFinite(viewAspect) && viewAspect > 0.1 ? viewAspect : 16 / 9;
 
-  // Gentle breathing so the aerial camera ship feels alive rather than rigidly bolted.
-  const breathScale = reducedMotion ? 0.25 : 1.0;
-  const swayAngle = Math.sin(holdElapsed * 0.28) * 0.11 * breathScale;
-  const vertFloat = Math.sin(holdElapsed * 0.37 + 0.7) * 4.5 * breathScale;
-  const rollSympathy = ((ac.roll * Math.PI) / 180) * 10 * (reducedMotion ? 0.4 : 1.0);
+  // Subtle breathing so the aerial camera feels alive without injecting follow-cam jitter.
+  const breathScale = reducedMotion ? 0.2 : 1.0;
+  const swayAngle = Math.sin(holdElapsed * 0.2) * 0.055 * breathScale;
+  const vertFloat = Math.sin(holdElapsed * 0.27 + 0.7) * 2.0 * breathScale;
+  const rollSympathy = ((ac.roll * Math.PI) / 180) * 4.0 * (reducedMotion ? 0.35 : 1.0);
 
   const sizeFactor = Math.max(0.85, Math.min(1.45, (ac.visualScale || 12.5) / 12.5));
   const cosS = Math.cos(swayAngle);
@@ -515,7 +515,7 @@ export class AirspaceCameraDirector {
   }
 
   step(input: CameraDirectorInput): CameraDirectorPose {
-    const dt = Math.max(0, Math.min(0.25, Number.isFinite(input.dt) ? input.dt : 0));
+    const dt = Math.max(0, Math.min(0.1, Number.isFinite(input.dt) ? input.dt : 0));
     const timeScale = input.reducedMotion ? this.cfg.reducedMotionTimeScale : 1;
     const overviewHoldS = this.cfg.overviewHoldS * timeScale;
     const followHoldS = this.cfg.followHoldS * timeScale;
@@ -667,18 +667,15 @@ export class AirspaceCameraDirector {
             minAltAt(followedAc!.x, followedAc!.z),
           )
         : overviewPose;
-      const ex = lerp(this.transFrom.eye[0], goal.position[0], u);
-      const ez = lerp(this.transFrom.eye[2], goal.position[2], u);
-      this.eye[0] = ex;
-      this.eye[1] = Math.max(minAltAt(ex, ez), lerp(this.transFrom.eye[1], goal.position[1], u));
-      this.eye[2] = ez;
-      this.aim[0] = lerp(this.transFrom.aim[0], goal.target[0], u);
-      this.aim[1] = lerp(this.transFrom.aim[1], goal.target[1], u);
-      this.aim[2] = lerp(this.transFrom.aim[2], goal.target[2], u);
-      this.fov = lerp(this.transFrom.fov, goal.fov, u);
-      this.eyeV[0] = this.eyeV[1] = this.eyeV[2] = 0;
-      this.aimV[0] = this.aimV[1] = this.aimV[2] = 0;
-      this.fovV = 0;
+      const gx = lerp(this.transFrom.eye[0], goal.position[0], u);
+      const gz = lerp(this.transFrom.eye[2], goal.position[2], u);
+      const gy = Math.max(minAltAt(gx, gz), lerp(this.transFrom.eye[1], goal.position[1], u));
+      const ax = lerp(this.transFrom.aim[0], goal.target[0], u);
+      const ay = lerp(this.transFrom.aim[1], goal.target[1], u);
+      const az = lerp(this.transFrom.aim[2], goal.target[2], u);
+      const gf = lerp(this.transFrom.fov, goal.fov, u);
+      // Spring-track the blended resume goal so velocities carry into follow/overview.
+      this.stepSprings([gx, gy, gz], [ax, ay, az], gf, 2.4 * motionDamp, 2.8 * motionDamp, dt);
       this.followWeight = wantFollow ? u : 0;
       if (this.phaseElapsed >= resumeS) {
         this.phase = wantFollow ? "follow" : "overview";
@@ -691,8 +688,8 @@ export class AirspaceCameraDirector {
         overviewPose.position,
         overviewPose.target,
         overviewPose.fov,
-        2.2 * motionDamp,
-        2.6 * motionDamp,
+        1.55 * motionDamp,
+        1.85 * motionDamp,
         dt,
       );
       if (allowFollow) {
@@ -723,17 +720,8 @@ export class AirspaceCameraDirector {
       const ay = lerp(this.transFrom.aim[1], desired.target[1], u);
       const az = lerp(this.transFrom.aim[2], desired.target[2], u);
       const gf = lerp(this.transFrom.fov, desired.fov, u);
-
-      this.eye[0] = gx;
-      this.eye[1] = gy;
-      this.eye[2] = gz;
-      this.aim[0] = ax;
-      this.aim[1] = ay;
-      this.aim[2] = az;
-      this.fov = gf;
-      this.eyeV[0] = this.eyeV[1] = this.eyeV[2] = 0;
-      this.aimV[0] = this.aimV[1] = this.aimV[2] = 0;
-      this.fovV = 0;
+      // Critically-damped springs toward the moving blend — no hard snaps, velocities preserved into follow.
+      this.stepSprings([gx, gy, gz], [ax, ay, az], gf, 2.6 * motionDamp, 3.0 * motionDamp, dt);
       this.followWeight = u;
 
       if (this.phaseElapsed >= transitionS) {
@@ -751,12 +739,13 @@ export class AirspaceCameraDirector {
         input.aspect,
         minAltAt(followedAc.x, followedAc.z),
       );
+      // Soft follow springs: lag the airframe just enough to read as cinematic, not bolted-on.
       this.stepSprings(
         desired.position,
         desired.target,
         desired.fov,
-        2.8 * motionDamp,
-        4.4 * motionDamp,
+        1.55 * motionDamp,
+        2.15 * motionDamp,
         dt,
       );
       const floorY = minAltAt(this.eye[0], this.eye[2]);
@@ -779,18 +768,14 @@ export class AirspaceCameraDirector {
     } else if (this.phase === "to-overview") {
       this.phaseElapsed += dt;
       const u = smootherstep(this.phaseElapsed / Math.max(0.05, transitionS));
-      const ex = lerp(this.transFrom.eye[0], overviewPose.position[0], u);
-      const ez = lerp(this.transFrom.eye[2], overviewPose.position[2], u);
-      this.eye[0] = ex;
-      this.eye[1] = Math.max(minAltAt(ex, ez), lerp(this.transFrom.eye[1], overviewPose.position[1], u));
-      this.eye[2] = ez;
-      this.aim[0] = lerp(this.transFrom.aim[0], overviewPose.target[0], u);
-      this.aim[1] = lerp(this.transFrom.aim[1], overviewPose.target[1], u);
-      this.aim[2] = lerp(this.transFrom.aim[2], overviewPose.target[2], u);
-      this.fov = lerp(this.transFrom.fov, overviewPose.fov, u);
-      this.eyeV[0] = this.eyeV[1] = this.eyeV[2] = 0;
-      this.aimV[0] = this.aimV[1] = this.aimV[2] = 0;
-      this.fovV = 0;
+      const gx = lerp(this.transFrom.eye[0], overviewPose.position[0], u);
+      const gz = lerp(this.transFrom.eye[2], overviewPose.position[2], u);
+      const gy = Math.max(minAltAt(gx, gz), lerp(this.transFrom.eye[1], overviewPose.position[1], u));
+      const ax = lerp(this.transFrom.aim[0], overviewPose.target[0], u);
+      const ay = lerp(this.transFrom.aim[1], overviewPose.target[1], u);
+      const az = lerp(this.transFrom.aim[2], overviewPose.target[2], u);
+      const gf = lerp(this.transFrom.fov, overviewPose.fov, u);
+      this.stepSprings([gx, gy, gz], [ax, ay, az], gf, 2.2 * motionDamp, 2.5 * motionDamp, dt);
       this.followWeight = 1 - u;
 
       if (this.phaseElapsed >= transitionS) {

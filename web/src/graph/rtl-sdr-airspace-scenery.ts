@@ -298,6 +298,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   const trailRings = new Map<number, TrailRing>();
   const displayOpacity = new Float32Array(MAX_AIR);
   const displayScale = new Float32Array(MAX_AIR);
+  // Per-slot visual orientation (slerp) so a one-frame Hermite/heading glitch cannot snap the mesh 180°.
+  const orientQuats = Array.from({ length: MAX_AIR }, () => new THREE.Quaternion());
+  const orientReady = new Uint8Array(MAX_AIR);
 
   let liveFeed: VizRtlSdrFeed | undefined;
   const liveByHash = new Map<number, VizRtlSdrAircraft>();
@@ -316,6 +319,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   let lastLiveFlag = false;
   let lastSimFlag = true;
   let lastSourceMode = 0;
+  let lastPlayoutBufferS = 30;
   let lastDirectorPhase = "overview";
   let lastFollowedHash: number | null = null;
   let lastRecvKey = "";
@@ -358,7 +362,13 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const dist = Math.hypot(rs.x - camPos[0], rs.y - camPos[1], rs.z - camPos[2]);
       const targetScale = distanceAwareAircraftScale(dist, rs.rssi, rs.airframe);
       const prevS = displayScale[rs.index] ?? 0;
-      const s = prevS > 0.001 && dt > 0 ? dampEase(prevS, targetScale, dt, 0.28) : targetScale;
+      // dt===0 is the cameraPose refine pass: keep prior scale (never snap to a new target).
+      const s =
+        prevS > 0.001
+          ? dt > 0
+            ? dampEase(prevS, targetScale, dt, 0.42)
+            : prevS
+          : targetScale;
       displayScale[rs.index] = s;
 
       const sEff = s * (0.4 + rs.opacity * 0.6);
@@ -488,6 +498,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     lastShowAircraft = wx.showAircraftLabels;
     lastFocusHash = wx.focusHash;
     lastSourceMode = wx.sourceMode;
+    lastPlayoutBufferS = wx.playoutBufferS;
 
     // Reset continuous tracks & contrails cleanly when receiver location moves to a new city
     // or when rangeKm rescales world XZ (otherwise Hermite rubber-bands the rescale).
@@ -496,6 +507,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     if ((lastRecvKey && lastRecvKey !== recvKey) || (lastOverlayRangeKey >= 0 && rangeKey !== lastOverlayRangeKey)) {
       tracks.clear();
       trailRings.clear();
+      orientReady.fill(0);
     }
     lastRecvKey = recvKey;
 
@@ -627,6 +639,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
 
         let tr = tracks.get(trackKey);
         if (!tr) {
+          // Demo / simulated feeds seed ~30s of kinematic history so the sky is silky from frame 1.
+          // Live ADS-B ramps the playout delay from available samples without waiting for a full fill.
+          const seedHistoryS =
+            simFlag || lastSourceMode === 0 ? Math.min(lastPlayoutBufferS, 30) : 0;
           tr = createContinuousTrack(
             {
               t: simClock,
@@ -639,6 +655,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
               lifecycle,
             },
             horizMetres,
+            { targetDelayS: lastPlayoutBufferS, seedHistoryS },
           );
           tracks.set(trackKey, tr);
         } else {
@@ -678,8 +695,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const trState = tracks.get(row.hash);
       if (!trState) continue;
 
-      // Advance steady-rate continuous dead-reckoning pose every animation frame!
-      const pose = stepContinuousTrack(trState, simClock, safeDt, reducedMotion);
+      // Advance normalised ~30s playout / Hermite tween every animation frame.
+      const pose = stepContinuousTrack(trState, simClock, safeDt, reducedMotion, {
+        targetDelayS: lastPlayoutBufferS,
+      });
 
       // Requirement 5: seat aircraft strictly at `curvedGroundSurfaceY(x, z) + calibratedAltHeight`
       const surfaceY = earthGround.sampleSurfaceYAt(pose.x, pose.z);
@@ -702,10 +721,29 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         "YZX",
       );
       quat.setFromEuler(euler);
+      const prevQ = orientQuats[count]!;
+      if (!orientReady[count]) {
+        prevQ.copy(quat);
+        orientReady[count] = 1;
+      } else if (safeDt > 0) {
+        // Cap visual yaw rate (~90°/s) and ease toward the target so spurious 180° heading
+        // spikes never appear as an instant nose reverse on the airframe.
+        const ang = prevQ.angleTo(quat);
+        if (ang > 1e-5) {
+          const maxStep = ((90 * Math.PI) / 180) * safeDt;
+          const rateT = maxStep / ang;
+          const easeT = 1 - Math.exp(-safeDt / 0.16);
+          prevQ.slerp(quat, Math.min(1, easeT, rateT));
+        } else {
+          prevQ.copy(quat);
+        }
+      } else {
+        prevQ.copy(quat);
+      }
       pos.set(pose.x, worldY, pose.z);
       mesh.matrixAutoUpdate = true;
       mesh.position.copy(pos);
-      mesh.quaternion.copy(quat);
+      mesh.quaternion.copy(prevQ);
 
       updateAircraftLighting(
         mesh,
@@ -805,9 +843,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         rssi: row.rssi,
         liverySlot: row.livery,
         airframe: row.airframe,
-        gsKt: row.gsKt,
+        // Labels share the same tweened playout state as the airframe / follow-cam.
+        gsKt: pose.gsKt ?? trState.gsKt ?? row.gsKt,
         altFt: row.altFt,
-        vertRateFpm: row.vertFpm,
+        vertRateFpm: pose.vertRateFpm ?? trState.vertRateFpm ?? row.vertFpm,
         opacity: nextOp,
         cr: row.cr,
         cg: row.cg,
@@ -823,6 +862,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       pool.regionals[i]!.visible = false;
       displayOpacity[i] = dampEase(displayOpacity[i] ?? 0, 0, safeDt, 0.35);
       displayScale[i] = 0;
+      orientReady[i] = 0;
     }
 
     activeAircraft = nextTracked;
@@ -846,8 +886,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     const cameraMode = decodeCameraMode(ctx.read(SLOT_META, RS_META_CAMERA_MODE));
     const focusHash = lastFocusHash > 0 ? trackKeyFromHash01(lastFocusHash) : null;
 
+    // Cap camera dt like aircraft motion so hitch frames never whip the follow cam.
+    const camDt = Math.max(0, Math.min(0.1, Number.isFinite(ctx.dt) ? ctx.dt : 1 / 60));
     const out = director.step({
-      dt: ctx.dt,
+      dt: camDt,
       aspect: ctx.aspect,
       mode,
       cameraMode,
@@ -959,6 +1001,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         rangeKm: lastRangeKm,
         bufferDelayMs: lastMotionTelemetry.avgDelayMs,
         bufferJitterMs: lastMotionTelemetry.avgJitterMs,
+        bufferTargetMs: lastMotionTelemetry.avgTargetDelayMs,
+        bufferSpanMs: lastMotionTelemetry.avgBufferSpanMs,
         interpolatingCount: lastMotionTelemetry.interpolatingCount,
       },
     });

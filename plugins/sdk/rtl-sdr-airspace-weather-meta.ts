@@ -23,6 +23,8 @@ export const RS_META_FOCUS_HASH = 25;
 export const RS_META_WEATHER_OVERRIDE = 26;
 /** Active feed source: 0 = sim, 1 = local-rtlsdr, 2 = virtual-adsb. */
 export const RS_META_SOURCE_MODE = 27;
+/** Playout buffer target in seconds (0 = default 30s). */
+export const RS_META_PLAYOUT_BUFFER_S = 28;
 
 export type WeatherOverrideMode = "live" | "clear-day" | "sunset" | "overcast" | "storm" | "night";
 
@@ -193,6 +195,8 @@ export type ParsedWeatherMeta = VizRtlSdrWeather & {
   focusHash: number;
   weatherOverride: WeatherOverrideMode;
   sourceMode: number;
+  /** Target aircraft playout buffer depth in seconds (default 30). */
+  playoutBufferS: number;
 };
 
 export function parseWeatherMeta(read: (slot: number, index: number) => number): ParsedWeatherMeta {
@@ -215,6 +219,9 @@ export function parseWeatherMeta(read: (slot: number, index: number) => number):
   const effective = applyWeatherOverride(rawWeather, weatherOverride);
   const rawRange = read(0, RS_META_RANGE_KM);
   const rangeKm = rawRange >= 15 && rawRange <= 250 ? rawRange : 50;
+  const rawPlayout = read(0, RS_META_PLAYOUT_BUFFER_S);
+  const playoutBufferS =
+    rawPlayout >= 1 && rawPlayout <= 45 ? rawPlayout : 30;
   return {
     ...effective,
     receiverLat: Number.isFinite(receiverLat) ? receiverLat : DEFAULT_RECV.lat,
@@ -226,6 +233,7 @@ export function parseWeatherMeta(read: (slot: number, index: number) => number):
     focusHash: read(0, RS_META_FOCUS_HASH),
     weatherOverride,
     sourceMode: Math.round(read(0, RS_META_SOURCE_MODE)),
+    playoutBufferS,
   };
 }
 

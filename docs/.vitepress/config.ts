@@ -19,6 +19,7 @@ export default defineConfig({
       { text: "Views and motion", link: "/motion" },
       { text: "Camera and privacy", link: "/camera" },
       { text: "Data sources", link: "/sources" },
+      { text: "RTL-SDR signal sweep (zoto)", link: "/rtl-sdr-signal-sweep-zoto" },
       { text: "Nest cameras (SDM)", link: "/sdm" },
       { text: "Plugins", link: "/plugins" },
       { text: "TypeScript plugins", link: "/plugins-ts" },

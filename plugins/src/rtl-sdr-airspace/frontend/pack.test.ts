@@ -35,6 +35,19 @@ describe("rtl-sdr-airspace pack", () => {
     expect(packAirspaceSlots(undefined, frame, opts, 6, 2)[5]).not.toEqual(demo[5]);
   });
 
+  it("keeps playout delay separate from the instrument selector", () => {
+    const opts = parseAirspaceOptions({ feed: "adsb", playoutBufferSec: "1" });
+    const frame = { t: 1, dt: 1, audio: 0, packets: [], rf: [], talkers: [], headlines: [] };
+    expect(packAirspaceSlots(undefined, frame, opts, 1, 2)[0]![RS_META_INSTRUMENT]).toBe(0);
+  });
+
+  it("parses playoutBufferSec with a 30s default", () => {
+    expect(parseAirspaceOptions({}).playoutBufferSec).toBe(30);
+    expect(parseAirspaceOptions({ playoutBufferSec: "30" }).playoutBufferSec).toBe(30);
+    expect(parseAirspaceOptions({ playoutBufferSec: "12" }).playoutBufferSec).toBe(12);
+    expect(parseAirspaceOptions({ playoutBufferSec: "99" }).playoutBufferSec).toBe(45);
+  });
+
   it("eases aircraft tracks without popping", () => {
     resetAirspaceTracks();
     const opts = parseAirspaceOptions({ harmony: "Y", reducedMotion: "true", feed: "adsb" });
