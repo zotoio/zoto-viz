@@ -2,13 +2,14 @@ id: rtl-sdr-airspace
 name: RTL-SDR Airspace
 version: 1
 hint: >-
-  Live ADS-B airspace and rtl_power spectrum from an RTL2838U / R820T dongle (readsb + rtl_power),
-  with calm Three.js beacons and ridge waterfalls. Switch feed in the cog; falls back to Sydney demo
-  traffic when no dongle or decoder is present — never blocks on Preview.
+  Live ADS-B airspace (local RTL2838U dongle or Virtual ADS-B Location anywhere on Earth) and
+  rtl_power spectrum on a curved satellite Earth with live Open-Meteo weather, realistic 3D liveries,
+  live telemetry labels, and town names on stalks.
 description: >-
-  Collector drives readsb (1090 MHz JSON, auto gain, no network ports) or one-shot rtl_power sweeps
-  (FM 87.5–108 MHz or AU ISM 915–928 MHz) with mutually exclusive dongle access. The host scenery
-  renders interpolated trails; Munsell Y-harmony colours encode altitude and climb.
+  Collector drives readsb (1090 MHz JSON, auto gain, no network ports), live public web ADS-B feeds
+  around any searched virtual location, or one-shot rtl_power sweeps (FM 87.5–108 MHz or AU ISM
+  915–928 MHz). Host scenery renders steady-rate 3D aircraft, curved multi-LOD satellite Earth to the
+  horizon, live telemetry callouts, and decluttered town labels on stalks.
 capabilities:
   - viz.read
   - viz.write
@@ -43,24 +44,42 @@ viz:
         lon: 151.206
       spectrum: []
       aircraft:
+        - icao: "7c5b34"
+          callsign: RXA123
+          lat: -33.92
+          lon: 151.16
+          altFt: 3200
+          track: 342
+          gsKt: 195
+          vertRateFpm: -450
+          rssi: 0.91
+        - icao: "7c4519"
+          callsign: VOZ876
+          lat: -33.82
+          lon: 151.08
+          altFt: 11500
+          track: 255
+          gsKt: 310
+          vertRateFpm: 1450
+          rssi: 0.78
+        - icao: "7c2f41"
+          callsign: JST414
+          lat: -33.96
+          lon: 151.31
+          altFt: 24000
+          track: 45
+          gsKt: 420
+          vertRateFpm: 250
+          rssi: 0.74
         - icao: "7c6db2"
           callsign: QFA547
           lat: -33.66
           lon: 151.125
-          altFt: 8300
+          altFt: 36000
           track: 170.4
-          gsKt: 287
-          vertRateFpm: -896
-          rssi: 0.82
-        - icao: "7c4519"
-          callsign: VOZ876
-          lat: -33.82
-          lon: 151.18
-          altFt: 12000
-          track: 250
-          gsKt: 420
-          vertRateFpm: 640
-          rssi: 0.55
+          gsKt: 465
+          vertRateFpm: 0
+          rssi: 0.86
 config:
   - key: feed
     label: RF feed
@@ -84,6 +103,41 @@ config:
     hint: >-
       Auto alternates between full-airspace overview and cinematic aircraft tracking shots.
       Dragging or zooming yields camera control automatically.
+  - key: focusAircraft
+    label: focus aircraft
+    type: text
+    default: ""
+    hint: Callsign or ICAO hex to lock Follow camera onto a specific aircraft (leave empty for automatic cycling).
+  - key: showAircraftLabels
+    label: aircraft labels
+    type: boolean
+    default: true
+    hint: Show per-aircraft live telemetry callout tags (callsign, altitude/FL, speed, heading, lat/lon).
+  - key: showGroundLabels
+    label: town labels
+    type: boolean
+    default: true
+    hint: Show major towns, suburbs, airports, and landmarks on vertical stalks over the curved Earth.
+  - key: rangeKm
+    label: radar range (km)
+    type: number
+    default: 50
+    min: 25
+    max: 150
+    step: 5
+    hint: Horizontal radar radius in kilometres (25–150 km).
+  - key: weatherOverride
+    label: weather / sky
+    type: select
+    default: live
+    values:
+      - [live, Live Open-Meteo weather]
+      - [clear-day, Clear daytime]
+      - [sunset, Golden sunset]
+      - [overcast, Overcast clouds]
+      - [storm, Thunderstorm]
+      - [night, Clear night]
+    hint: Drive sky lighting and clouds from live Open-Meteo weather at the active location, or preview a preset.
   - key: reducedMotion
     label: reduced motion
     type: boolean
