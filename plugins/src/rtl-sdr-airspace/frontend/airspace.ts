@@ -12,7 +12,12 @@ import {
   RS_META_CAMERA_MODE,
   type AirspaceCameraMode,
 } from "plugins/sdk/rtl-sdr-airspace-camera";
-import { mapCallsignToLivery, trackHash01, vertRateNorm } from "plugins/sdk/rtl-sdr-airspace-livery";
+import {
+  mapCallsignToLivery,
+  packLiverySlot,
+  trackHash01,
+  vertRateNorm,
+} from "plugins/sdk/rtl-sdr-airspace-livery";
 import {
   resolveAirspaceLocation,
   type ResolvedAirspaceLocation,
@@ -335,7 +340,7 @@ export function packAirspaceSlots(
     row[base + 3] = displayRssi;
     // Pack −1 when track is not confident so scenery never falls back to 0° North.
     row[base + 4] = st.trackConfident ? st.track / 360 : -1;
-    row[base + 5] = (liveryId as number) / 10;
+    row[base + 5] = packLiverySlot(liveryId);
     row[base + 6] = airframe;
     row[base + 7] = vertRateNorm(vert);
     row[base + 8] = trackHash01(st.icao);

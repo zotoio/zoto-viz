@@ -6,12 +6,38 @@ export type LiveryTextureSet = {
   fuselageRoughnessMap: THREE.CanvasTexture | null;
   fuselageMetalnessMap: THREE.CanvasTexture | null;
   fuselageEmissiveMap: THREE.CanvasTexture | null;
+  /**
+   * Port (−Z) tail face — horizontally mirrored albedo so titles read LTR from outside
+   * (nose sits screen-left on that view). Same mesh UVs as starboard; do not use DoubleSide.
+   */
+  tailMapPort: THREE.CanvasTexture | null;
+  /** Starboard (+Z) tail face — canonical orientation (leading edge = +U). */
+  tailMapStarboard: THREE.CanvasTexture | null;
+  /** Alias for the canonical (starboard) map. */
   tailMap: THREE.CanvasTexture | null;
   wingMap: THREE.CanvasTexture | null;
   fanBladeMap: THREE.CanvasTexture | null;
   propBlurMap: THREE.CanvasTexture | null;
   dispose(): void;
 };
+
+/**
+ * Port (−Z) is viewed looking along +Z: nose (+X) falls on screen-left, so a canonical LTR
+ * albedo reads backwards. That flank therefore samples a horizontally mirrored albedo.
+ * Starboard (+Z) uses the canonical texture (nose on screen-right → LTR naturally).
+ * Do not flip mesh UVs — that would reverse forward-facing emblems (kangaroo / koru / kris).
+ */
+export function tailSideUsesMirroredTexture(side: 1 | -1): boolean {
+  return side === -1;
+}
+
+/**
+ * Fuselage port flank paints titles with `scale(-1,1)` so cylindrical UVs read nose→tail
+ * left-to-right from outside; starboard paints upright.
+ */
+export function fuselageFlankPaintsMirroredText(isStarboard: boolean): boolean {
+  return !isStarboard;
+}
 
 function makeCanvas(w: number, h: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
   if (typeof document === "undefined") return null;
@@ -239,11 +265,42 @@ function paintFuselageFlank(
     ctx.fill();
     drawTextAt("AirAsia", 0.33, -bandH * 0.16, "italic 800 32px 'Helvetica Neue', Arial, sans-serif", "#e30613", "center");
   } else {
-    // Executive modern blue/slate cheatline
+    // Data-driven commercial / cargo / regional: cheatline + title from the livery table
     ctx.fillStyle = spec.cheatline;
     ctx.fillRect(W * 0.08, bandH * 0.04, W * 0.78, 7);
     ctx.fillStyle = spec.accent;
     ctx.fillRect(W * 0.08, -bandH * 0.01, W * 0.78, 3);
+    // Soft aft colour wrap using tail colour
+    ctx.fillStyle = spec.tail;
+    ctx.globalAlpha = 0.92;
+    ctx.beginPath();
+    ctx.moveTo(0, -bandH * 0.55);
+    ctx.lineTo(W * 0.2, -bandH * 0.55);
+    ctx.lineTo(W * 0.12, bandH * 0.55);
+    ctx.lineTo(0, bandH * 0.55);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    const title = spec.titleText || "AIRLINE";
+    const fontSize = title.length > 12 ? 18 : title.length > 8 ? 22 : 28;
+    drawTextAt(
+      title,
+      0.36,
+      -bandH * 0.17,
+      `700 ${fontSize}px 'Helvetica Neue', Arial, sans-serif`,
+      spec.cheatline,
+      "center",
+    );
+    if (spec.subtitleText) {
+      drawTextAt(
+        spec.subtitleText,
+        0.36,
+        bandH * 0.06,
+        "600 12px 'Helvetica Neue', Arial, sans-serif",
+        spec.accent,
+        "center",
+      );
+    }
   }
 
   // Subtle fuselage station panel lines (aircraft skin seams)
@@ -450,14 +507,18 @@ function buildFuselageTextures(spec: LiverySpec): {
 /**
  * Paint vertical tail fin texture (512×512):
  *   x=0 is trailing edge (-X), x=W is leading edge (+X, forward)
- *   y=0 is top tip, y=H is root.
+ *   y=0 is tip, y=H is root (v increases root→tip in mesh UVs — canvas y is flipped at sample via vf).
+ *
+ * When `mirrorX` is true the finished canvas is flipped horizontally for the port face so
+ * titles read correctly from outside without DoubleSide or flipped mesh UVs.
  */
-function buildTailTexture(spec: LiverySpec): THREE.CanvasTexture | null {
+function buildTailTexture(spec: LiverySpec, mirrorX = false): THREE.CanvasTexture | null {
   const S = 512;
   const res = makeCanvas(S, S);
   if (!res) return null;
   const { canvas, ctx } = res;
   const lid = spec.id;
+  const emblem = spec.tailEmblem;
 
   // Tail base colour + subtle vertical lighting shading
   const bg = ctx.createLinearGradient(0, 0, S, S);
@@ -466,7 +527,7 @@ function buildTailTexture(spec: LiverySpec): THREE.CanvasTexture | null {
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, S, S);
 
-  if (lid === LiveryId.Qantas) {
+  if (lid === LiveryId.Qantas || lid === LiveryId.QantasFreight || emblem === "kangaroo") {
     // Iconic Qantas leaping white Flying Kangaroo silhouette on Qantas Red tail
     ctx.save();
     ctx.fillStyle = "#ffffff";
@@ -643,10 +704,51 @@ function buildTailTexture(spec: LiverySpec): THREE.CanvasTexture | null {
     ctx.fillStyle = "#ffffff";
     ctx.font = "italic 900 100px 'Helvetica Neue', Arial, sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText("AirAsia", S * 0.5, S * 0.56);
+    ctx.fillText(spec.tailText || "AirAsia", S * 0.5, S * 0.56);
+    ctx.restore();
+  } else if (emblem === "text") {
+    ctx.save();
+    ctx.fillStyle = "#ffffff";
+    const label = spec.tailText || spec.titleText || "AIR";
+    const size = label.length > 8 ? 64 : label.length > 4 ? 88 : 108;
+    ctx.font = `italic 900 ${size}px 'Helvetica Neue', Arial, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.translate(S * 0.5, S * 0.5);
+    ctx.rotate(-0.28);
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
+  } else if (emblem === "monogram") {
+    ctx.save();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 140px 'Helvetica Neue', Arial, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(spec.tailText || "XX", S * 0.52, S * 0.48);
+    ctx.fillStyle = spec.accent;
+    ctx.fillRect(S * 0.18, S * 0.78, S * 0.64, 14);
+    ctx.restore();
+  } else if (emblem === "chevron") {
+    ctx.save();
+    ctx.fillStyle = spec.accent;
+    ctx.beginPath();
+    ctx.moveTo(S * 0.1, S);
+    ctx.lineTo(S * 0.42, S);
+    ctx.lineTo(S * 0.95, S * 0.18);
+    ctx.lineTo(S * 0.72, S * 0.18);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.moveTo(S * 0.04, S);
+    ctx.lineTo(S * 0.12, S);
+    ctx.lineTo(S * 0.72, S * 0.18);
+    ctx.lineTo(S * 0.65, S * 0.18);
+    ctx.closePath();
+    ctx.fill();
     ctx.restore();
   } else {
-    // Crisp modern diagonal stripe for generic commercial traffic
+    // Crisp modern diagonal stripe + optional monogram for generic commercial traffic
     ctx.fillStyle = spec.accent;
     ctx.beginPath();
     ctx.moveTo(S * 0.12, S);
@@ -655,6 +757,13 @@ function buildTailTexture(spec: LiverySpec): THREE.CanvasTexture | null {
     ctx.lineTo(S * 0.62, S * 0.15);
     ctx.closePath();
     ctx.fill();
+    if (spec.tailText) {
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "800 72px 'Helvetica Neue', Arial, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(spec.tailText, S * 0.48, S * 0.42);
+    }
   }
 
   // Authentic vertical rudder hinge seam & control horn trim lines
@@ -672,6 +781,15 @@ function buildTailTexture(spec: LiverySpec): THREE.CanvasTexture | null {
   le.addColorStop(1, "rgba(240,245,250,0.95)");
   ctx.fillStyle = le;
   ctx.fillRect(S * 0.92, 0, S * 0.08, S);
+
+  if (mirrorX) {
+    const flipped = makeCanvas(S, S);
+    if (!flipped) return makeTex(canvas, true);
+    flipped.ctx.translate(S, 0);
+    flipped.ctx.scale(-1, 1);
+    flipped.ctx.drawImage(canvas, 0, 0);
+    return makeTex(flipped.canvas, true);
+  }
 
   return makeTex(canvas, true);
 }
@@ -841,7 +959,9 @@ export function getLiveryTextures(spec: LiverySpec): LiveryTextureSet {
   if (sharedPropTex === undefined) sharedPropTex = buildPropBlurTexture();
 
   const fuse = buildFuselageTextures(spec);
-  const tailMap = buildTailTexture(spec);
+  // Port needs the mirrored albedo; starboard keeps the canonical paint.
+  const tailMapPort = buildTailTexture(spec, true);
+  const tailMapStarboard = buildTailTexture(spec, false);
   const wingMap = buildWingTexture(spec);
 
   const set: LiveryTextureSet = {
@@ -849,7 +969,9 @@ export function getLiveryTextures(spec: LiverySpec): LiveryTextureSet {
     fuselageRoughnessMap: fuse.roughness,
     fuselageMetalnessMap: fuse.metalness,
     fuselageEmissiveMap: fuse.emissive,
-    tailMap,
+    tailMapPort,
+    tailMapStarboard,
+    tailMap: tailMapStarboard,
     wingMap,
     fanBladeMap: sharedFanTex,
     propBlurMap: sharedPropTex,
@@ -858,7 +980,8 @@ export function getLiveryTextures(spec: LiverySpec): LiveryTextureSet {
       fuse.roughness?.dispose();
       fuse.metalness?.dispose();
       fuse.emissive?.dispose();
-      tailMap?.dispose();
+      tailMapPort?.dispose();
+      tailMapStarboard?.dispose();
       wingMap?.dispose();
     },
   };

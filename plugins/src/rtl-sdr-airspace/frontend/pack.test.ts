@@ -7,7 +7,7 @@ import {
   RS_HORIZ_METRES,
   RS_WORLD_SPAN,
 } from "./airspace";
-import { LiveryId, mapCallsignToLivery } from "plugins/sdk/rtl-sdr-airspace-livery";
+import { LiveryId, mapCallsignToLivery, packLiverySlot } from "plugins/sdk/rtl-sdr-airspace-livery";
 import { instruments, RS_META_INSTRUMENT, RS_META_PEAK_MHZ, RS_META_SWEEP } from "plugins/sdk/rtl-sdr-spectrum";
 import { RS_META_RECV_LAT, RS_META_RECV_LON, RS_META_SOURCE_MODE } from "plugins/sdk/rtl-sdr-airspace-weather-meta";
 import { aircraftColour, harmonyHues } from "./munsell";
@@ -222,7 +222,7 @@ describe("rtl-sdr-airspace pack", () => {
     ingestRtlFeed(frame, 1, opts);
     const slots = packAirspaceSlots(frame.rtlsdr, frame, opts, 0, 16 / 9);
     expect(mapCallsignToLivery("QFA547").liveryId).toBe(LiveryId.Qantas);
-    expect(slots[1]![5]).toBeCloseTo(LiveryId.Qantas / 10, 5);
+    expect(slots[1]![5]).toBeCloseTo(packLiverySlot(LiveryId.Qantas), 5);
     expect(slots[1]![8]).toBeGreaterThan(0);
     expect(slots[1]![9]).toBeGreaterThan(0);
   });
