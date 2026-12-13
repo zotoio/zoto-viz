@@ -40,6 +40,12 @@ export type BufferedTelemetrySample = {
   y: number;
   z: number;
   heading: number;
+  /**
+   * False when the knot was created without a confident ADS-B track (or before the first
+   * confident heading arrived). Hermite endpoint velocity then uses the chord direction
+   * instead of the placeholder heading (never treat missing track as 0° North).
+   */
+  headingKnown: boolean;
   gsKt: number;
   vertRateFpm: number;
   speedWorld: number;
@@ -178,6 +184,10 @@ export type ContinuousTrackState = {
   /** Position at the start of the recent-displacement window. */
   recentDisplaceX0: number;
   recentDisplaceZ0: number;
+  /** Radar span (metres) used for world-unit thresholds & speed conversion. */
+  horizMetres: number;
+  /** Low-pass filtered rendered yaw rate (deg/s) driving bank angle. */
+  yawRateDegPerS: number;
 };
 
 /** Legacy helper default for {@link sampleDelayedPose}. */
@@ -211,13 +221,33 @@ const DELAY_RAMP_EXPAND_SLEW_PER_S = 0.5;
 const DELAY_SHRINK_SLEW_PER_S = 0.08;
 const RESIDUAL_DECAY_TAU_S = 0.85;
 
-/** ~4.5 m dead-band so heading-only jitter never injects zero-displacement knots (~0.072 wu). */
+/** ~4.5 m dead-band at the default 50 km radar span (see {@link positionDedupWu}). */
 export const POSITION_DEDUP_WU = 4.5 / RS_METRES_PER_WORLD_UNIT;
 /** Groundspeed below this → freeze heading / hold when also barely displacing. */
 export const SLOW_GS_KT = 5.0;
-/** Net displacement over {@link SLOW_DISPLACE_WINDOW_S} below this (~15 m) → treat as stationary. */
+/** Net displacement over {@link SLOW_DISPLACE_WINDOW_S} below this (~15 m) at default span. */
 export const SLOW_DISPLACE_WU = 15.0 / RS_METRES_PER_WORLD_UNIT;
 export const SLOW_DISPLACE_WINDOW_S = 3.0;
+/** Bank deg per deg/s of filtered rendered yaw rate. */
+const BANK_PER_YAW_RATE = 5.2;
+/** Low-pass time constant for rendered yaw rate → bank (seconds). */
+const YAW_RATE_FILTER_TAU_S = 1.2;
+
+/** Convert a physical length (metres) into world units for the active radar span. */
+export function metresToWorldUnits(metres: number, horizMetres: number = RS_HORIZ_METRES): number {
+  const span = Math.max(10_000, Number.isFinite(horizMetres) ? horizMetres : RS_HORIZ_METRES);
+  return metres * (RS_WORLD_SPAN / span);
+}
+
+/** Position dedup dead-band in world units (~4.5 m), scaled to `horizMetres`. */
+export function positionDedupWu(horizMetres: number = RS_HORIZ_METRES): number {
+  return metresToWorldUnits(4.5, horizMetres);
+}
+
+/** Slow/taxi displacement threshold in world units (~15 m), scaled to `horizMetres`. */
+export function slowDisplaceWu(horizMetres: number = RS_HORIZ_METRES): number {
+  return metresToWorldUnits(15.0, horizMetres);
+}
 /** Prefer smoothed trajectory tangent heading above this airspeed (~18 kt). */
 export const TANGENT_HEADING_MIN_KT = 18.0;
 /** ADS-B interval above this triggers sparse capture-window extension. */
@@ -234,11 +264,24 @@ export function wrapRadians(r: number): number {
   return a;
 }
 
+/** Shortest-arc signed delta in (−180, 180]; non-finite → 0. O(1) — never loops on huge inputs. */
+export function shortestHeadingDeltaDeg(d: number): number {
+  if (!Number.isFinite(d)) return 0;
+  let x = d % 360;
+  if (x > 180) x -= 360;
+  else if (x < -180) x += 360;
+  return x;
+}
+
+/**
+ * Unwrap `b` onto the branch nearest `a` (shortest-arc). Non-finite inputs are guarded so
+ * callers never hang on NaN / Infinity / enormous deltas.
+ */
 export function unwrapHeadingDeg(a: number, b: number): number {
-  let d = b - a;
-  while (d > 180) d -= 360;
-  while (d < -180) d += 360;
-  return a + d;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) {
+    return Number.isFinite(a) ? a : 0;
+  }
+  return a + shortestHeadingDeltaDeg(b - a);
 }
 
 /** Shortest-path heading lerp in degrees. */
@@ -247,12 +290,20 @@ export function lerpHeadingDeg(a: number, b: number, t: number): number {
   return a + (bUnwrapped - a) * t;
 }
 
+/** Classic smoothstep in [edge0, edge1] → [0, 1]. */
+export function smoothstep(edge0: number, edge1: number, x: number): number {
+  if (!(edge1 > edge0)) return x >= edge1 ? 1 : 0;
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
 /**
  * Softly blend Hermite spline tangent heading into the ADS-B track heading.
  *
  * When the cubic overshoots and the instantaneous tangent reverses (~180° from track),
  * blending would yank the nose around even though position still advances along-track.
- * Only blend when the shortest-arc delta stays within `maxDeltaDeg`.
+ * Weight ramps from full `blendWeight` at ≤35° delta down to 0 at `maxDeltaDeg` (default 70°)
+ * via smoothstep — no discontinuous jump at the gate.
  */
 export function blendTrackAndTangentHeading(
   interpHdg: number,
@@ -263,9 +314,10 @@ export function blendTrackAndTangentHeading(
 ): number {
   const track = normalizeHeadingDeg(interpHdg);
   if (!(horizSpeed > 0.25)) return track;
-  const delta = Math.abs(unwrapHeadingDeg(track, tangentHdg) - track);
-  if (!(delta <= maxDeltaDeg)) return track;
-  const w = Math.max(0, Math.min(1, blendWeight));
+  const delta = Math.abs(shortestHeadingDeltaDeg(tangentHdg - track));
+  const fade = 1 - smoothstep(35, maxDeltaDeg, delta);
+  const w = Math.max(0, Math.min(1, blendWeight)) * fade;
+  if (!(w > 1e-6)) return track;
   return normalizeHeadingDeg(lerpHeadingDeg(track, tangentHdg, w));
 }
 
@@ -355,6 +407,7 @@ function buildBufferedSample(
     y: number;
     z: number;
     heading: number;
+    headingKnown?: boolean;
     gsKt: number;
     vertRateFpm: number;
     lifecycle: number;
@@ -363,7 +416,10 @@ function buildBufferedSample(
 ): BufferedTelemetrySample {
   const gsKt = Math.max(0, Number.isFinite(sample.gsKt) ? sample.gsKt : 0);
   const vertRateFpm = Number.isFinite(sample.vertRateFpm) ? sample.vertRateFpm : 0;
-  const heading = normalizeHeadingDeg(Number.isFinite(sample.heading) ? sample.heading : 0);
+  const headingKnown = sample.headingKnown !== false && Number.isFinite(sample.heading);
+  const heading = headingKnown
+    ? normalizeHeadingDeg(sample.heading)
+    : normalizeHeadingDeg(Number.isFinite(sample.heading) ? sample.heading : 0);
   const speedWorld = gsKtToWorldSpeed(gsKt, horizMetres);
   const [ux, uz] = headingToUnitXZ(heading);
   const vy = vertRateFpmToWorldVy(vertRateFpm);
@@ -373,6 +429,7 @@ function buildBufferedSample(
     y: sample.y,
     z: sample.z,
     heading,
+    headingKnown,
     gsKt,
     vertRateFpm,
     speedWorld,
@@ -381,6 +438,19 @@ function buildBufferedSample(
     vz: uz * speedWorld,
     lifecycle: sample.lifecycle,
   };
+}
+
+/** Backfill preceding unknown-heading knots once the first confident ADS-B track arrives. */
+function backfillUnknownHeadings(tr: ContinuousTrackState, headingDeg: number): void {
+  const hdg = normalizeHeadingDeg(headingDeg);
+  const [ux, uz] = headingToUnitXZ(hdg);
+  for (const s of tr.buffer) {
+    if (s.headingKnown) continue;
+    s.heading = hdg;
+    s.headingKnown = true;
+    s.vx = ux * s.speedWorld;
+    s.vz = uz * s.speedWorld;
+  }
 }
 
 /** Create a per-aircraft timestamped telemetry playout buffer initialized with the first fix. */
@@ -398,6 +468,7 @@ export function createContinuousTrack(
       y: sample.y,
       z: sample.z,
       heading,
+      headingKnown: headingValid,
       gsKt: sample.gsKt,
       vertRateFpm: sample.vertRateFpm,
       lifecycle: sample.lifecycle,
@@ -436,7 +507,7 @@ export function createContinuousTrack(
     vy: first.vy,
     vz: first.vz,
     heading: first.heading,
-    pitch: pitchFromVy(first.vy, first.speedWorld),
+    pitch: pitchFromPhysical(first.vertRateFpm, first.gsKt),
     roll: 0,
     lifecycle: first.lifecycle,
     targetLifecycle: first.lifecycle,
@@ -452,6 +523,8 @@ export function createContinuousTrack(
     recentDisplaceT0: sample.t,
     recentDisplaceX0: first.x,
     recentDisplaceZ0: first.z,
+    horizMetres,
+    yawRateDegPerS: 0,
   };
   const seedS = Math.max(0, Number.isFinite(opts?.seedHistoryS) ? Number(opts!.seedHistoryS) : 0);
   if (seedS > 0.5) {
@@ -496,6 +569,7 @@ export function seedContinuousTrackHistory(
           y: Math.max(6, newest.y - newest.vy * dtBack),
           z: newest.z - uz * newest.speedWorld * dtBack,
           heading: hdg,
+          headingKnown: newest.headingKnown,
           gsKt: newest.gsKt,
           vertRateFpm: newest.vertRateFpm,
           lifecycle: newest.lifecycle,
@@ -565,8 +639,9 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
   tr.frozenHeading = pose.heading;
   tr.gsKt = pose.gsKt;
   tr.vertRateFpm = pose.vertRateFpm;
-  tr.pitch = pitchFromVy(pose.vy, Math.hypot(pose.vx, pose.vz));
+  tr.pitch = pitchFromPhysical(pose.vertRateFpm, pose.gsKt);
   tr.roll = 0;
+  tr.yawRateDegPerS = 0;
   tr.lastBaseX = pose.x;
   tr.lastBaseY = pose.y;
   tr.lastBaseZ = pose.z;
@@ -633,6 +708,8 @@ export function ingestContinuousSample(
 ): boolean {
   tr.targetLifecycle = sample.lifecycle;
   tr.onGround = Boolean(sample.onGround);
+  tr.horizMetres = horizMetres;
+  const dedupWu = positionDedupWu(horizMetres);
   const prev = tr.buffer[tr.buffer.length - 1];
   if (!prev) {
     Object.assign(tr, createContinuousTrack(sample, horizMetres));
@@ -645,7 +722,7 @@ export function ingestContinuousSample(
     sample.seenPos != null && Number.isFinite(sample.seenPos) ? Number(sample.seenPos) : null;
   // `seenPos` is age-since-fix (seconds), not a fix id — equal ages on distinct coordinates
   // are legitimate. Only skip when the position itself is inside the metre-scale dead-band.
-  if (posDelta < POSITION_DEDUP_WU) {
+  if (posDelta < dedupWu) {
     // Still refresh lifecycle / ground / last-seen metadata without advancing the buffer.
     if (seenPos != null) tr.lastSeenPos = seenPos;
     return false;
@@ -670,7 +747,7 @@ export function ingestContinuousSample(
     tr.recentDisplaceWu = Math.hypot(sample.x - tr.recentDisplaceX0, sample.z - tr.recentDisplaceZ0);
   }
 
-  const freeze = shouldFreezeMotion(tr, sample.gsKt, posDelta);
+  const freeze = shouldFreezeMotion(tr, sample.gsKt, posDelta, horizMetres);
   if (freeze) {
     // Hold position & freeze heading — do not push a knot that would spin the nose.
     tr.gsKt = Math.max(0, Number.isFinite(sample.gsKt) ? sample.gsKt : tr.gsKt);
@@ -682,23 +759,33 @@ export function ingestContinuousSample(
   // Resolve heading: never feed missing/null track into the spline (keep last confident).
   let resolvedHeading = tr.frozenHeading;
   let headingValid = false;
-  if (hasValidHeading(sample.heading)) {
+  let headingKnown = false;
+  const adsBTrackArrived = hasValidHeading(sample.heading);
+  if (adsBTrackArrived) {
     resolvedHeading = normalizeHeadingDeg(Number(sample.heading));
     headingValid = true;
+    headingKnown = true;
     tr.headingConfident = true;
     tr.frozenHeading = resolvedHeading;
+    // First confident track: rewrite earlier placeholder-North knots to this heading.
+    backfillUnknownHeadings(tr, resolvedHeading);
   } else if (tr.headingConfident) {
     resolvedHeading = tr.frozenHeading;
+    headingKnown = true;
   } else {
-    // Bootstrap from chord when we have never seen a valid track.
+    // Bootstrap from chord when we have never seen a valid track — mark known so Hermite
+    // uses the chord, and backfill the track-less first fix that was stuck at 0° North.
     const chordHdg = normalizeHeadingDeg((Math.atan2(sample.x - prev.x, -(sample.z - prev.z)) * 180) / Math.PI);
-    if (posDelta > POSITION_DEDUP_WU * 2) {
+    if (posDelta > dedupWu * 2) {
       resolvedHeading = chordHdg;
       tr.frozenHeading = chordHdg;
       tr.headingConfident = true;
       headingValid = true;
+      headingKnown = true;
+      backfillUnknownHeadings(tr, chordHdg);
     } else {
       resolvedHeading = prev.heading;
+      headingKnown = prev.headingKnown;
     }
   }
 
@@ -706,7 +793,7 @@ export function ingestContinuousSample(
   // so arrival jitter stretches the adaptive playout delay EWMA, not Hermite chord speed.
   const provisionalSpeed = gsKtToWorldSpeed(sample.gsKt, horizMetres);
   let kinematicDt = arrivalElapsed;
-  if (provisionalSpeed > 0.05 && posDelta > POSITION_DEDUP_WU) {
+  if (provisionalSpeed > 0.05 && posDelta > dedupWu) {
     kinematicDt = posDelta / provisionalSpeed;
   }
   // Clamp kinematic dt so a GPS glitch can't collapse or explode the media timeline.
@@ -719,6 +806,7 @@ export function ingestContinuousSample(
       y: sample.y,
       z: sample.z,
       heading: resolvedHeading,
+      headingKnown,
       gsKt: sample.gsKt,
       vertRateFpm: sample.vertRateFpm,
       lifecycle: sample.lifecycle,
@@ -802,16 +890,22 @@ export function ingestContinuousSample(
 
 /** Parked / slow taxi / near-stationary: freeze pose & heading (never spin in place). */
 export function shouldFreezeMotion(
-  tr: Pick<ContinuousTrackState, "onGround" | "recentDisplaceWu">,
+  tr: Pick<ContinuousTrackState, "onGround" | "recentDisplaceWu" | "horizMetres">,
   gsKt: number,
   posDeltaWu: number,
+  horizMetres?: number,
 ): boolean {
+  const span =
+    horizMetres ??
+    ("horizMetres" in tr && Number.isFinite(tr.horizMetres) ? tr.horizMetres : RS_HORIZ_METRES);
+  const slowWu = slowDisplaceWu(span);
+  const dedupWu = positionDedupWu(span);
   const gs = Number.isFinite(gsKt) ? gsKt : 0;
   // Meaningful displacement wins over a bogus low gs report (keep airborne gliding).
-  if (posDeltaWu > SLOW_DISPLACE_WU) return false;
+  if (posDeltaWu > slowWu) return false;
   if (tr.onGround && gs < 35) return true;
-  if (gs < SLOW_GS_KT && tr.recentDisplaceWu < SLOW_DISPLACE_WU) return true;
-  if (gs < 15 && tr.recentDisplaceWu < SLOW_DISPLACE_WU && posDeltaWu < POSITION_DEDUP_WU * 2.5) {
+  if (gs < SLOW_GS_KT && tr.recentDisplaceWu < slowWu) return true;
+  if (gs < 15 && tr.recentDisplaceWu < slowWu && posDeltaWu < dedupWu * 2.5) {
     return true;
   }
   return false;
@@ -821,11 +915,14 @@ export function shouldFreezeMotion(
  * Compute airspeed-matched Hermite endpoint velocity for interval `[s0, s1]`.
  * Uses reported airspeed (`speedWorld` along heading) directly, softly velocity-matched against
  * chord speed so spline curves never overshoot or develop speed valleys when feed scale differs.
+ * When `headingKnown` is false, direction comes from the chord (never placeholder 0° North).
  */
 function matchedEndpointVelocity(
   s: BufferedTelemetrySample,
   chordSpeed: number,
   chordVy: number,
+  chordUx: number,
+  chordUz: number,
 ): [number, number, number] {
   let speed = s.speedWorld;
   if (chordSpeed > 0.05) {
@@ -842,7 +939,14 @@ function matchedEndpointVelocity(
       speed = chordSpeed;
     }
   }
-  const [ux, uz] = headingToUnitXZ(s.heading);
+  let ux: number;
+  let uz: number;
+  if (!s.headingKnown && chordSpeed > 0.05) {
+    ux = chordUx;
+    uz = chordUz;
+  } else {
+    [ux, uz] = headingToUnitXZ(s.heading);
+  }
   const vy =
     Math.abs(s.vy) > 0.01 && Math.abs(chordVy) > 0.01
       ? s.vy * 0.6 + chordVy * 0.4
@@ -852,7 +956,7 @@ function matchedEndpointVelocity(
   return [ux * speed, vy, uz * speed];
 }
 
-function evalHermiteInterval(
+export function evalHermiteInterval(
   s0: BufferedTelemetrySample,
   s1: BufferedTelemetrySample,
   playoutT: number,
@@ -874,11 +978,24 @@ function evalHermiteInterval(
   const u2 = u * u;
   const u3 = u2 * u;
 
-  const chordSpeed = Math.hypot(s1.x - s0.x, s1.z - s0.z) / h;
+  const cdx = s1.x - s0.x;
+  const cdz = s1.z - s0.z;
+  const chordLen = Math.hypot(cdx, cdz);
+  const chordSpeed = chordLen / h;
   const chordVy = (s1.y - s0.y) / h;
+  const chordUx = chordLen > 1e-6 ? cdx / chordLen : 0;
+  const chordUz = chordLen > 1e-6 ? cdz / chordLen : 0;
+  const chordHdg =
+    chordLen > 1e-6
+      ? normalizeHeadingDeg((Math.atan2(cdx, -cdz) * 180) / Math.PI)
+      : s0.headingKnown
+        ? s0.heading
+        : s1.headingKnown
+          ? s1.heading
+          : 0;
 
-  const [v0x, v0y, v0z] = matchedEndpointVelocity(s0, chordSpeed, chordVy);
-  const [v1x, v1y, v1z] = matchedEndpointVelocity(s1, chordSpeed, chordVy);
+  const [v0x, v0y, v0z] = matchedEndpointVelocity(s0, chordSpeed, chordVy, chordUx, chordUz);
+  const [v1x, v1y, v1z] = matchedEndpointVelocity(s1, chordSpeed, chordVy, chordUx, chordUz);
 
   const m0x = v0x * h;
   const m0y = v0y * h;
@@ -906,12 +1023,15 @@ function evalHermiteInterval(
   const vy = (dh00 * s0.y + dh10 * m0y + dh01 * s1.y + dh11 * m1y) / h;
   const vz = (dh00 * s0.z + dh10 * m0z + dh01 * s1.z + dh11 * m1z) / h;
 
-  const h1Unwrapped = unwrapHeadingDeg(s0.heading, s1.heading);
+  // Unknown-heading knots borrow the chord so Hermite never hooks through 0° North.
+  const h0 = s0.headingKnown ? s0.heading : chordHdg;
+  const h1 = s1.headingKnown ? s1.heading : chordHdg;
+  const h1Unwrapped = unwrapHeadingDeg(h0, h1);
   const turnRateDegS = Math.max(
     -MAX_TURN_RATE_DEG_S,
-    Math.min(MAX_TURN_RATE_DEG_S, (h1Unwrapped - s0.heading) / h),
+    Math.min(MAX_TURN_RATE_DEG_S, (h1Unwrapped - h0) / h),
   );
-  const interpHdg = normalizeHeadingDeg(s0.heading + (h1Unwrapped - s0.heading) * u);
+  const interpHdg = normalizeHeadingDeg(h0 + (h1Unwrapped - h0) * u);
   const horizSpeed = Math.hypot(vx, vz);
   const tangentMinWu = gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT);
   const tangentHdg =
@@ -1206,7 +1326,8 @@ export function stepContinuousTrack(
         vy: base.vy * (1 - blend) + smooth.vy * blend,
         vz: base.vz * (1 - blend) + smooth.vz * blend,
         heading,
-        turnRateDegS: horiz > tangentMin ? base.turnRateDegS * 0.5 : 0,
+        // Knot-to-knot ADS-B turn rate is noisy; bank uses filtered rendered yaw instead.
+        turnRateDegS: 0,
       };
     }
   } else {
@@ -1215,10 +1336,11 @@ export function stepContinuousTrack(
   }
 
   // Slow / ground guard at playout time: freeze heading & kill phantom horizontal velocity.
+  const slowWu = slowDisplaceWu(tr.horizMetres || RS_HORIZ_METRES);
   const freezeNow =
     tr.onGround ||
     base.gsKt < SLOW_GS_KT ||
-    (tr.recentDisplaceWu < SLOW_DISPLACE_WU && base.gsKt < 15);
+    (tr.recentDisplaceWu < slowWu && base.gsKt < 15);
   if (freezeNow) {
     base = {
       ...base,
@@ -1277,22 +1399,28 @@ export function stepContinuousTrack(
 
   // Smooth attitude (heading, pitch, realistic turn bank). Slow/ground freezes heading
   // hard; airborne uses a longer tau so discrete ADS-B track steps never twitch.
+  const headingOld = tr.heading;
   if (freezeNow) {
     tr.heading = tr.frozenHeading;
     tr.turnRateDegPerS = 0;
+    tr.yawRateDegPerS = dampEase(tr.yawRateDegPerS, 0, safeDt, YAW_RATE_FILTER_TAU_S);
   } else {
     const hUnwrapped = unwrapHeadingDeg(tr.heading, base.heading);
     const hTau = Math.hypot(base.vx, base.vz) > gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT) ? 0.55 : 1.1;
     const hBlend = safeDt > 0 ? 1 - Math.exp(-safeDt / hTau) : 1;
     tr.heading = normalizeHeadingDeg(tr.heading + (hUnwrapped - tr.heading) * hBlend);
     tr.frozenHeading = tr.heading;
+    // Bank from filtered *rendered* yaw rate (not raw knot-to-knot ADS-B track diffs).
+    const yawInstant =
+      safeDt > 1e-6 ? shortestHeadingDeltaDeg(tr.heading - headingOld) / safeDt : 0;
+    tr.yawRateDegPerS = dampEase(tr.yawRateDegPerS, yawInstant, safeDt, YAW_RATE_FILTER_TAU_S);
   }
 
-  const horizSpeed = Math.hypot(base.vx, base.vz);
-  const targetPitch = freezeNow ? 0 : pitchFromVy(base.vy, horizSpeed);
-  const targetRoll = reducedMotion || freezeNow
-    ? 0
-    : Math.max(-MAX_BANK_DEG, Math.min(MAX_BANK_DEG, base.turnRateDegS * 5.2));
+  const targetPitch = freezeNow ? 0 : pitchFromPhysical(base.vertRateFpm, base.gsKt);
+  const targetRoll =
+    reducedMotion || freezeNow
+      ? 0
+      : Math.max(-MAX_BANK_DEG, Math.min(MAX_BANK_DEG, tr.yawRateDegPerS * BANK_PER_YAW_RATE));
 
   tr.pitch = dampEase(tr.pitch, targetPitch, safeDt, 0.48);
   tr.roll = dampEase(tr.roll, targetRoll, safeDt, 0.55);
@@ -1530,6 +1658,17 @@ export function sampleDelayedPose(
 function pitchFromVy(vyWorld: number, horizSpeedWorld = 10): number {
   const denom = Math.max(3.5, horizSpeedWorld);
   const deg = (Math.atan2(vyWorld, denom) * 180) / Math.PI;
+  return Math.max(-14, Math.min(16, deg));
+}
+
+/**
+ * Pitch from physical climb vs ground speed (ft/min & knots), independent of radar `rangeKm`
+ * world-unit scaling — avoids over-pitching climbs at wide ranges.
+ */
+export function pitchFromPhysical(vertRateFpm: number, gsKt: number): number {
+  const climbMs = (Number.isFinite(vertRateFpm) ? vertRateFpm : 0) * 0.00508;
+  const gsMs = Math.max(1, (Number.isFinite(gsKt) ? Math.max(0, gsKt) : 0) * KNOTS_TO_MPS);
+  const deg = (Math.atan2(climbMs, gsMs) * 180) / Math.PI;
   return Math.max(-14, Math.min(16, deg));
 }
 
