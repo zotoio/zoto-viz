@@ -100,6 +100,8 @@ describe("rtl-sdr-airspace scenery", () => {
       10: 0.8,
       11: 0.7,
       12: 0.6,
+      // High cruise (~36,000 ft) so condensation contrails pack into the ribbon mesh.
+      15: 36_000 / 50_000,
     });
     const read = (slot: number, index: number) => slots[slot]?.[index] ?? 0;
     for (let f = 0; f < 180; f++) sc.update(read, 1 / 60);
@@ -111,6 +113,37 @@ describe("rtl-sdr-airspace scenery", () => {
     expect(trails.isMesh).toBe(true);
     expect(trails.geometry.drawRange.count).toBeGreaterThan(0);
     expect(trails.geometry.attributes.color!.itemSize).toBe(4);
+    sc.dispose();
+  });
+
+  it("omits contrail ribbons below ~8000 m and keeps soft engine exhaust plumes on jets", () => {
+    const sc = buildRtlSdrAirspaceScenery();
+    const slots: number[][] = Array.from({ length: 6 }, () => new Array(64).fill(0));
+    slots[0]![0] = 0;
+    slots[0]![4] = 1;
+    slots[0]![10] = 12;
+    fillAircraft(slots, 1, 0, {
+      0: 0.12,
+      1: 0.08,
+      2: -0.04,
+      3: 0.85,
+      10: 0.8,
+      11: 0.7,
+      12: 0.6,
+      // ~5000 ft — below condensation altitude.
+      15: 5_000 / 50_000,
+    });
+    const read = (slot: number, index: number) => slots[slot]?.[index] ?? 0;
+    for (let f = 0; f < 120; f++) sc.update(read, 1 / 60);
+
+    const trails = sc.root.getObjectByName("adsb-trails") as THREE.Mesh;
+    expect(trails.geometry.drawRange.count).toBe(0);
+
+    let plumeCount = 0;
+    sc.root.traverse((o) => {
+      if (o.name === "engine-exhaust-plume") plumeCount++;
+    });
+    expect(plumeCount).toBeGreaterThanOrEqual(2);
     sc.dispose();
   });
 

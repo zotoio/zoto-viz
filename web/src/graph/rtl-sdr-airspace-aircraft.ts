@@ -1,5 +1,13 @@
 import * as THREE from "three";
 import {
+  EXHAUST_PLUME_SPRITES,
+  exhaustHeatShimmerScale,
+  exhaustPlumeAlongT,
+  exhaustPlumeOffsetMesh,
+  exhaustPlumeOpacity,
+  exhaustPlumeRadiusMesh,
+} from "../../../plugins/sdk/rtl-sdr-airspace-exhaust";
+import {
   AirframeClass,
   getLiverySpec,
   LiveryId,
@@ -27,6 +35,102 @@ type AircraftPartRole =
 
 const AIRCRAFT_RENDER_ORDER = 5;
 const AIRCRAFT_GLOW_RENDER_ORDER = 6;
+const AIRCRAFT_EXHAUST_RENDER_ORDER = 7;
+
+/** Shared soft radial gradient for engine exhaust point-sprites (never looks like a box). */
+let exhaustSoftTex: THREE.DataTexture | null = null;
+
+function exhaustSoftTexture(): THREE.DataTexture {
+  if (exhaustSoftTex) return exhaustSoftTex;
+  const n = 64;
+  const data = new Uint8Array(n * n * 4);
+  const mid = (n - 1) * 0.5;
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const dx = (x - mid) / mid;
+      const dy = (y - mid) / mid;
+      const d2 = dx * dx + dy * dy;
+      // Smooth Gaussian falloff — no hard polygon edge.
+      const a = Math.exp(-d2 * 3.6) * Math.max(0, 1 - d2);
+      const i = (y * n + x) * 4;
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+      data[i + 3] = Math.round(255 * Math.max(0, Math.min(1, a)));
+    }
+  }
+  const tex = new THREE.DataTexture(data, n, n, THREE.RGBAFormat);
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.needsUpdate = true;
+  exhaustSoftTex = tex;
+  return tex;
+}
+
+export function disposeExhaustTextures(): void {
+  if (exhaustSoftTex) {
+    exhaustSoftTex.dispose();
+    exhaustSoftTex = null;
+  }
+}
+
+/**
+ * Soft tapered jet-wash / heat plume attached just aft of an engine nozzle.
+ * Authored in mesh units so true aircraft world-scale keeps it small vs the nacelle.
+ */
+function attachEngineExhaustPlume(
+  parent: THREE.Group,
+  x: number,
+  y: number,
+  z: number,
+  opts?: { warm?: boolean; phase?: number; lengthScale?: number; radiusScale?: number },
+): THREE.Group {
+  const root = new THREE.Group();
+  root.name = "engine-exhaust-plume";
+  root.userData.role = "exhaust-plume";
+  root.position.set(x, y, z);
+
+  const warm = opts?.warm ?? true;
+  const phase0 = opts?.phase ?? 0;
+  const lengthScale = opts?.lengthScale ?? 1;
+  const radiusScale = opts?.radiusScale ?? 1;
+  const map = exhaustSoftTexture();
+
+  for (let i = 0; i < EXHAUST_PLUME_SPRITES; i++) {
+    const along = exhaustPlumeAlongT(i);
+    // Warm core near nozzle → cooler / thinner wash aft (still very subtle).
+    const mix = along;
+    const color = warm
+      ? new THREE.Color().setRGB(0.92 - 0.18 * mix, 0.78 - 0.08 * mix, 0.62 + 0.12 * mix)
+      : new THREE.Color().setRGB(0.82, 0.88, 0.95);
+    const mat = new THREE.SpriteMaterial({
+      map,
+      color,
+      transparent: true,
+      opacity: exhaustPlumeOpacity(along),
+      depthWrite: false,
+      depthTest: true,
+      blending: THREE.AdditiveBlending,
+      sizeAttenuation: true,
+    });
+    mat.userData.role = "exhaust-sprite";
+    mat.userData.baseOpacity = exhaustPlumeOpacity(along);
+    const spr = new THREE.Sprite(mat);
+    const r = exhaustPlumeRadiusMesh(along) * 2 * radiusScale;
+    spr.position.set(-exhaustPlumeOffsetMesh(along) * lengthScale, 0, 0);
+    spr.scale.setScalar(r);
+    spr.renderOrder = AIRCRAFT_EXHAUST_RENDER_ORDER;
+    spr.frustumCulled = false;
+    spr.userData.along = along;
+    spr.userData.phase = phase0 + i * 0.85;
+    spr.userData.baseScale = r;
+    root.add(spr);
+  }
+  parent.add(root);
+  return root;
+}
 
 function stdMat(
   color: string,
@@ -640,6 +744,12 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     const corePlug = addPart(g, new THREE.ConeGeometry(0.082, 0.28, 14), darkMetalMat);
     corePlug.rotation.z = Math.PI / 2;
     corePlug.position.set(ex - 0.68, ey, ez);
+
+    // Soft radial jet-wash / heat plume — small vs nacelle, no hard polygon edges.
+    attachEngineExhaustPlume(g, ex - 0.78, ey, ez, {
+      warm: true,
+      phase: side > 0 ? 0.4 : 1.7,
+    });
   }
 
   // 8. Realistic aviation navigation, strobe, beacon & landing lights
@@ -825,6 +935,14 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
     const propDisc = addPart(g, new THREE.CircleGeometry(0.42, 24), propMat, AIRCRAFT_GLOW_RENDER_ORDER);
     propDisc.rotation.y = Math.PI / 2;
     propDisc.position.set(0.62, ey, ez);
+
+    // Subtle turboprop exhaust wash aft of the nacelle (cooler, shorter than jet wash).
+    attachEngineExhaustPlume(g, -0.28, ey - 0.02, ez, {
+      warm: false,
+      phase: side > 0 ? 0.9 : 2.1,
+      lengthScale: 0.7,
+      radiusScale: 0.7,
+    });
   }
 
   // 5. Navigation & anti-collision lights
@@ -927,6 +1045,7 @@ export function createAircraftPool(count: number): AircraftPool {
       prototypeCache.forEach((p) => p.traverse((o) => disposeObj(o)));
       prototypeCache.clear();
       disposeAllLiveryTextures();
+      disposeExhaustTextures();
     },
   };
 }
@@ -995,7 +1114,8 @@ export function syncAircraftVisual(
 
 /**
  * Animate aircraft navigation strobes, beacons, cabin window night-glow, spinning turbofan &
- * turboprop rotors, and livery shadow-side readability across day, golden hour, and night.
+ * turboprop rotors, soft engine exhaust wash, and livery shadow-side readability across day,
+ * golden hour, and night.
  */
 export function updateAircraftLighting(
   aircraft: THREE.Group,
@@ -1017,8 +1137,29 @@ export function updateAircraftLighting(
   const beaconPulse = reducedMotion
     ? 1.1
     : 0.35 + 2.1 * Math.pow(0.5 + 0.5 * Math.sin(packClock * 6.0 + phaseOffset * 6.28), 3);
+  const life = Math.max(0, Math.min(1, Number.isFinite(opacity) ? opacity : 0));
+  // Hide exhaust wash while taxiing / faded; keep calm when airborne.
+  const exhaustVisible = life > 0.08;
 
   aircraft.traverse((o) => {
+    if (o.userData?.role === "exhaust-plume") {
+      o.visible = exhaustVisible;
+      if (!exhaustVisible) return;
+      for (const child of o.children) {
+        const spr = child as THREE.Sprite;
+        if (!spr.isSprite || !spr.material) continue;
+        const mat = spr.material as THREE.SpriteMaterial;
+        const along = (spr.userData.along as number | undefined) ?? 0;
+        const baseOp = (mat.userData.baseOpacity as number | undefined) ?? exhaustPlumeOpacity(along);
+        mat.opacity = baseOp * life;
+        const baseScale = (spr.userData.baseScale as number | undefined) ?? spr.scale.x;
+        const phase = (spr.userData.phase as number | undefined) ?? 0;
+        const shimmer = reducedMotion ? 1 : exhaustHeatShimmerScale(packClock, phase + phaseOffset * 4);
+        spr.scale.setScalar(baseScale * shimmer);
+      }
+      return;
+    }
+
     const mesh = o as THREE.Mesh;
     if (!mesh.isMesh || !mesh.material || Array.isArray(mesh.material)) return;
     const mat = mesh.material as THREE.MeshStandardMaterial;

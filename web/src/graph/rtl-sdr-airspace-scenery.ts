@@ -9,6 +9,11 @@ import {
   type TrackedAircraft,
 } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
 import {
+  contrailAlpha,
+  contrailAltitudeFactor,
+  contrailHalfWidthWu,
+} from "../../../plugins/sdk/rtl-sdr-airspace-exhaust";
+import {
   altFtToWorldHeight,
   earthCurvatureNormal,
   gearClearanceWu,
@@ -633,25 +638,24 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       }
 
       const pts = rs.trail;
+      // Condensation contrails only at high cruise (~above 8000 m); engine jet-wash is a
+      // separate soft sprite plume on the airframe. Skip packing when fully below threshold.
+      const altTrailFactor = contrailAltitudeFactor(rs.altFt);
+      if (altTrailFactor <= 0.01 || rs.onGround) continue;
+
       const aBase = activeRibbonCount * ribbonVertsPerAir;
-      // High-altitude jets (> 18,000 ft) form full crisp condensation contrails; lower-altitude
-      // regional turboprops leave only a delicate translucent slipstream wake.
-      const altTrailFactor =
-        rs.airframe >= 0.5
-          ? 0.22
-          : Math.max(0.28, Math.min(1.0, (rs.altFt - 8_000) / 16_000));
-      const baseHalfW =
-        Math.max(1.0, Math.min(4.4, s * 0.145)) *
-        (0.65 + 0.35 * altTrailFactor) *
-        (1 - 0.18 * lastFollowWeight);
+      // Soft white — tint barely by livery so trails never read as coloured geometry slabs.
       col.setRGB(rs.cr, rs.cg, rs.cb);
-      const cr = 0.72 + col.r * 0.28;
-      const cg = 0.76 + col.g * 0.24;
-      const cb = 0.84 + col.b * 0.16;
+      const cr = 0.94 + col.r * 0.04;
+      const cg = 0.95 + col.g * 0.03;
+      const cb = 0.97 + col.b * 0.02;
+      // Slightly thinner in close follow so the ribbon stays scale-correct vs the nacelle.
+      const followThin = 1 - 0.22 * lastFollowWeight;
 
       for (let i = 0; i < TRAIL_LEN; i++) {
         const pt = pts[i]!;
-        const f = i / (TRAIL_LEN - 1);
+        // i=0 oldest (far), i=TRAIL_LEN-1 newest (at engines) → age01 grows with distance behind.
+        const age01 = 1 - i / (TRAIL_LEN - 1);
         const prevPt = i > 0 ? pts[i - 1]! : pt;
         const nextPt = i < TRAIL_LEN - 1 ? pts[i + 1]! : pt;
         tangent.subVectors(nextPt, prevPt);
@@ -668,10 +672,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         }
         sideVec.normalize();
 
-        const widthProfile = 0.32 + 0.68 * Math.pow(f, 0.62);
-        const halfW = baseHalfW * widthProfile;
-        const ageAlpha = Math.pow(f, 1.55) * (f > 0.94 ? ((1 - f) / 0.06) * 0.35 + 0.65 : 1);
-        const alpha = ageAlpha * rs.opacity * dayScale * 0.62 * altTrailFactor;
+        const halfW = contrailHalfWidthWu(age01, s, altTrailFactor) * followThin;
+        const alpha = contrailAlpha(age01, rs.opacity, altTrailFactor, dayScale);
 
         const vL = aBase + i * 2;
         const vR = vL + 1;
@@ -1093,7 +1095,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         reducedMotion,
       );
 
-      // Distance/time-spaced 32-segment contrail spine anchored strictly behind tail exhaust
+      // Distance/time-spaced 32-segment contrail spine anchored just aft of the engines
+      // (mesh exhaust sits near local −X ≈ 0.55 of model length — not the far tailcone).
       const basis = aircraftBasisFromHeading(pose.heading, pose.pitch);
       const estScale =
         displayScale[poolIdx] && displayScale[poolIdx]! > 1e-4
@@ -1106,10 +1109,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
             );
       // Camera-independent world-space trail anchor so zooming between Overview and Follow
       // never shifts or kinks the recorded 3D contrail spine.
-      const tailBack = Math.max(0.15, estScale * 1.75);
-      const exX = pose.x - basis.fwd3[0] * tailBack;
-      const exY = worldY - basis.fwd3[1] * tailBack;
-      const exZ = pose.z - basis.fwd3[2] * tailBack;
+      const engineBack = Math.max(0.04, estScale * 0.55);
+      const exX = pose.x - basis.fwd3[0] * engineBack;
+      const exY = worldY - basis.fwd3[1] * engineBack;
+      const exZ = pose.z - basis.fwd3[2] * engineBack;
 
       let tr = trailRings.get(row.hash);
       if (!tr) {
