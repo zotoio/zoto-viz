@@ -1,6 +1,8 @@
 import * as THREE from "three";
 import { llToLocal, RS_HORIZ_METRES, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import { pluginConfigFromLocationDoc } from "../../../plugins/sdk/rtl-sdr-airspace-location";
 import { apiFetch } from "../core/http";
+import { writePluginConfig } from "../plugins/plugin";
 import { createAirspaceRadio } from "./rtl-sdr-airspace-radio";
 
 export type GroundPlace = {
@@ -607,11 +609,24 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   async function applyLocationPatch(patch: Record<string, unknown>): Promise<void> {
     if (!networkEnabled()) return;
     try {
-      await apiFetch("/api/plugins/rtl-sdr-airspace/location", {
+      const res = await apiFetch("/api/plugins/rtl-sdr-airspace/location", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
+      if (res.ok) {
+        const doc = (await res.json()) as {
+          source?: string;
+          lat?: number;
+          lon?: number;
+          name?: string;
+        };
+        try {
+          writePluginConfig("rtl-sdr-airspace", pluginConfigFromLocationDoc(doc));
+        } catch {
+          /* ignore storage failures */
+        }
+      }
     } catch {
       /* ignore transient offline error */
     }

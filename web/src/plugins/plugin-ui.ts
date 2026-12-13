@@ -206,9 +206,29 @@ function syncUndoButton(ctx: PanelCtx): void {
   ctx.undoBtn.setAttribute("aria-disabled", empty ? "true" : "false");
 }
 
+const RTLSDR_LOCATION_KEYS = ["location", "locationLat", "locationLon", "locationName"] as const;
+
 function persistValues(ctx: PanelCtx, extraRemove: string[] = []): void {
   markPresetConsistency(ctx.spec, ctx.fields, ctx.values);
-  writePluginConfig(ctx.storeId, ctx.values);
+  const toWrite = { ...ctx.values };
+  // Do not invent a persisted `location` default when the operator only edited
+  // another knob — that would overwrite a HUD-chosen virtual city on the next sync.
+  if (ctx.spec.id === "rtl-sdr-airspace") {
+    for (const k of RTLSDR_LOCATION_KEYS) {
+      let stored: string | null = null;
+      try {
+        stored = localStorage.getItem(`zoto-viz.plugin.${ctx.storeId}.${k}`);
+      } catch {
+        stored = null;
+      }
+      if (stored !== null) continue;
+      const host = ctx.fieldHosts.get(k);
+      if (!host?.classList.contains("field-dirty")) {
+        delete toWrite[k];
+      }
+    }
+  }
+  writePluginConfig(ctx.storeId, toWrite);
   const remove = [...extraRemove];
   if (!(PRESET_BASE_META_KEY in ctx.values)) remove.push(PRESET_BASE_META_KEY);
   if (remove.length) removePluginConfigKeys(ctx.storeId, [...new Set(remove)]);

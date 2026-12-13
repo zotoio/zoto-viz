@@ -595,6 +595,65 @@ def test_virtual_location_config_and_geocoding_isolated(tmp_path: Path, monkeypa
     assert json.loads(raw)["name"] == "London Heathrow"
 
 
+def test_plugin_location_config_maps_presets_without_clobbering_unset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """plugin.yml location knobs write the same backend file; unset location is a no-op."""
+    from service import paths, rtlsdr_earth, rtlsdr_location
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(paths, "config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr(rtlsdr_earth, "_cache_root", lambda: tmp_path / "cache")
+    rtlsdr_location.invalidate_virtual_adsb_cache()
+
+    assert rtlsdr_location.location_patch_from_plugin_config(None) is None
+    assert rtlsdr_location.location_patch_from_plugin_config({}) is None
+    assert rtlsdr_location.apply_plugin_location_config({"feed": "adsb"}) is None
+
+    # Seed a HUD-chosen virtual city, then confirm missing location key leaves it alone.
+    rtlsdr_location.write_location_config({
+        "source": "virtual",
+        "lat": 51.47,
+        "lon": -0.4543,
+        "name": "London Heathrow",
+    })
+    assert rtlsdr_location.apply_plugin_location_config({"cameraMode": "follow"}) is None
+    assert rtlsdr_location.read_location_config()["name"] == "London Heathrow"
+
+    mel = rtlsdr_location.apply_plugin_location_config({"location": "melbourne"})
+    assert mel is not None
+    assert mel["source"] == "virtual"
+    assert abs(float(mel["lat"]) - (-37.669)) < 0.001
+    assert mel["name"] == "Melbourne"
+
+    sf = rtlsdr_location.location_patch_from_plugin_config({"location": "san-francisco"})
+    assert sf is not None
+    assert abs(float(sf["lat"]) - 37.7749) < 1e-6
+    assert abs(float(sf["lon"]) - (-122.4194)) < 1e-6
+
+    custom = rtlsdr_location.apply_plugin_location_config({
+        "location": "custom",
+        "locationLat": "40.6413",
+        "locationLon": "-73.7781",
+        "locationName": "New York JFK",
+    })
+    assert custom is not None
+    assert custom["source"] == "virtual"
+    assert custom["name"] == "New York JFK"
+    assert abs(float(custom["lat"]) - 40.6413) < 1e-4
+
+    local = rtlsdr_location.apply_plugin_location_config({"location": "local"})
+    assert local is not None
+    assert local["source"] == "local"
+    assert abs(float(local["lat"]) - (-33.874)) < 0.01
+
+    knobs = rtlsdr_location.plugin_config_from_location(mel)
+    assert knobs["location"] == "melbourne"
+
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="invalid location"):
+        rtlsdr_location.location_patch_from_plugin_config({"location": "atlantis"})
+
+
 def test_virtual_adsb_parsing_and_graceful_fallback(core, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from service import paths, rtlsdr_earth, rtlsdr_location
 

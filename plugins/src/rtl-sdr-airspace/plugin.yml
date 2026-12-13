@@ -113,6 +113,42 @@ config:
       Voice Ribbon, Carrier Skyline and Prism Choir measure the VHF bands that were busy
       on the studio antenna. Spectrum views read relative power with rtl_power, not decoded
       traffic or station names. Demo data appears without the collector or receiver.
+  - key: location
+    label: location
+    type: select
+    default: local
+    values:
+      - [local, Local receiver (Sydney)]
+      - [sydney, Sydney]
+      - [melbourne, Melbourne]
+      - [san-francisco, San Francisco]
+      - [custom, Custom]
+    hint: >-
+      ADS-B origin shared with the HUD location pill. Local uses the RTL-SDR dongle
+      (Sydney defaults). Other presets switch to Virtual ADS-B at that city. Custom uses
+      the latitude / longitude / name fields below. Leaving this unset in storage keeps
+      any location previously chosen via the HUD.
+  - key: locationLat
+    label: custom latitude
+    type: number
+    default: -33.874
+    min: -85
+    max: 85
+    step: 0.0001
+    hint: Used when location is Custom (−85…85).
+  - key: locationLon
+    label: custom longitude
+    type: number
+    default: 151.206
+    min: -180
+    max: 180
+    step: 0.0001
+    hint: Used when location is Custom (−180…180).
+  - key: locationName
+    label: custom name
+    type: text
+    default: ""
+    hint: Display name when location is Custom (falls back to lat, lon).
   - key: cameraMode
     label: camera mode
     type: select

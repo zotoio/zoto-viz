@@ -1,4 +1,6 @@
+import { pluginConfigFromLocationDoc } from "../../../plugins/sdk/rtl-sdr-airspace-location";
 import { apiFetch } from "../core/http";
+import { writePluginConfig } from "./plugin";
 
 type LocationPreset = {
   name: string;
@@ -135,9 +137,18 @@ export function mountRtlSdrLocationSection(host: HTMLElement): void {
     statusLine.textContent = `${label} · ${currentDoc.name || "Sydney"} (${lat}°, ${lon}°)`;
   }
 
+  function mirrorPluginConfig(doc: LocationDoc): void {
+    try {
+      writePluginConfig("rtl-sdr-airspace", pluginConfigFromLocationDoc(doc));
+    } catch {
+      /* ignore storage failures */
+    }
+  }
+
   async function saveLocation(patch: Record<string, unknown>): Promise<void> {
     if (!canCallApi()) {
       paintState(patch as LocationDoc);
+      mirrorPluginConfig({ ...currentDoc, ...(patch as LocationDoc) });
       return;
     }
     statusLine.textContent = "Updating location…";
@@ -150,6 +161,7 @@ export function mountRtlSdrLocationSection(host: HTMLElement): void {
       if (res.ok) {
         const doc = (await res.json()) as LocationDoc;
         paintState(doc);
+        mirrorPluginConfig(doc);
       } else {
         statusLine.textContent = `Location update failed (${res.status}).`;
       }

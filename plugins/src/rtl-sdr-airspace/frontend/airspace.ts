@@ -14,6 +14,10 @@ import {
 } from "plugins/sdk/rtl-sdr-airspace-camera";
 import { mapCallsignToLivery, trackHash01, vertRateNorm } from "plugins/sdk/rtl-sdr-airspace-livery";
 import {
+  resolveAirspaceLocation,
+  type ResolvedAirspaceLocation,
+} from "plugins/sdk/rtl-sdr-airspace-location";
+import {
   applyWeatherOverride,
   encodeToggleFlag,
   encodeWeatherOverride,
@@ -77,6 +81,8 @@ export type AirspaceOptions = {
   weatherOverride: WeatherOverrideMode;
   /** Target playout / tween buffer depth in seconds (default 30). */
   playoutBufferSec: number;
+  /** Resolved plugin-config location (used before live feed.receiver arrives). */
+  location: ResolvedAirspaceLocation;
 };
 
 const DEFAULT_OPTS: AirspaceOptions = {
@@ -90,6 +96,7 @@ const DEFAULT_OPTS: AirspaceOptions = {
   rangeKm: 50,
   weatherOverride: "live",
   playoutBufferSec: DEFAULT_PLAYOUT_BUFFER_S,
+  location: resolveAirspaceLocation({ location: "local" }),
 };
 
 function parseBoolDefault(val: string | undefined, def: boolean): boolean {
@@ -128,6 +135,7 @@ export function parseAirspaceOptions(cfg: Record<string, string> | undefined): A
     rangeKm,
     weatherOverride,
     playoutBufferSec,
+    location: resolveAirspaceLocation(cfg),
   };
 }
 
@@ -274,7 +282,9 @@ export function packAirspaceSlots(
   meta[8] = frame.audio;
   meta[9] = harmonyHues(opts.harmony)[0]! / 100;
   meta[10] = clock;
-  const recv = feed?.receiver ?? { lat: -33.874, lon: 151.206 };
+  // Prefer live feed receiver; fall back to plugin-config location so the first
+  // terrain / places / weather frames are not locked to the Sydney idle seed.
+  const recv = feed?.receiver ?? { lat: opts.location.lat, lon: opts.location.lon };
   const weather = applyWeatherOverride(normaliseWeather(feed, clock), opts.weatherOverride);
   packWeatherMeta(meta, weather, recv);
   meta[RS_META_CAMERA_MODE] = encodeCameraMode(opts.cameraMode);
@@ -283,7 +293,15 @@ export function packAirspaceSlots(
   meta[RS_META_RANGE_KM] = opts.rangeKm;
   meta[RS_META_WEATHER_OVERRIDE] = encodeWeatherOverride(opts.weatherOverride);
   meta[RS_META_SOURCE_MODE] =
-    feed?.source === "virtual" ? 2 : feed?.source === "local" || (feed?.live && !feed.simulated) ? 1 : 0;
+    feed?.source === "virtual"
+      ? 2
+      : feed?.source === "local" || (feed?.live && !feed.simulated)
+        ? 1
+        : opts.location.source === "virtual"
+          ? 2
+          : opts.location.source === "local"
+            ? 1
+            : 0;
   meta[RS_META_PLAYOUT_BUFFER_S] = opts.playoutBufferSec;
 
   let focusHash = 0;

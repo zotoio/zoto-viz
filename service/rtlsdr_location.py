@@ -65,6 +65,14 @@ PRESET_LOCATIONS: tuple[dict[str, Any], ...] = (
     {"id": "auckland", "name": "Auckland", "displayName": "Auckland Airport (AKL), New Zealand", "lat": -37.0082, "lon": 174.7850, "country": "New Zealand"},
 )
 
+# Plugin Settings drawer presets (plugin.yml `location` select). SF uses city-centre coords.
+PLUGIN_LOCATION_PRESETS: dict[str, dict[str, Any]] = {
+    "local": {"source": "local", "lat": DEFAULT_LAT, "lon": DEFAULT_LON, "name": DEFAULT_NAME},
+    "sydney": {"source": "virtual", "lat": -33.874, "lon": 151.206, "name": "Sydney"},
+    "melbourne": {"source": "virtual", "lat": -37.669, "lon": 144.841, "name": "Melbourne"},
+    "san-francisco": {"source": "virtual", "lat": 37.7749, "lon": -122.4194, "name": "San Francisco"},
+}
+
 _COORD_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$")
 _MEM_GEO_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _LAST_NOMINATIM_TS = 0.0
@@ -152,6 +160,104 @@ def write_location_config(patch: dict[str, Any]) -> dict[str, Any]:
     os.replace(tmp, p)
     invalidate_virtual_adsb_cache()
     return cur
+
+
+def location_patch_from_plugin_config(cfg: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Map plugin.yml location knobs → write_location_config patch.
+
+    Returns ``None`` when ``location`` is absent / empty so callers keep the
+    existing backend file (HUD / prior PUT) unchanged.
+    """
+    if not isinstance(cfg, dict):
+        return None
+    raw_id = cfg.get("location")
+    if raw_id is None:
+        return None
+    loc_id = str(raw_id).strip().lower()
+    if not loc_id:
+        return None
+    if loc_id in PLUGIN_LOCATION_PRESETS:
+        preset = PLUGIN_LOCATION_PRESETS[loc_id]
+        return {
+            "source": preset["source"],
+            "lat": float(preset["lat"]),
+            "lon": float(preset["lon"]),
+            "name": str(preset["name"]),
+        }
+    if loc_id != "custom":
+        raise ValueError(
+            f"invalid location preset {loc_id!r}; expected local, sydney, melbourne, san-francisco, or custom"
+        )
+    try:
+        lat = float(cfg.get("locationLat", DEFAULT_LAT))
+        lon = float(cfg.get("locationLon", DEFAULT_LON))
+    except (TypeError, ValueError) as e:
+        raise ValueError("locationLat/locationLon must be finite numbers") from e
+    if not math.isfinite(lat) or not math.isfinite(lon):
+        raise ValueError("locationLat/locationLon must be finite numbers")
+    if not (-85.0 <= lat <= 85.0):
+        raise ValueError("locationLat out of range (-85..85)")
+    if not (-180.0 <= lon <= 180.0):
+        raise ValueError("locationLon out of range (-180..180)")
+    name = str(cfg.get("locationName") or "").strip()
+    if not name:
+        name = f"{lat:.4f}, {lon:.4f}"
+    return {
+        "source": "virtual",
+        "lat": round(lat, 5),
+        "lon": round(lon, 5),
+        "name": name[:80],
+    }
+
+
+def apply_plugin_location_config(cfg: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Write the location file from plugin config when a location key is set.
+
+    No-op (returns ``None``) when config has no ``location`` key so existing
+    HUD / file state is preserved.
+    """
+    patch = location_patch_from_plugin_config(cfg)
+    if patch is None:
+        return None
+    saved = write_location_config(patch)
+    if saved.get("source") == "virtual":
+        poll_virtual_adsb(float(saved["lat"]), float(saved["lon"]), float(saved.get("rangeNm", DEFAULT_RANGE_NM)))
+    return saved
+
+
+def plugin_config_from_location(doc: dict[str, Any] | None) -> dict[str, str]:
+    """Inverse of location_patch_from_plugin_config for live knob sync."""
+    cfg = doc if isinstance(doc, dict) else {}
+    source = "virtual" if str(cfg.get("source") or "").strip().lower() == "virtual" else "local"
+    try:
+        lat = float(cfg.get("lat", DEFAULT_LAT))
+        lon = float(cfg.get("lon", DEFAULT_LON))
+    except (TypeError, ValueError):
+        lat, lon = DEFAULT_LAT, DEFAULT_LON
+    name = str(cfg.get("name") or DEFAULT_NAME).strip() or DEFAULT_NAME
+    if source == "local":
+        return {
+            "location": "local",
+            "locationLat": str(DEFAULT_LAT),
+            "locationLon": str(DEFAULT_LON),
+            "locationName": DEFAULT_NAME,
+        }
+    for pid, preset in PLUGIN_LOCATION_PRESETS.items():
+        if preset["source"] != "virtual":
+            continue
+        if abs(float(preset["lat"]) - lat) < 0.02 and abs(float(preset["lon"]) - lon) < 0.02:
+            return {
+                "location": pid,
+                "locationLat": str(preset["lat"]),
+                "locationLon": str(preset["lon"]),
+                "locationName": str(preset["name"]),
+            }
+    return {
+        "location": "custom",
+        "locationLat": str(round(lat, 5)),
+        "locationLon": str(round(lon, 5)),
+        "locationName": name[:80],
+    }
 
 
 def _geo_cache_file(norm_q: str) -> Path:
