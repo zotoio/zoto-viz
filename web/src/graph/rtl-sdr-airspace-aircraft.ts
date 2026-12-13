@@ -233,15 +233,111 @@ function buildAirfoilWingHalf(
   return geo;
 }
 
+/** Aircraft nose / flight direction in local mesh space. */
+export const AIRCRAFT_NOSE = new THREE.Vector3(1, 0, 0);
+
 /**
  * Planar UV for one vertical-fin flank.
- * Both sides keep u = chordFrac (0 = trailing, 1 = leading). Starboard text orientation is
+ * Both sides keep u = chordFrac (0 = trailing, 1 = leading). Port text orientation is
  * corrected with a mirrored texture (`tailSideUsesMirroredTexture`), not flipped UVs —
  * flipping UVs alone would reverse forward-facing emblems (kangaroo / koru / kris).
  */
 export function tailFinUv(side: 1 | -1, chordFrac: number, heightFrac: number): { u: number; v: number } {
   void side;
   return { u: chordFrac, v: heightFrac };
+}
+
+/**
+ * Sample one outward fin triangle: world-space face normal, mesh +U (dP/du), and the
+ * outward-viewer camera-right axis. With a non-mirrored albedo, LTR reading from outside
+ * requires `plusU · cameraRight > 0`. Starboard uses a mirrored albedo, so the *glyph*
+ * reading direction is −plusU; callers should apply that when asserting LTR.
+ */
+export function sampleTailFinUvOrientation(
+  geo: THREE.BufferGeometry,
+  side: 1 | -1,
+): {
+  outwardNormal: THREE.Vector3;
+  plusUWorld: THREE.Vector3;
+  plusUDotNose: number;
+  cameraRight: THREE.Vector3;
+  plusUDotCameraRight: number;
+  /** Glyph reading dir · cameraRight after accounting for mirrored starboard albedo. */
+  effectiveReadingDotCameraRight: number;
+} {
+  const pos = geo.getAttribute("position") as THREE.BufferAttribute;
+  const uv = geo.getAttribute("uv") as THREE.BufferAttribute;
+  const idx = geo.getIndex();
+  if (!idx || pos.count < 3) {
+    throw new Error("tail fin geometry missing index/position");
+  }
+
+  // Pick a mid-fin triangle on the flank (skip tip-cap verts at the end).
+  const flankTris = (6 * 8) * 2; // vSegs * cSegs * 2 tris from buildTexturedTailFinSide
+  const tri = Math.min(flankTris - 2, Math.floor(flankTris * 0.45));
+  const ia = idx.getX(tri * 3);
+  const ib = idx.getX(tri * 3 + 1);
+  const ic = idx.getX(tri * 3 + 2);
+  const a = new THREE.Vector3().fromBufferAttribute(pos, ia);
+  const b = new THREE.Vector3().fromBufferAttribute(pos, ib);
+  const c = new THREE.Vector3().fromBufferAttribute(pos, ic);
+  const ua = uv.getX(ia);
+  const ub = uv.getX(ib);
+  const uc = uv.getX(ic);
+  const va = uv.getY(ia);
+  const vb = uv.getY(ib);
+  const vc = uv.getY(ic);
+
+  // Geometric face normal from winding; flip if it points inward (away from side).
+  const ab = new THREE.Vector3().subVectors(b, a);
+  const ac = new THREE.Vector3().subVectors(c, a);
+  const outwardNormal = new THREE.Vector3().crossVectors(ab, ac).normalize();
+  if (outwardNormal.z * side < 0) outwardNormal.negate();
+
+  // Solve dP/du from the triangle (P = P0 + u*Pu + v*Pv).
+  // [ub-ua, vb-va; uc-ua, vc-va] * [Pu; Pv] = [B-A; C-A]
+  const du1 = ub - ua;
+  const dv1 = vb - va;
+  const du2 = uc - ua;
+  const dv2 = vc - va;
+  const det = du1 * dv2 - du2 * dv1;
+  const plusUWorld = new THREE.Vector3();
+  if (Math.abs(det) < 1e-10) {
+    // Degenerate UV triangle — fall back to chord axis toward leading edge (+X).
+    plusUWorld.set(1, 0, 0);
+  } else {
+    // Pu = ((B-A)*dv2 - (C-A)*dv1) / det
+    plusUWorld
+      .copy(ab)
+      .multiplyScalar(dv2)
+      .addScaledVector(ac, -dv1)
+      .multiplyScalar(1 / det)
+      .normalize();
+  }
+
+  // Match THREE.Camera lookAt from outside the flank (same framing as the proof renders):
+  // camera sits along ±Z outside the face, up = +Y, looks at the origin.
+  const cam = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+  cam.up.set(0, 1, 0);
+  cam.position.set(0, 0, side === 1 ? 5 : -5);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+  const cameraRight = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion).normalize();
+
+  const plusUDotNose = plusUWorld.dot(AIRCRAFT_NOSE);
+  const plusUDotCameraRight = plusUWorld.dot(cameraRight);
+  // Port albedo is horizontally mirrored, so glyph +U is opposite mesh +U.
+  const mirror = side === -1;
+  const effectiveReadingDotCameraRight = mirror ? -plusUDotCameraRight : plusUDotCameraRight;
+
+  return {
+    outwardNormal,
+    plusUWorld,
+    plusUDotNose,
+    cameraRight,
+    plusUDotCameraRight,
+    effectiveReadingDotCameraRight,
+  };
 }
 
 /**

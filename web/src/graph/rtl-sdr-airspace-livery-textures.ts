@@ -6,14 +6,14 @@ export type LiveryTextureSet = {
   fuselageRoughnessMap: THREE.CanvasTexture | null;
   fuselageMetalnessMap: THREE.CanvasTexture | null;
   fuselageEmissiveMap: THREE.CanvasTexture | null;
-  /** Port (−Z) tail face — canonical orientation (leading edge = +U). */
-  tailMapPort: THREE.CanvasTexture | null;
   /**
-   * Starboard (+Z) tail face — horizontally mirrored so titles/emblems read correctly
-   * when viewed from outside (same mesh UVs as port; do not use DoubleSide).
+   * Port (−Z) tail face — horizontally mirrored albedo so titles read LTR from outside
+   * (nose sits screen-left on that view). Same mesh UVs as starboard; do not use DoubleSide.
    */
+  tailMapPort: THREE.CanvasTexture | null;
+  /** Starboard (+Z) tail face — canonical orientation (leading edge = +U). */
   tailMapStarboard: THREE.CanvasTexture | null;
-  /** @deprecated Prefer tailMapPort; kept as an alias for callers that only need one side. */
+  /** Alias for the canonical (starboard) map. */
   tailMap: THREE.CanvasTexture | null;
   wingMap: THREE.CanvasTexture | null;
   fanBladeMap: THREE.CanvasTexture | null;
@@ -22,12 +22,13 @@ export type LiveryTextureSet = {
 };
 
 /**
- * Starboard (+Z) is viewed looking along −Z, which horizontally mirrors planar UVs.
- * That side therefore samples a mirrored albedo so text and forward-facing emblems stay upright.
- * Port (−Z) uses the canonical texture.
+ * Port (−Z) is viewed looking along +Z: nose (+X) falls on screen-left, so a canonical LTR
+ * albedo reads backwards. That flank therefore samples a horizontally mirrored albedo.
+ * Starboard (+Z) uses the canonical texture (nose on screen-right → LTR naturally).
+ * Do not flip mesh UVs — that would reverse forward-facing emblems (kangaroo / koru / kris).
  */
 export function tailSideUsesMirroredTexture(side: 1 | -1): boolean {
-  return side === 1;
+  return side === -1;
 }
 
 /**
@@ -508,7 +509,7 @@ function buildFuselageTextures(spec: LiverySpec): {
  *   x=0 is trailing edge (-X), x=W is leading edge (+X, forward)
  *   y=0 is tip, y=H is root (v increases root→tip in mesh UVs — canvas y is flipped at sample via vf).
  *
- * When `mirrorX` is true the finished canvas is flipped horizontally for the starboard face so
+ * When `mirrorX` is true the finished canvas is flipped horizontally for the port face so
  * titles read correctly from outside without DoubleSide or flipped mesh UVs.
  */
 function buildTailTexture(spec: LiverySpec, mirrorX = false): THREE.CanvasTexture | null {
@@ -958,8 +959,9 @@ export function getLiveryTextures(spec: LiverySpec): LiveryTextureSet {
   if (sharedPropTex === undefined) sharedPropTex = buildPropBlurTexture();
 
   const fuse = buildFuselageTextures(spec);
-  const tailMapPort = buildTailTexture(spec, false);
-  const tailMapStarboard = buildTailTexture(spec, true);
+  // Port needs the mirrored albedo; starboard keeps the canonical paint.
+  const tailMapPort = buildTailTexture(spec, true);
+  const tailMapStarboard = buildTailTexture(spec, false);
   const wingMap = buildWingTexture(spec);
 
   const set: LiveryTextureSet = {
@@ -969,7 +971,7 @@ export function getLiveryTextures(spec: LiverySpec): LiveryTextureSet {
     fuselageEmissiveMap: fuse.emissive,
     tailMapPort,
     tailMapStarboard,
-    tailMap: tailMapPort,
+    tailMap: tailMapStarboard,
     wingMap,
     fanBladeMap: sharedFanTex,
     propBlurMap: sharedPropTex,
