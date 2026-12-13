@@ -1,4 +1,8 @@
-import { pluginConfigFromLocationDoc } from "../../../plugins/sdk/rtl-sdr-airspace-location";
+import {
+  formatAirspaceLocationTitle,
+  pluginConfigFromLocationDoc,
+} from "../../../plugins/sdk/rtl-sdr-airspace-location";
+import { setAirspaceLocationIntent } from "../graph/rtl-sdr-airspace-location-intent";
 import { apiFetch } from "../core/http";
 import { writePluginConfig } from "./plugin";
 
@@ -159,9 +163,36 @@ export function mountRtlSdrLocationSection(host: HTMLElement): void {
         body: JSON.stringify(patch),
       });
       if (res.ok) {
-        const doc = (await res.json()) as LocationDoc;
+        const doc = (await res.json()) as LocationDoc & {
+          title?: string;
+          airport?: string;
+          iata?: string;
+          city?: string;
+          country?: string;
+        };
         paintState(doc);
         mirrorPluginConfig(doc);
+        if (typeof doc.lat === "number" && typeof doc.lon === "number") {
+          setAirspaceLocationIntent({
+            lat: doc.lat,
+            lon: doc.lon,
+            name: doc.name || "",
+            title:
+              doc.title ||
+              formatAirspaceLocationTitle({
+                airport: doc.airport,
+                iata: doc.iata,
+                city: doc.city,
+                country: doc.country,
+                name: doc.name,
+              }),
+            airport: doc.airport,
+            iata: doc.iata,
+            city: doc.city,
+            country: doc.country,
+            source: doc.source === "virtual" ? "virtual" : "local",
+          });
+        }
       } else {
         statusLine.textContent = `Location update failed (${res.status}).`;
       }
