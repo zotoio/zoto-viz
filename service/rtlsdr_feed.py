@@ -4,9 +4,10 @@ from __future__ import annotations
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
-FeedMode = Literal["adsb", "spectrum_fm", "spectrum_ism"]
+FeedMode = Literal["adsb", "spectrum_fm", "spectrum_ism", "spectrum_dab", "spectrum_tv", "spectrum_900"]
+FEEDS: tuple[FeedMode, ...] = get_args(FeedMode)
 
 _CORE: Any = None
 

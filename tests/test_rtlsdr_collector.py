@@ -74,6 +74,59 @@ def test_feed_mode_file_isolated(core, tmp_path: Path) -> None:
     assert core.read_feed_mode() == "spectrum_fm"
 
 
+@pytest.mark.parametrize(("feed", "band", "sweep"), [
+    ("spectrum_dab", "dab", "174M:230M:100k"),
+    ("spectrum_tv", "tv", "470M:694M:250k"),
+    ("spectrum_900", "cell900", "935M:960M:50k"),
+])
+def test_spectrum_views(core, monkeypatch, feed, band, sweep):
+    core.write_feed_mode(feed)
+    svc = core.RtlSdrService()
+    demo = svc.tick()
+    assert demo["feed"] == feed and demo["band"] == band
+    assert demo["simulated"] and not demo["live"] and not demo["aircraft"]
+    assert len(demo["spectrum"]) == 63 and max(demo["spectrum"]) > 0.5
+    svc._sim.step(2)
+    assert svc.tick()["spectrum"] != demo["spectrum"]
+    svc.stop()
+
+    monkeypatch.setattr(core, "dongle_available", lambda: True)
+    monkeypatch.setattr(core, "_tool", lambda name: name)
+    low, high, _ = core.SWEEPS[band]
+
+    class Shot:
+        returncode = None
+
+        def __init__(self, cmd, **kwargs):
+            assert cmd[:-1] == ["rtl_power", "-1", "-i", "1", "-f", sweep]
+            self.file = Path(cmd[-1])
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(core.subprocess, "Popen", Shot)
+    pending = svc.tick()
+    assert pending["simulated"] and pending["stats"]["warmup"]
+    # Out-of-order hops, missing values and a peak at the very top of the range.
+    svc._proc.file.write_text(
+        f"d,t,{high * 1e6 - 1000},0,100,1,-20,nan,invalid\n"
+        f"d,t,{low * 1e6},0,100,1,-65,-inf,-65\n"
+    )
+    svc._proc.returncode = 0
+    live = svc.tick()
+    assert live["live"] and not live["simulated"]
+    assert live["spectrum"] == [0.0] * 62 + [1.0]
+    assert svc.tick()["ts"] == live["ts"]  # same sweep, not another row of history
+    svc._proc.file.write_text(f"d,t,{low * 1e6},0,100,1,-65,-65\n")
+    svc._proc.returncode = 0
+    quiet = svc.tick()
+    assert quiet["live"] and quiet["spectrum"] == [0.0] * 63
+    svc._proc.returncode = 1
+    assert svc.tick()["simulated"]
+    svc._proc.returncode = 0
+    svc.stop()
+
+
 def test_simulation_tick_always_returns_payload(core) -> None:
     svc = core.RtlSdrService()
     out = svc.tick("adsb")
