@@ -13,6 +13,9 @@
  *    local-polynomial low-pass over the buffered window around `playoutT` for (x,y,z). Heading
  *    follows the smoothed velocity tangent when moving, freezes when slow/ground, and never
  *    chases missing/null ADS-B track. Circular-arc dead-reckoning covers late packets.
+ *  - Between reports the rendered pose dead-reckons from ground speed / track / vertical rate.
+ *    Discontinuities (new poll vs prediction) blend linearly over ~one poll interval — never a
+ *    critically-damped spring yank toward the raw fix (that was the visible rubber-band / jerk).
  */
 
 import {
@@ -151,10 +154,13 @@ export type ContinuousTrackState = {
   residualX: number;
   residualY: number;
   residualZ: number;
-  /** Critically-damped residual velocities (world units / second). */
-  residualVX: number;
-  residualVY: number;
-  residualVZ: number;
+  /**
+   * Seconds remaining in the linear residual blend window (~one poll interval).
+   * Replaces critically-damped residual springs that rubber-banded toward each raw fix.
+   */
+  correctionBlendRemainingS: number;
+  /** Full duration of the active residual blend window (seconds). */
+  correctionBlendDurationS: number;
   /** Previous raw (pre-residual) pose for seamless transition offset computation. */
   lastBaseX: number;
   lastBaseY: number;
@@ -175,6 +181,8 @@ export type ContinuousTrackState = {
   gsKt: number;
   vertRateFpm: number;
   lastUpdateT: number;
+  /** Last accepted sample timeline time (seconds); rejects out-of-order / stale reports. */
+  lastAcceptedSampleT: number;
   /** Last ADS-B `seenPos` accepted into the buffer (seconds); used for dedup. */
   lastSeenPos: number | null;
   /** True when the last confident heading came from a valid track or tangent. */
@@ -194,12 +202,6 @@ export type ContinuousTrackState = {
   horizMetres: number;
   /** Low-pass filtered rendered yaw rate (deg/s) driving bank angle. */
   yawRateDegPerS: number;
-  /** Critically-damped heading spring velocity (deg/s), preserved across frames. */
-  headingVel: number;
-  /** Critically-damped pitch spring velocity (deg/s). */
-  pitchVel: number;
-  /** Critically-damped roll spring velocity (deg/s). */
-  rollVel: number;
 };
 
 /** Legacy helper default for {@link sampleDelayedPose}. */
@@ -232,18 +234,34 @@ const DELAY_EXPAND_SLEW_PER_S = 0.2;
 const DELAY_RAMP_EXPAND_SLEW_PER_S = 0.5;
 const DELAY_SHRINK_SLEW_PER_S = 0.08;
 /**
- * Critically-damped residual spring angular frequency (rad/s).
- * ω ≈ 4 → ~1 s settle for large corrections without overshoot (half-life ≈ 0.35 s).
+ * Legacy residual-spring ω (rad/s). Kept exported for older tests/docs; motion no longer
+ * springs corrections to the raw fix — see {@link correctionBlendDurationS}.
  */
 export const RESIDUAL_SPRING_OMEGA = 4.0;
-/** Heading yaw spring ω (rad/s) while airborne — calm, non-twitchy. */
+/** Legacy heading-spring ω (rad/s). Heading now rate-limits via {@link stepHeadingToward}. */
 export const HEADING_SPRING_OMEGA = 3.2;
-/** Pitch / roll spring ω (rad/s). */
-export const ATTITUDE_SPRING_OMEGA = 4.5;
+/** Attitude ease time-constant (seconds) for pitch / roll toward turn-rate bank. */
+export const ATTITUDE_EASE_TAU_S = 0.28;
+/** Hard cap on animation-frame dt — tab hide / hitch spikes must not teleport aircraft. */
+export const MAX_MOTION_DT_S = 0.1;
+/** Floor / ceiling for poll-interval correction blends (seconds). */
+export const MIN_CORRECTION_BLEND_S = 0.85;
+export const MAX_CORRECTION_BLEND_S = 4.0;
+/** Max rendered yaw rate while airborne (deg/s) — gentle turns, no snap through 0/360. */
+export const MAX_HEADING_RATE_DEG_S = 12;
+/** Lifecycle fade time-constant (seconds) for appear / leave. */
+export const LIFECYCLE_FADE_TAU_S = 0.55;
+
+/** Mutable XYZ used by allocation-free residual decay. */
+export type ResidualXYZ = { x: number; y: number; z: number };
+
+/** Module scratch for residual decay — never allocate per animation frame. */
+const _residualScratch: ResidualXYZ = { x: 0, y: 0, z: 0 };
 
 /**
  * Exact critically-damped spring step (frame-rate independent).
- * Same analytical form as the camera director spring — no overshoot, composes over dt.
+ * Retained for camera / attitude helpers; aircraft position corrections use poll-interval blend.
+ * Optional `out` avoids per-frame tuple allocation in hot paths.
  */
 export function criticalSpringStep(
   x: number,
@@ -251,16 +269,157 @@ export function criticalSpringStep(
   to: number,
   omega: number,
   dt: number,
+  out?: [number, number],
 ): [number, number] {
   const h = Math.max(0, Number.isFinite(dt) ? dt : 0);
   const w = Math.max(0, Number.isFinite(omega) ? omega : 0);
-  if (h === 0 || w <= 0) return [x, v];
-  const d = x - to;
-  const e = Math.exp(-w * h);
-  const c = v + w * d;
-  const nx = to + (d + c * h) * e;
-  const nv = (v - w * c * h) * e;
+  let nx = x;
+  let nv = v;
+  if (h > 0 && w > 0) {
+    const d = x - to;
+    const e = Math.exp(-w * h);
+    const c = v + w * d;
+    nx = to + (d + c * h) * e;
+    nv = (v - w * c * h) * e;
+  }
+  if (out) {
+    out[0] = nx;
+    out[1] = nv;
+    return out;
+  }
   return [nx, nv];
+}
+
+/** Clamp animation dt so a hidden-tab resume or frame spike cannot jump the sky. */
+export function clampMotionDt(dt: number): number {
+  return Math.max(0, Math.min(MAX_MOTION_DT_S, Number.isFinite(dt) ? dt : 1 / 60));
+}
+
+/** Blend window ≈ one poll interval (EWMA), clamped for sparse / bursty ADS-B. */
+export function correctionBlendDurationS(pollIntervalS: number): number {
+  const p = Number.isFinite(pollIntervalS) && pollIntervalS > 0 ? pollIntervalS : 1;
+  return Math.max(MIN_CORRECTION_BLEND_S, Math.min(MAX_CORRECTION_BLEND_S, p));
+}
+
+/**
+ * True when `sampleT` is older than the last accepted report (out-of-order / stale).
+ * Non-finite sample times are treated as stale once a prior accept exists.
+ */
+export function isStaleTelemetryReport(
+  sampleT: number,
+  lastAcceptedT: number | null | undefined,
+): boolean {
+  if (lastAcceptedT == null || !Number.isFinite(lastAcceptedT)) return false;
+  if (!Number.isFinite(sampleT)) return true;
+  return sampleT < lastAcceptedT - 1e-6;
+}
+
+/**
+ * Linearly decay a residual XYZ over the remaining blend window (mutates `residual`).
+ * Returns the next remaining duration. Allocation-free — no per-frame objects.
+ */
+export function decayCorrectionResidual(
+  residual: ResidualXYZ,
+  remainingS: number,
+  dt: number,
+): number {
+  // Do not apply MAX_MOTION_DT_S here — callers clamp animation frames; unit tests may step by 1s.
+  const safeDt = Math.max(0, Number.isFinite(dt) ? dt : 0);
+  if (!(remainingS > 1e-6) || !(safeDt > 0)) {
+    residual.x = 0;
+    residual.y = 0;
+    residual.z = 0;
+    return 0;
+  }
+  const nextRemaining = Math.max(0, remainingS - safeDt);
+  if (!(nextRemaining > 1e-6)) {
+    residual.x = 0;
+    residual.y = 0;
+    residual.z = 0;
+    return 0;
+  }
+  const keep = nextRemaining / remainingS;
+  residual.x *= keep;
+  residual.y *= keep;
+  residual.z *= keep;
+  if (Math.abs(residual.x) < 1e-5) residual.x = 0;
+  if (Math.abs(residual.y) < 1e-5) residual.y = 0;
+  if (Math.abs(residual.z) < 1e-5) residual.z = 0;
+  return nextRemaining;
+}
+
+/**
+ * Dead-reckon world pose from ground speed (kt), track (deg), and vertical rate (fpm).
+ * Optional turn rate integrates a gentle circular arc (same convention as playout DR).
+ * Writes into optional `out` to avoid GC in the animation loop.
+ */
+export function extrapolateDeadReckon(
+  x: number,
+  y: number,
+  z: number,
+  headingDeg: number,
+  gsKt: number,
+  vertRateFpm: number,
+  dt: number,
+  horizMetres: number = RS_HORIZ_METRES,
+  turnRateDegPerS = 0,
+  out?: { x: number; y: number; z: number; heading: number },
+): { x: number; y: number; z: number; heading: number } {
+  const safeDt = Math.max(0, Math.min(MAX_EXTRAPOLATION_S, Number.isFinite(dt) ? dt : 0));
+  const v = gsKtToWorldSpeed(gsKt, horizMetres);
+  const vy = vertRateFpmToWorldVy(vertRateFpm, horizMetres);
+  const h0 = normalizeHeadingDeg(headingDeg);
+  const omegaRad = ((Number.isFinite(turnRateDegPerS) ? turnRateDegPerS : 0) * Math.PI) / 180;
+  const h0Rad = (h0 * Math.PI) / 180;
+  let dx = 0;
+  let dz = 0;
+  if (Math.abs(omegaRad) > 1e-4 && safeDt > 0) {
+    const h1Rad = h0Rad + omegaRad * safeDt;
+    dx = (v / omegaRad) * (Math.cos(h0Rad) - Math.cos(h1Rad));
+    dz = (v / omegaRad) * (Math.sin(h0Rad) - Math.sin(h1Rad));
+  } else {
+    dx = Math.sin(h0Rad) * v * safeDt;
+    dz = -Math.cos(h0Rad) * v * safeDt;
+  }
+  const heading = normalizeHeadingDeg(h0 + (Number.isFinite(turnRateDegPerS) ? turnRateDegPerS : 0) * safeDt);
+  const nx = x + dx;
+  const ny = Math.max(0, y + vy * safeDt);
+  const nz = z + dz;
+  if (out) {
+    out.x = nx;
+    out.y = ny;
+    out.z = nz;
+    out.heading = heading;
+    return out;
+  }
+  return { x: nx, y: ny, z: nz, heading };
+}
+
+/**
+ * Shortest-arc heading interpolation in degrees (handles 0/360 wrap).
+ * Always returns a normalised [0, 360) heading (unlike raw {@link lerpHeadingDeg}).
+ */
+export function interpolateHeadingDeg(a: number, b: number, t: number): number {
+  return normalizeHeadingDeg(lerpHeadingDeg(a, b, t));
+}
+
+/**
+ * Rate-limited shortest-arc step toward a heading target — calm banking source, no spring kick.
+ */
+export function stepHeadingToward(
+  currentDeg: number,
+  targetDeg: number,
+  dt: number,
+  maxRateDegPerS: number = MAX_HEADING_RATE_DEG_S,
+): number {
+  const safeDt = clampMotionDt(dt);
+  const delta = shortestHeadingDeltaDeg(targetDeg - currentDeg);
+  const maxStep = Math.max(0, maxRateDegPerS) * safeDt;
+  if (!(maxStep > 0) || !Number.isFinite(delta)) {
+    return normalizeHeadingDeg(currentDeg);
+  }
+  const step = Math.abs(delta) <= maxStep ? delta : Math.sign(delta) * maxStep;
+  return normalizeHeadingDeg(currentDeg + step);
 }
 
 /** ~4.5 m dead-band at the default 50 km radar span (see {@link positionDedupWu}). */
@@ -542,9 +701,8 @@ export function createContinuousTrack(
     residualX: 0,
     residualY: 0,
     residualZ: 0,
-    residualVX: 0,
-    residualVY: 0,
-    residualVZ: 0,
+    correctionBlendRemainingS: 0,
+    correctionBlendDurationS: correctionBlendDurationS(initInterval),
     lastBaseX: first.x,
     lastBaseY: first.y,
     lastBaseZ: first.z,
@@ -563,6 +721,7 @@ export function createContinuousTrack(
     gsKt: first.gsKt,
     vertRateFpm: first.vertRateFpm,
     lastUpdateT: sample.t,
+    lastAcceptedSampleT: sample.t,
     lastSeenPos:
       sample.seenPos != null && Number.isFinite(sample.seenPos) ? Number(sample.seenPos) : null,
     headingConfident: headingValid,
@@ -574,9 +733,6 @@ export function createContinuousTrack(
     recentDisplaceZ0: first.z,
     horizMetres,
     yawRateDegPerS: 0,
-    headingVel: 0,
-    pitchVel: 0,
-    rollVel: 0,
   };
   const seedS = Math.max(0, Number.isFinite(opts?.seedHistoryS) ? Number(opts!.seedHistoryS) : 0);
   if (seedS > 0.5) {
@@ -665,12 +821,7 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
     tr.residualX = 0;
     tr.residualY = 0;
     tr.residualZ = 0;
-    tr.residualVX = 0;
-    tr.residualVY = 0;
-    tr.residualVZ = 0;
-    tr.headingVel = 0;
-    tr.pitchVel = 0;
-    tr.rollVel = 0;
+    tr.correctionBlendRemainingS = 0;
     return;
   }
   const [s0, s1] = findBracket(buf, tr.playoutT);
@@ -700,9 +851,6 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
   tr.pitch = pitchFromPhysical(pose.vertRateFpm, pose.gsKt);
   tr.roll = 0;
   tr.yawRateDegPerS = 0;
-  tr.headingVel = 0;
-  tr.pitchVel = 0;
-  tr.rollVel = 0;
   tr.lastBaseX = pose.x;
   tr.lastBaseY = pose.y;
   tr.lastBaseZ = pose.z;
@@ -710,9 +858,7 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
   tr.residualX = 0;
   tr.residualY = 0;
   tr.residualZ = 0;
-  tr.residualVX = 0;
-  tr.residualVY = 0;
-  tr.residualVZ = 0;
+  tr.correctionBlendRemainingS = 0;
   tr.recentDisplaceX0 = pose.x;
   tr.recentDisplaceZ0 = pose.z;
   tr.recentDisplaceT0 = tr.playoutT;
@@ -778,6 +924,11 @@ export function ingestContinuousSample(
   if (!prev) {
     Object.assign(tr, createContinuousTrack(sample, horizMetres));
     return true;
+  }
+
+  // Out-of-order / older timestamps never yank the track backwards.
+  if (isStaleTelemetryReport(sample.t, tr.lastAcceptedSampleT)) {
+    return false;
   }
 
   const posDelta = Math.hypot(sample.x - prev.x, sample.z - prev.z, sample.y - prev.y);
@@ -922,6 +1073,7 @@ export function ingestContinuousSample(
 
   tr.gsKt = next.gsKt;
   tr.vertRateFpm = next.vertRateFpm;
+  tr.lastAcceptedSampleT = sample.t;
   if (seenPos != null) tr.lastSeenPos = seenPos;
 
   tr.buffer.push(next);
@@ -1254,7 +1406,7 @@ export function stepContinuousTrack(
   reducedMotion: boolean,
   opts?: ContinuousTrackStepOptions,
 ): SmoothedPose {
-  const safeDt = Math.max(0, Math.min(0.2, Number.isFinite(dt) ? dt : 1 / 60));
+  const safeDt = clampMotionDt(dt);
   if (opts?.targetDelayS != null) {
     tr.configuredTargetDelayS = clampPlayoutBufferS(opts.targetDelayS);
   }
@@ -1419,7 +1571,8 @@ export function stepContinuousTrack(
   // On any mode transition (e.g., warmup -> interpolating, or dead-reckoning -> interpolating
   // when a late packet arrives), compare against the constant-velocity predicted continuation
   // (`prevRendered + prevV * dt`) so true discontinuities blend smoothly without canceling `v * dt`.
-  // Absorb predicted→base discontinuities into a critically-damped residual spring (~1 s settle).
+  // Absorb predicted→base discontinuities into a residual that decays over ~one poll interval
+  // (dead-reckon between reports; never spring-yank toward the raw fix).
   if (tr.hasLastBase) {
     const predX = tr.lastBaseX + tr.residualX + tr.vx * safeDt;
     const predY = tr.lastBaseY + tr.residualY + tr.vy * safeDt;
@@ -1434,7 +1587,9 @@ export function stepContinuousTrack(
       tr.residualX = jumpX * scale;
       tr.residualY = jumpY * scale;
       tr.residualZ = jumpZ * scale;
-      // Preserve continuity of residual velocity (no impulse) so the spring does not kick.
+      const blendS = correctionBlendDurationS(tr.ewmaIntervalS);
+      tr.correctionBlendDurationS = blendS;
+      tr.correctionBlendRemainingS = blendS;
     }
   }
   tr.lastBaseX = base.x;
@@ -1442,17 +1597,19 @@ export function stepContinuousTrack(
   tr.lastBaseZ = base.z;
   tr.hasLastBase = true;
 
-  // Critically-damped residual → 0 (frame-rate independent, no overshoot).
+  // Linear residual decay over the poll-interval blend window (allocation-free scratch).
   {
-    const [nx, nvx] = criticalSpringStep(tr.residualX, tr.residualVX, 0, RESIDUAL_SPRING_OMEGA, safeDt);
-    const [ny, nvy] = criticalSpringStep(tr.residualY, tr.residualVY, 0, RESIDUAL_SPRING_OMEGA, safeDt);
-    const [nz, nvz] = criticalSpringStep(tr.residualZ, tr.residualVZ, 0, RESIDUAL_SPRING_OMEGA, safeDt);
-    tr.residualX = Math.abs(nx) < 1e-5 ? 0 : nx;
-    tr.residualY = Math.abs(ny) < 1e-5 ? 0 : ny;
-    tr.residualZ = Math.abs(nz) < 1e-5 ? 0 : nz;
-    tr.residualVX = Math.abs(nvx) < 1e-6 ? 0 : nvx;
-    tr.residualVY = Math.abs(nvy) < 1e-6 ? 0 : nvy;
-    tr.residualVZ = Math.abs(nvz) < 1e-6 ? 0 : nvz;
+    _residualScratch.x = tr.residualX;
+    _residualScratch.y = tr.residualY;
+    _residualScratch.z = tr.residualZ;
+    tr.correctionBlendRemainingS = decayCorrectionResidual(
+      _residualScratch,
+      tr.correctionBlendRemainingS,
+      safeDt,
+    );
+    tr.residualX = _residualScratch.x;
+    tr.residualY = _residualScratch.y;
+    tr.residualZ = _residualScratch.z;
   }
 
   tr.x = base.x + tr.residualX;
@@ -1466,23 +1623,19 @@ export function stepContinuousTrack(
   tr.gsKt = base.gsKt;
   tr.vertRateFpm = base.vertRateFpm;
 
-  // Smooth attitude with critically-damped springs; preserve spring velocities across frames
-  // so convergence is frame-rate independent (Codex P1).
+  // Heading: shortest-arc rate limit (wrap-safe at 0/360). Bank from filtered turn rate.
   const headingOld = tr.heading;
   if (freezeNow) {
     tr.heading = tr.frozenHeading;
-    tr.headingVel = 0;
     tr.turnRateDegPerS = 0;
     tr.yawRateDegPerS = dampEase(tr.yawRateDegPerS, 0, safeDt, YAW_RATE_FILTER_TAU_S);
   } else {
-    const hUnwrapped = unwrapHeadingDeg(tr.heading, base.heading);
-    const hOmega =
-      Math.hypot(base.vx, base.vz) > gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT, tr.horizMetres)
-        ? HEADING_SPRING_OMEGA
-        : HEADING_SPRING_OMEGA * 0.55;
-    const [nh, nhv] = criticalSpringStep(tr.heading, tr.headingVel, hUnwrapped, hOmega, safeDt);
-    tr.heading = normalizeHeadingDeg(nh);
-    tr.headingVel = nhv;
+    const cruise =
+      Math.hypot(base.vx, base.vz) > gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT, tr.horizMetres);
+    const maxRate = cruise
+      ? Math.max(MAX_HEADING_RATE_DEG_S, Math.abs(tr.turnRateDegPerS) * 1.35 + 4)
+      : MAX_HEADING_RATE_DEG_S * 0.55;
+    tr.heading = stepHeadingToward(tr.heading, base.heading, safeDt, maxRate);
     tr.frozenHeading = tr.heading;
     const yawInstant =
       safeDt > 1e-6 ? shortestHeadingDeltaDeg(tr.heading - headingOld) / safeDt : 0;
@@ -1495,27 +1648,9 @@ export function stepContinuousTrack(
       ? 0
       : Math.max(-MAX_BANK_DEG, Math.min(MAX_BANK_DEG, tr.yawRateDegPerS * BANK_PER_YAW_RATE));
 
-  {
-    const [np, npv] = criticalSpringStep(
-      tr.pitch,
-      tr.pitchVel,
-      targetPitch,
-      ATTITUDE_SPRING_OMEGA,
-      safeDt,
-    );
-    const [nr, nrv] = criticalSpringStep(
-      tr.roll,
-      tr.rollVel,
-      targetRoll,
-      ATTITUDE_SPRING_OMEGA * 0.9,
-      safeDt,
-    );
-    tr.pitch = np;
-    tr.pitchVel = npv;
-    tr.roll = nr;
-    tr.rollVel = nrv;
-  }
-  tr.lifecycle = dampEase(tr.lifecycle, tr.targetLifecycle, safeDt, 0.45);
+  tr.pitch = dampEase(tr.pitch, targetPitch, safeDt, ATTITUDE_EASE_TAU_S);
+  tr.roll = dampEase(tr.roll, targetRoll, safeDt, ATTITUDE_EASE_TAU_S * 1.1);
+  tr.lifecycle = dampEase(tr.lifecycle, tr.targetLifecycle, safeDt, LIFECYCLE_FADE_TAU_S);
   tr.lastUpdateT = nowT;
 
   // Retain the adaptive capture window (+margin + zero-phase half-window).
@@ -1630,7 +1765,7 @@ export function summarizeMotionTelemetry(tracks: Iterable<ContinuousTrackState>)
 
 /** Frame-rate independent exponential smoothing toward target. */
 export function dampEase(current: number, target: number, dt: number, tau: number): number {
-  const safeDt = Math.max(0, Math.min(0.25, Number.isFinite(dt) ? dt : 0));
+  const safeDt = clampMotionDt(Number.isFinite(dt) ? dt : 0);
   const safeTau = Math.max(0.001, tau);
   const a = 1 - Math.exp(-safeDt / safeTau);
   return current + (target - current) * a;
