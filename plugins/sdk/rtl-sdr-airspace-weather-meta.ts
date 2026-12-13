@@ -1,4 +1,5 @@
 import type { VizRtlSdrFeed, VizRtlSdrWeather } from "./viz-contract";
+import { solarElevationDeg as solarElevationAccurate } from "./rtl-sdr-airspace-astro";
 
 /** Meta slot indices — keep in sync with airspace pack + host scenery. */
 export const RS_META_CLOUD = 11;
@@ -142,15 +143,7 @@ export function applyWeatherOverride(
 
 export function solarElevationFallback(lat: number, lon: number, nowSec?: number): number {
   const ts = nowSec ?? Date.now() / 1000;
-  const d = new Date(ts * 1000);
-  const day = Math.floor((d.getTime() - Date.UTC(d.getUTCFullYear(), 0, 0)) / 86_400_000);
-  const hour = d.getUTCHours() + d.getUTCMinutes() / 60 + d.getUTCSeconds() / 3600;
-  const decl = 23.45 * Math.sin((Math.PI / 180) * (360 / 365) * (day - 81));
-  const latR = (lat * Math.PI) / 180;
-  const declR = (decl * Math.PI) / 180;
-  const ha = (Math.PI / 180) * (15 * (hour - 12) + lon);
-  const sinEl = Math.sin(latR) * Math.sin(declR) + Math.cos(latR) * Math.cos(declR) * Math.cos(ha);
-  return (Math.asin(Math.max(-1, Math.min(1, sinEl))) * 180) / Math.PI;
+  return solarElevationAccurate(lat, lon, ts * 1000);
 }
 
 export function normaliseWeather(feed: VizRtlSdrFeed | undefined, clock: number): VizRtlSdrWeather {
