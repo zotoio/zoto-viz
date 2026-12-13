@@ -74,11 +74,14 @@ describe("rtl-sdr-airspace curved Earth & altitude calibration", () => {
   });
 
   it("picks lower zoom levels cleanly for wide regional and horizon satellite rings", () => {
-    const zInner = pickEarthZoom(-33.874, 82_000, 16, 7);
-    const zMid = pickEarthZoom(-33.874, 460_000, 12, 4);
-    const zOuter = pickEarthZoom(-33.874, 1_900_000, 12, 4);
+    const zInner = pickEarthZoom(-33.874, 60_000, 81, 11);
+    const zMid = pickEarthZoom(-33.874, 400_000, 64, 8);
+    const zOuter = pickEarthZoom(-33.874, 1_900_000, 16, 4);
     expect(zInner).toBeGreaterThan(zMid);
     expect(zMid).toBeGreaterThanOrEqual(zOuter);
+    expect(zInner).toBeGreaterThanOrEqual(12);
+    expect(zMid).toBeGreaterThanOrEqual(9);
+    expect(zMid).toBeLessThanOrEqual(11);
     expect(zOuter).toBeGreaterThanOrEqual(4);
   });
 
