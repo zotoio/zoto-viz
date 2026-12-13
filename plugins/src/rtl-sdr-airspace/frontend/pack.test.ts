@@ -16,7 +16,7 @@ describe("rtl-sdr-airspace pack", () => {
     expect(parseAirspaceOptions({}).playoutBufferSec).toBe(30);
     expect(parseAirspaceOptions({ playoutBufferSec: "30" }).playoutBufferSec).toBe(30);
     expect(parseAirspaceOptions({ playoutBufferSec: "12" }).playoutBufferSec).toBe(12);
-    expect(parseAirspaceOptions({ playoutBufferSec: "99" }).playoutBufferSec).toBe(45);
+    expect(parseAirspaceOptions({ playoutBufferSec: "99" }).playoutBufferSec).toBe(60);
   });
 
   it("eases aircraft tracks without popping", () => {

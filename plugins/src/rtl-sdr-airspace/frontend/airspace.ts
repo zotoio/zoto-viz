@@ -48,10 +48,15 @@ export type TrackState = {
   lat: number;
   lon: number;
   altFt: number;
+  /** Last confident track degrees; never overwritten by missing/null ADS-B track. */
   track: number;
+  /** True once a finite ADS-B track has been observed for this ICAO. */
+  trackConfident: boolean;
   gsKt: number;
   vertRateFpm: number;
   rssi: number;
+  onGround: boolean;
+  seenPos: number | null;
   x: number;
   y: number;
   z: number;
@@ -160,6 +165,10 @@ export function ingestRtlFeed(frame: VizDataFrame, dt: number, opts: AirspaceOpt
     const ty = altFtToSceneMetres(ac.altFt);
     const scaledX = tx * (RS_HORIZ_METRES / horizMetres);
     const scaledZ = tz * (RS_HORIZ_METRES / horizMetres);
+    const trackRaw = ac.track;
+    const trackValid = trackRaw != null && Number.isFinite(trackRaw);
+    const seenPos =
+      ac.seenPos != null && Number.isFinite(ac.seenPos) ? Number(ac.seenPos) : null;
     let st = tracks.get(ac.icao);
     if (!st) {
       st = {
@@ -168,10 +177,14 @@ export function ingestRtlFeed(frame: VizDataFrame, dt: number, opts: AirspaceOpt
         lat: ac.lat,
         lon: ac.lon,
         altFt: ac.altFt,
-        track: ac.track,
+        // Missing track must NOT default to 0° North — hold 0 only as a non-confident placeholder.
+        track: trackValid ? ((Number(trackRaw) % 360) + 360) % 360 : 0,
+        trackConfident: trackValid,
         gsKt: ac.gsKt,
         vertRateFpm: ac.vertRateFpm,
         rssi: ac.rssi,
+        onGround: Boolean(ac.onGround),
+        seenPos,
         x: scaledX,
         y: ty,
         z: scaledZ,
@@ -184,10 +197,15 @@ export function ingestRtlFeed(frame: VizDataFrame, dt: number, opts: AirspaceOpt
       st.lat = ac.lat;
       st.lon = ac.lon;
       st.altFt = ac.altFt;
-      st.track = ac.track;
+      if (trackValid) {
+        st.track = ((Number(trackRaw) % 360) + 360) % 360;
+        st.trackConfident = true;
+      }
       st.gsKt = ac.gsKt;
       st.vertRateFpm = ac.vertRateFpm;
       st.rssi = ac.rssi;
+      st.onGround = Boolean(ac.onGround);
+      if (seenPos != null) st.seenPos = seenPos;
       // Preserve exact authoritative fix coordinates so host dead-reckoning never sees
       // exponentially-decelerating pseudo-samples between 1 Hz ticks.
       st.x = scaledX;
