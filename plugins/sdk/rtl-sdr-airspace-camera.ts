@@ -8,6 +8,7 @@
 import {
   distanceAwareAircraftScale as physicalDistanceAwareAircraftScale,
   MODEL_JET_LENGTH,
+  MODEL_JET_WINGSPAN,
 } from "./rtl-sdr-airspace-scale";
 
 /** Meta slot index for camera mode (`0 = auto`, `1 = overview`, `2 = follow`). */
@@ -233,21 +234,27 @@ export function followSilhouetteHeightFill(
 
 /**
  * Chase-camera stand-off (world units) so the airframe silhouette fills ~25–40% of
- * viewport **height** (vertical FOV). Clamped to {@link FOLLOW_CHASE_DIST_MIN_MUL}–
- * {@link FOLLOW_CHASE_DIST_MAX_MUL} × size with a near-plane clearance floor.
- * `aspect` is accepted for call-site compatibility; height fill is aspect-independent.
+ * viewport **height** (vertical FOV), while also keeping the wingspan inside the
+ * horizontal FOV on narrow/portrait panes. Clamped to
+ * {@link FOLLOW_CHASE_DIST_MIN_MUL}–{@link FOLLOW_CHASE_DIST_MAX_MUL} × size.
  */
 export function followChaseDistanceWu(
   sizeWu: number,
   fovDeg: number = 42,
-  _aspect: number = 16 / 9,
+  aspect: number = 16 / 9,
 ): number {
   const size = Math.max(1e-4, Number.isFinite(sizeWu) ? sizeWu : 1e-4);
   const fov = Math.max(1, Number.isFinite(fovDeg) ? fovDeg : 42);
+  const asp = aspect > 0.1 && Number.isFinite(aspect) ? aspect : 16 / 9;
   const vHalf = Math.tan(((fov * Math.PI) / 180) * 0.5);
+  const hHalf = vHalf * asp;
   const fill = Math.max(0.15, Math.min(0.5, FOLLOW_CHASE_TARGET_FILL));
   const silH = size * FOLLOW_SILHOUETTE_HEIGHT_FRAC;
-  const ideal = silH / (2 * vHalf * fill);
+  const idealH = silH / (2 * vHalf * fill);
+  // Portrait / narrow: push back so the real wingspan stays within ~85% of width.
+  const wingW = size * (MODEL_JET_WINGSPAN / MODEL_JET_LENGTH);
+  const idealW = wingW / (2 * hHalf * 0.85);
+  const ideal = Math.max(idealH, idealW);
   // Near-plane safety: keep stand-off beyond the follow near clip (~0.2× size).
   const nearClearance = followNearPlaneWu(size) * 3;
   const lo = Math.max(size * FOLLOW_CHASE_DIST_MIN_MUL, nearClearance);

@@ -27,7 +27,7 @@ import {
   type CameraDirectorInput,
   type TrackedAircraft,
 } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
-import { MODEL_JET_LENGTH } from "../../../plugins/sdk/rtl-sdr-airspace-scale";
+import { MODEL_JET_LENGTH, MODEL_JET_WINGSPAN } from "../../../plugins/sdk/rtl-sdr-airspace-scale";
 import {
   altFtToWorldHeight,
   clampHorizRange,
@@ -527,8 +527,10 @@ describe("rtl-sdr-airspace camera director", () => {
     const huge = followChaseDistanceWu(100, 20, 1);
     expect(huge).toBeLessThanOrEqual(100 * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
 
-    // Height-based ideal is aspect-independent.
+    // Landscape: height fill dominates; ultrawide matches 16:9 stand-off.
     expect(followChaseDistanceWu(size, 42, 32 / 9)).toBeCloseTo(followChaseDistanceWu(size, 42, 16 / 9), 6);
+    // Portrait: wingspan clearance pushes farther than height-only.
+    expect(followChaseDistanceWu(size, 42, 9 / 16)).toBeGreaterThan(followChaseDistanceWu(size, 42, 16 / 9));
   });
 
   it("followChaseDistanceWu keeps ~25–40% silhouette height fill across 16:9, 21:9 and 32:9", () => {
@@ -543,6 +545,42 @@ describe("rtl-sdr-airspace camera director", () => {
       expect(sil).toBeLessThanOrEqual(0.4);
       expect(d / size).toBeGreaterThanOrEqual(FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
       expect(d / size).toBeLessThanOrEqual(FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
+    }
+  });
+
+  it("keeps jet wingspan inside the horizontal frame on portrait aspect", () => {
+    const ac: TrackedAircraft = {
+      hash: 9,
+      x: 0,
+      y: 90,
+      z: 0,
+      heading: 90,
+      pitch: 0,
+      roll: 0,
+      rssi: 0.8,
+      lifecycle: 1,
+      visualScale: trueScaleForAircraft("A320"),
+    };
+    const size = followCharacteristicSizeWu(ac.visualScale);
+    const wingHalf = (size * MODEL_JET_WINGSPAN) / MODEL_JET_LENGTH / 2;
+    const aspect = 9 / 16;
+    for (const shot of FOLLOW_SHOTS) {
+      const pose = computeFollowPose(ac, shot.kind, 0, true, aspect, FOLLOW_TERRAIN_CLEARANCE_WU);
+      const cam = new THREE.PerspectiveCamera(pose.fov, aspect, pose.near, 500);
+      cam.position.set(...pose.position);
+      cam.lookAt(...pose.target);
+      cam.updateProjectionMatrix();
+      cam.updateMatrixWorld(true);
+      // Wing tips along world ±Z for an eastbound jet (heading 90).
+      for (const tip of [
+        new THREE.Vector3(ac.x, ac.y, ac.z + wingHalf),
+        new THREE.Vector3(ac.x, ac.y, ac.z - wingHalf),
+      ]) {
+        const ndc = tip.clone().project(cam);
+        expect(Math.abs(ndc.x), shot.kind).toBeLessThanOrEqual(0.98);
+        expect(ndc.z).toBeGreaterThan(0);
+        expect(ndc.z).toBeLessThan(1);
+      }
     }
   });
 
