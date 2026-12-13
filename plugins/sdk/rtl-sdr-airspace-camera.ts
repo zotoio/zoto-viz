@@ -117,33 +117,77 @@ export type CameraDirectorPose = {
 
 type FollowShotSpec = {
   kind: FollowShotKind;
-  /** Stand-off behind aircraft along flight path, in body-lengths (negative = ahead). */
+  /**
+   * Chase offsets as fractions of {@link followChaseDistanceWu} along back / side / up.
+   * Positive `back` = behind the tail; positive `side` = starboard.
+   */
   back: number;
-  /** Lateral starboard (+right) / port (−left) stand-off, in body-lengths. */
   side: number;
-  /** Vertical offset relative to aircraft, in body-lengths. */
   up: number;
-  /** LookAt lead ahead of nose, in body-lengths. */
+  /** LookAt lead ahead of the nose, as a fraction of characteristic size. */
   lead: number;
   /** Vertical FOV in degrees for this shot. */
   fov: number;
 };
 
 /**
- * Follow framing in aircraft body-lengths so true-scale models stay cinematic
- * (≈8–16 lengths ≈ 300–600 m for an A320).
+ * Close chase-cam variants: slightly behind & above, distance from
+ * {@link followChaseDistanceWu} (~2.5–4× aircraft size, ~25–40% viewport fill).
  */
 export const FOLLOW_SHOTS: readonly FollowShotSpec[] = [
-  { kind: "rear-quarter", back: 14, side: 8.5, up: 4.4, lead: 3.4, fov: 41 },
-  { kind: "high-wingman", back: 10, side: -12.5, up: 7.2, lead: 2.8, fov: 40 },
-  { kind: "nose-three-quarter", back: -12.5, side: 11, up: 3.1, lead: -1.0, fov: 39 },
-  { kind: "low-flank", back: 9, side: -13, up: -0.8, lead: 2.8, fov: 42 },
+  { kind: "rear-quarter", back: 0.92, side: 0.22, up: 0.34, lead: 0.75, fov: 42 },
+  { kind: "high-wingman", back: 0.78, side: -0.42, up: 0.48, lead: 0.65, fov: 40 },
+  { kind: "nose-three-quarter", back: 0.55, side: 0.55, up: 0.28, lead: 0.9, fov: 41 },
+  { kind: "low-flank", back: 0.85, side: -0.38, up: 0.18, lead: 0.7, fov: 43 },
 ];
 
 /** Critically-damped follow eye spring ω (rad/s) — calm lag, not bolted-on. */
 export const FOLLOW_CAM_EYE_OMEGA = 2.4;
 /** Critically-damped follow aim spring ω (rad/s). */
 export const FOLLOW_CAM_AIM_OMEGA = 3.0;
+
+/** Minimum chase stand-off as a multiple of characteristic aircraft size. */
+export const FOLLOW_CHASE_DIST_MIN_MUL = 2.5;
+/** Maximum chase stand-off as a multiple of characteristic aircraft size. */
+export const FOLLOW_CHASE_DIST_MAX_MUL = 4.0;
+/**
+ * Target fill of the aircraft along the wider viewport axis (25–40%).
+ * Ideal chase distance is solved for this fill, then clamped to the mul range.
+ */
+export const FOLLOW_CHASE_TARGET_FILL = 0.32;
+
+/** Characteristic aircraft size in world units from visual scale × model length. */
+export function followCharacteristicSizeWu(
+  visualScale: number,
+  modelExtent: number = MODEL_JET_LENGTH,
+): number {
+  const s = Number.isFinite(visualScale) && visualScale > 0 ? visualScale : 0.12;
+  const ext = Number.isFinite(modelExtent) && modelExtent > 0 ? modelExtent : MODEL_JET_LENGTH;
+  return Math.max(0.12, s * ext);
+}
+
+/**
+ * Chase-camera stand-off distance (world units) so the airframe fills ~25–40% of the
+ * viewport width, clamped to {@link FOLLOW_CHASE_DIST_MIN_MUL}–{@link FOLLOW_CHASE_DIST_MAX_MUL}
+ * × characteristic size. Near the plane for true-scale models; never the old 100+ wu framing.
+ */
+export function followChaseDistanceWu(
+  sizeWu: number,
+  fovDeg: number = 42,
+  aspect: number = 16 / 9,
+): number {
+  const size = Math.max(1e-4, Number.isFinite(sizeWu) ? sizeWu : 1e-4);
+  const fov = Math.max(1, Number.isFinite(fovDeg) ? fovDeg : 42);
+  const asp = aspect > 0.1 && Number.isFinite(aspect) ? aspect : 16 / 9;
+  const vHalf = Math.tan(((fov * Math.PI) / 180) * 0.5);
+  // Horizontal half-extent of the view frustum at unit distance.
+  const hHalf = vHalf * asp;
+  const fill = Math.max(0.15, Math.min(0.5, FOLLOW_CHASE_TARGET_FILL));
+  const ideal = size / (2 * hHalf * fill);
+  const lo = size * FOLLOW_CHASE_DIST_MIN_MUL;
+  const hi = size * FOLLOW_CHASE_DIST_MAX_MUL;
+  return Math.max(lo, Math.min(hi, ideal));
+}
 
 export function encodeCameraMode(mode: AirspaceCameraMode): number {
   if (mode === "overview") return 1;
@@ -303,7 +347,8 @@ export function computeOverviewPose(
 }
 
 /**
- * Desired close-up air-to-air tracking shot pose for a single smoothed aircraft.
+ * Desired close chase-cam pose for a single smoothed aircraft: slightly behind & above,
+ * stand-off from {@link followChaseDistanceWu}, looking a little ahead of the nose.
  */
 export function computeFollowPose(
   ac: TrackedAircraft,
@@ -317,45 +362,44 @@ export function computeFollowPose(
   const aspect =
     viewAspect !== undefined && Number.isFinite(viewAspect) && viewAspect > 0.1 ? viewAspect : 16 / 9;
 
-  // Body length in world units from current visual scale (true near camera, perceptually boosted far).
-  const bodyLen = Math.max(
-    0.2,
-    (Number.isFinite(ac.visualScale) && ac.visualScale > 0 ? ac.visualScale : 0.12) * MODEL_JET_LENGTH,
-  );
+  const sizeWu = followCharacteristicSizeWu(ac.visualScale);
+  const narrowBoost = aspect < 1.35 ? Math.min(10, (1.35 - Math.max(0.55, aspect)) * 14) : 0;
+  const fov = Math.min(52, spec.fov + narrowBoost);
+  const chaseDist = followChaseDistanceWu(sizeWu, fov, aspect);
 
-  // Subtle breathing so the aerial camera feels alive without injecting follow-cam jitter.
-  const breathScale = reducedMotion ? 0.2 : 1.0;
-  const swayAngle = Math.sin(holdElapsed * 0.2) * 0.055 * breathScale;
-  const vertFloat = Math.sin(holdElapsed * 0.27 + 0.7) * 0.25 * bodyLen * breathScale;
-  const rollSympathy = ((ac.roll * Math.PI) / 180) * 0.55 * bodyLen * (reducedMotion ? 0.35 : 1.0);
+  // Calm breathing / bank sympathy — small relative to chase distance so turns stay composed.
+  const breathScale = reducedMotion ? 0.15 : 1.0;
+  const swayAngle = Math.sin(holdElapsed * 0.18) * 0.028 * breathScale;
+  const vertFloat = Math.sin(holdElapsed * 0.24 + 0.7) * 0.06 * chaseDist * breathScale;
+  const rollSympathy =
+    ((ac.roll * Math.PI) / 180) * 0.12 * chaseDist * (reducedMotion ? 0.3 : 1.0);
 
   const cosS = Math.cos(swayAngle);
   const sinS = Math.sin(swayAngle);
-  const rawBack = spec.back * bodyLen;
-  const rawSide = spec.side * bodyLen;
+  const rawBack = spec.back * chaseDist;
+  const rawSide = spec.side * chaseDist;
   const rotBack = rawBack * cosS - rawSide * sinS;
   const rotSide = rawBack * sinS + rawSide * cosS;
+  const upOff = Math.max(0.08 * chaseDist, spec.up * chaseDist);
 
   const { fwdHoriz, fwd3, right } = aircraftBasisFromHeading(ac.heading, ac.pitch);
 
   const ex = ac.x - fwdHoriz[0] * rotBack + right[0] * rotSide;
-  const ey = Math.max(minCamAltY, ac.y + spec.up * bodyLen + vertFloat + rollSympathy);
+  // Stay above the aircraft (and any absolute floor) — never dive under for a "low" shot.
+  const ey = Math.max(minCamAltY, ac.y + upOff + vertFloat + Math.abs(rollSympathy) * 0.35);
   const ez = ac.z - fwdHoriz[2] * rotBack + right[2] * rotSide;
 
-  const lead = spec.lead * bodyLen;
+  // Look slightly ahead of the nose so the chase reads forward motion.
+  const lead = Math.max(0.35 * sizeWu, spec.lead * sizeWu);
   const ax = ac.x + fwd3[0] * lead;
-  const ay = Math.max(minCamAltY * 0.5, ac.y + fwd3[1] * lead + 0.05 * bodyLen);
+  const ay = Math.max(minCamAltY * 0.5, ac.y + fwd3[1] * lead + 0.08 * sizeWu);
   const az = ac.z + fwd3[2] * lead;
-
-  const narrowBoost = aspect < 1.35 ? Math.min(14, (1.35 - Math.max(0.55, aspect)) * 18) : 0;
-  const fov = Math.min(54, spec.fov + narrowBoost);
 
   return {
     position: [ex, ey, ez],
     target: [ax, ay, az],
     fov,
-    // Near plane tight enough for true-scale follow without z-fighting the airframe.
-    near: Math.max(0.05, Math.min(1.2, bodyLen * 0.15)),
+    near: Math.max(0.04, Math.min(0.8, sizeWu * 0.2)),
   };
 }
 

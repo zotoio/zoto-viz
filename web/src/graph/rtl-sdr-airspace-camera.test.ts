@@ -8,11 +8,17 @@ import {
   DEFAULT_DIRECTOR_CONFIG,
   distanceAwareAircraftScale,
   encodeCameraMode,
+  FOLLOW_CHASE_DIST_MAX_MUL,
+  FOLLOW_CHASE_DIST_MIN_MUL,
+  FOLLOW_CHASE_TARGET_FILL,
   FOLLOW_SHOTS,
+  followCharacteristicSizeWu,
+  followChaseDistanceWu,
   smootherstep,
   type CameraDirectorInput,
   type TrackedAircraft,
 } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
+import { MODEL_JET_LENGTH } from "../../../plugins/sdk/rtl-sdr-airspace-scale";
 import {
   altFtToWorldHeight,
   clampHorizRange,
@@ -464,10 +470,70 @@ describe("rtl-sdr-airspace camera director", () => {
       roll: -12,
       rssi: 0.8,
       lifecycle: 1,
-      visualScale: 12,
+      visualScale: trueScaleForAircraft("A320"),
     };
     const pose = computeFollowPose(lowAc, "low-flank", 2, false, 16 / 9, DEFAULT_DIRECTOR_CONFIG.minCamAltY);
     expect(pose.position[1]).toBeGreaterThanOrEqual(DEFAULT_DIRECTOR_CONFIG.minCamAltY);
+    // Chase cam stays close: within max chase mul of characteristic size.
+    const size = followCharacteristicSizeWu(lowAc.visualScale);
+    const dist = Math.hypot(
+      pose.position[0] - lowAc.x,
+      pose.position[1] - lowAc.y,
+      pose.position[2] - lowAc.z,
+    );
+    expect(dist).toBeLessThan(size * FOLLOW_CHASE_DIST_MAX_MUL * 1.35);
+    expect(dist).toBeGreaterThan(size * FOLLOW_CHASE_DIST_MIN_MUL * 0.55);
+  });
+
+  it("followChaseDistanceWu clamps to 2.5–4× size and targets ~25–40% viewport fill", () => {
+    const scale = trueScaleForAircraft("A320");
+    const size = followCharacteristicSizeWu(scale);
+    expect(size).toBeCloseTo(scale * MODEL_JET_LENGTH, 6);
+
+    const d = followChaseDistanceWu(size, 42, 16 / 9);
+    expect(d).toBeGreaterThanOrEqual(size * FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
+    expect(d).toBeLessThanOrEqual(size * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
+
+    // Viewport width fill ≈ size / (2 * d * tan(vFov/2) * aspect)
+    const vHalf = Math.tan((42 * Math.PI) / 180 / 2);
+    const hHalf = vHalf * (16 / 9);
+    const fill = size / (2 * d * hHalf);
+    expect(fill).toBeGreaterThanOrEqual(0.25);
+    expect(fill).toBeLessThanOrEqual(0.4);
+    expect(FOLLOW_CHASE_TARGET_FILL).toBeGreaterThanOrEqual(0.25);
+    expect(FOLLOW_CHASE_TARGET_FILL).toBeLessThanOrEqual(0.4);
+
+    // Larger airframes → proportionally larger chase distance.
+    const heavySize = followCharacteristicSizeWu(trueScaleForAircraft("A388"));
+    const dHeavy = followChaseDistanceWu(heavySize, 42, 16 / 9);
+    expect(dHeavy).toBeGreaterThan(d);
+
+    // Tiny / huge sizes still clamp to the mul band.
+    expect(followChaseDistanceWu(0.01)).toBeCloseTo(0.01 * FOLLOW_CHASE_DIST_MIN_MUL, 5);
+    const huge = followChaseDistanceWu(100, 20, 1);
+    expect(huge).toBeLessThanOrEqual(100 * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
+  });
+
+  it("computeFollowPose places the chase cam behind & above looking ahead of the nose", () => {
+    const ac: TrackedAircraft = {
+      hash: 1,
+      x: 0,
+      y: 80,
+      z: 0,
+      heading: 90, // East → +X
+      pitch: 0,
+      roll: 0,
+      rssi: 0.8,
+      lifecycle: 1,
+      visualScale: trueScaleForAircraft("A320"),
+    };
+    const pose = computeFollowPose(ac, "rear-quarter", 0, false, 16 / 9, 0.4);
+    // Behind an eastbound aircraft → camera has smaller x than the aircraft.
+    expect(pose.position[0]).toBeLessThan(ac.x);
+    // Above
+    expect(pose.position[1]).toBeGreaterThan(ac.y);
+    // Aim is ahead of the nose (east of aircraft)
+    expect(pose.target[0]).toBeGreaterThan(ac.x);
   });
 
   it("frames all 4 Sydney demo aircraft cleanly inside the overview frustum across aspect ratios", () => {
