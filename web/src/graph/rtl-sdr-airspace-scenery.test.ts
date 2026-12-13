@@ -1,8 +1,10 @@
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import type { EarthGroundTextures } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
+import { RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import { mockPartial } from "../../test-support/mock-partial";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
-import { createAircraftPool, syncAircraftVisual } from "./rtl-sdr-airspace-aircraft";
+import { createAircraftPool, syncAircraftVisual, updateAircraftLighting } from "./rtl-sdr-airspace-aircraft";
 import { createEarthGroundScenery } from "./rtl-sdr-airspace-earth-ground";
 import { buildRtlSdrAirspaceScenery } from "./rtl-sdr-airspace-scenery";
 
@@ -227,5 +229,180 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     for (const spy of geoSpies) expect(spy).not.toHaveBeenCalled();
 
     pool.dispose();
+  });
+
+  it("renders concentric curved Earth layers and seats aircraft at clearly separated heights above curved ground", () => {
+    const earth = createEarthGroundScenery({ enabled: false });
+    expect(earth.group.getObjectByName("earth-ground")).toBeDefined();
+    expect(earth.group.getObjectByName("earth-ground-mid")).toBeDefined();
+    expect(earth.group.getObjectByName("earth-ground-outer")).toBeDefined();
+    expect(earth.sampleSurfaceYAt(0, 0)).toBeGreaterThan(earth.sampleSurfaceYAt(1200, 0));
+    earth.dispose();
+
+    const sc = buildRtlSdrAirspaceScenery();
+    const slots: number[][] = Array.from({ length: 6 }, () => new Array(64).fill(0));
+    slots[0]![0] = 0;
+    slots[0]![4] = 2;
+    slots[0]![16] = -33.874;
+    slots[0]![17] = 151.206;
+    // Low aircraft (3,200 ft) vs high cruise aircraft (36,000 ft) at the same (x, z)
+    fillAircraft(slots, 1, 0, { 0: 0.2, 1: 0.04, 2: 0.1, 3: 0.9, 5: 0.4, 6: 1, 8: 0.11, 14: 0.35, 15: 3200 / 50000 });
+    fillAircraft(slots, 1, 1, { 0: 0.2, 1: 0.36, 2: 0.1, 3: 0.85, 5: 0.1, 6: 0, 8: 0.22, 14: 0.78, 15: 36000 / 50000 });
+    const read = (slot: number, index: number) => slots[slot]?.[index] ?? 0;
+    for (let f = 0; f < 30; f++) sc.update(read, 1 / 60);
+
+    const dropLines = sc.root.getObjectByName("adsb-drop-lines") as THREE.LineSegments;
+    const posAttr = dropLines.geometry.getAttribute("position") as THREE.BufferAttribute;
+    // Aircraft 0 (highest RSSI = low 3,200 ft) vs Aircraft 1 (36,000 ft): dramatic vertical separation
+    const lowTopY = posAttr.getY(0);
+    const highTopY = posAttr.getY(2);
+    expect(highTopY - lowTopY).toBeGreaterThan(200);
+    // Drop-line bottom anchors cleanly to the curved ground beneath (x, z)
+    expect(posAttr.getY(1)).toBeCloseTo(posAttr.getY(3), 1);
+    sc.dispose();
+  });
+
+  it("renders per-aircraft telemetry labels and decluttered ground town labels on stalks, and respects toggle flags", () => {
+    const sc = buildRtlSdrAirspaceScenery();
+    const container = document.createElement("div");
+    Object.defineProperty(container, "clientWidth", { value: 1280 });
+    Object.defineProperty(container, "clientHeight", { value: 720 });
+    document.body.appendChild(container);
+
+    const slots: number[][] = Array.from({ length: 6 }, () => new Array(64).fill(0));
+    slots[0]![0] = 0;
+    slots[0]![4] = 1;
+    slots[0]![16] = -33.874;
+    slots[0]![17] = 151.206;
+    slots[0]![22] = 1; // showGroundLabels = true
+    slots[0]![23] = 1; // showAircraftLabels = true
+    fillAircraft(slots, 1, 0, {
+      0: 0.05,
+      1: 0.24,
+      2: -0.05,
+      3: 0.9,
+      4: 0.25,
+      5: 0.1,
+      6: 0,
+      8: 0.31,
+      14: 420 / 600,
+      15: 24000 / 50000,
+    });
+    const read = (slot: number, index: number) => slots[slot]?.[index] ?? 0;
+    sc.update(read, 1 / 60);
+
+    const cam = new THREE.PerspectiveCamera(46, 16 / 9, 2, 32000);
+    cam.position.set(0, 720, 1460);
+    cam.lookAt(0, 80, 0);
+    cam.updateMatrixWorld(true);
+
+    const updateOverlay = sc.root.userData.updateOverlay as (c: THREE.Camera, el: HTMLElement) => void;
+    updateOverlay(cam, container);
+
+    const acTags = container.querySelectorAll("[data-airspace-aircraft-label='1']");
+    const townTags = container.querySelectorAll("[data-airspace-town-label='1']");
+    const hudBadge = container.querySelector("[data-airspace-hud-badge='1']");
+    expect(acTags.length).toBeGreaterThanOrEqual(1);
+    expect(acTags[0]!.textContent).toContain("FL240");
+    expect(acTags[0]!.textContent).toContain("420 kt");
+    expect(townTags.length).toBeGreaterThanOrEqual(3);
+    expect(hudBadge?.textContent).toContain("Sydney");
+
+    const stalks = sc.root.getObjectByName("ground-place-stalks") as THREE.LineSegments;
+    expect(stalks.visible).toBe(true);
+    expect(stalks.geometry.drawRange.count).toBeGreaterThanOrEqual(6);
+
+    // Toggle both off via meta slots 22 & 23
+    slots[0]![22] = 2; // off
+    slots[0]![23] = 2; // off
+    sc.update(read, 1 / 60);
+    updateOverlay(cam, container);
+    expect(stalks.visible).toBe(false);
+    expect(stalks.geometry.drawRange.count).toBe(0);
+    expect((acTags[0] as HTMLElement).style.display).toBe("none");
+
+    sc.dispose();
+    container.remove();
+  });
+
+  it("keeps aircraft meshes in the transparent render pass even at full opacity so depthTest=false sky domes never paint over liveries", () => {
+    const pool = createAircraftPool(1);
+    const qantas = syncAircraftVisual(pool, 0, 0.0, 0);
+    updateAircraftLighting(qantas, 1.0, 42, 12.5, 0.25, false);
+    let meshCount = 0;
+    qantas.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh || Array.isArray(m.material)) return;
+      meshCount += 1;
+      const mat = m.material as THREE.MeshStandardMaterial;
+      expect(mat.transparent).toBe(true);
+      expect(m.renderOrder).toBeGreaterThanOrEqual(5);
+    });
+    expect(meshCount).toBeGreaterThan(10);
+  });
+
+  it("scales curved satellite ground geometry and elevation sampling to match selected rangeKm", async () => {
+    // Build a synthetic Terrarium elevation canvas with a distinct 800m ridge at u = 0.69 (~+20 km east on a 106 km tile)
+    const size = 64;
+    const ridgeRgba = new Uint8ClampedArray(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const isRidge = Math.abs(x / size - (0.5 + 20_000 / 106_000)) < 0.04;
+        const elevM = isRidge ? 800 : 0;
+        const v = elevM + 32768;
+        const r = Math.floor(v / 256);
+        const g = Math.floor(v - r * 256);
+        const b = Math.floor((v - Math.floor(v)) * 256);
+        const i = (y * size + x) * 4;
+        ridgeRgba[i] = r;
+        ridgeRgba[i + 1] = g;
+        ridgeRgba[i + 2] = b;
+        ridgeRgba[i + 3] = 255;
+      }
+    }
+    // happy-dom canvases often lack 2d contexts — stub getImageData for Terrarium decode.
+    const elevCanvas = document.createElement("canvas");
+    elevCanvas.width = size;
+    elevCanvas.height = size;
+    vi.spyOn(elevCanvas, "getContext").mockReturnValue(
+      mockPartial<CanvasRenderingContext2D>({
+        getImageData: () => mockPartial<ImageData>({ data: ridgeRgba, width: size, height: size }),
+      }),
+    );
+    const imgCanvas = document.createElement("canvas");
+    imgCanvas.width = 4;
+    imgCanvas.height = 4;
+
+    const earth = createEarthGroundScenery({
+      enabled: true,
+      loader: async () => ({
+        imagery: imgCanvas,
+        elevation: elevCanvas,
+        zoom: 10,
+        lat: -33.874,
+        lon: 151.206,
+        spanM: 106_000,
+      }),
+    });
+
+    earth.updateReceiver(-33.874, 151.206, 30, undefined, 50);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const pos = earth.mesh.geometry.attributes.position as THREE.BufferAttribute;
+    let maxX50 = 0;
+    for (let i = 0; i < pos.count; i++) maxX50 = Math.max(maxX50, Math.abs(pos.getX(i)));
+    const elevAt20kmIn50Range = earth.sampleElevationAt((20_000 / 50_000) * RS_WORLD_SPAN, 0);
+    expect(elevAt20kmIn50Range).toBeGreaterThan(8);
+
+    // Switch to 100 km radar range: 20 km east now maps to half the world X
+    earth.updateReceiver(-33.874, 151.206, 30, undefined, 100);
+    let maxX100 = 0;
+    for (let i = 0; i < pos.count; i++) maxX100 = Math.max(maxX100, Math.abs(pos.getX(i)));
+    expect(maxX100).toBeCloseTo(maxX50 * 0.5, 2);
+
+    const elevAt20kmIn100Range = earth.sampleElevationAt((20_000 / 100_000) * RS_WORLD_SPAN, 0);
+    expect(elevAt20kmIn100Range).toBeCloseTo(elevAt20kmIn50Range, 4);
+    earth.dispose();
   });
 });

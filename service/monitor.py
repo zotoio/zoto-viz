@@ -2283,7 +2283,7 @@ def make_app(
     app.router.add_put("/api/plugins/{id}/consent", plugins.api_consent)
     app.router.add_get("/api/plugins/{id}/rtlsdr-feed", plugins.api_rtlsdr_feed_http)
     app.router.add_put("/api/plugins/{id}/rtlsdr-feed", plugins.api_rtlsdr_feed_http)
-    from . import rtlsdr_earth
+    from . import rtlsdr_earth, rtlsdr_location, rtlsdr_places
 
     app.router.add_get(
         "/api/plugins/{id}/earth-tile/{kind}/{z}/{x}/{y}.png",
@@ -2291,6 +2291,10 @@ def make_app(
     )
     app.router.add_get("/api/plugins/{id}/weather", rtlsdr_earth.api_weather_http)
     app.router.add_get("/api/plugins/{id}/ground-imagery", rtlsdr_earth.api_ground_imagery_http)
+    app.router.add_get("/api/plugins/{id}/places", rtlsdr_places.api_places_http)
+    app.router.add_get("/api/plugins/{id}/geocode", rtlsdr_location.api_geocode_http)
+    app.router.add_get("/api/plugins/{id}/location", rtlsdr_location.api_location_http)
+    app.router.add_put("/api/plugins/{id}/location", rtlsdr_location.api_location_http)
     app.router.add_get("/mcp", plugin_mcp.api_mcp)
     app.router.add_post("/mcp", plugin_mcp.api_mcp)
     app.router.add_get("/api/ai/status", agent.api_status)

@@ -41,6 +41,7 @@ export type SceneryCameraPoseResult = {
   position: [number, number, number];
   target: [number, number, number];
   near: number;
+  far?: number;
   fov?: number;
 };
 
@@ -884,10 +885,33 @@ export class HostMeshLane {
     fn?.(read, dt);
   }
 
+  /** Project 2D HUD / telemetry / ground-label overlays synchronized with the active frame's camera. */
+  updateSceneryOverlay(camera: THREE.Camera, container: HTMLElement): void {
+    const fn = this.scenery?.userData.updateOverlay as
+      | ((c: THREE.Camera, el: HTMLElement) => void)
+      | undefined;
+    fn?.(camera, container);
+  }
+
+  /** Forward structured live telemetry feed (e.g. RTL-SDR aircraft callsigns/squawks/location) to scenery. */
+  setSceneryFeed(feed: unknown): void {
+    const fn = this.scenery?.userData.setLiveFeed as ((f: unknown) => void) | undefined;
+    fn?.(feed);
+  }
+
+  /** Reset a scenery-owned camera director back to its default overview framing. */
+  resetSceneryCamera(): void {
+    const fn = this.scenery?.userData.resetCamera as (() => void) | undefined;
+    fn?.();
+  }
+
   private disposeScenery(): void {
     const root = this.scenery;
     this.scenery = null;
     if (!root) return;
+    if (typeof root.userData.dispose === "function") {
+      (root.userData.dispose as () => void)();
+    }
     root.removeFromParent();
     disposeHostMeshObject3D(root);
   }

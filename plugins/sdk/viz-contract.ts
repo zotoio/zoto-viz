@@ -165,6 +165,12 @@ export interface VizRtlSdrAircraft {
   vertRateFpm: number;
   /** Normalised signal strength 0..1. */
   rssi: number;
+  /** Optional 4-digit transponder squawk code. */
+  squawk?: string;
+  /** Optional ICAO aircraft type designator (e.g. B738, A320, SF34). */
+  aircraftType?: string;
+  /** Optional registration tail number (e.g. VH-VXM). */
+  reg?: string;
 }
 
 export interface VizRtlSdrWeather {
@@ -184,6 +190,12 @@ export interface VizRtlSdrFeed {
   live: boolean;
   simulated: boolean;
   band?: "fm" | "ism915";
+  /** Active receiver source mode ("local" | "virtual" | "sim"). */
+  source?: "local" | "virtual" | "sim";
+  /** Human-readable place name for active receiver location. */
+  locationName?: string;
+  /** Active radar / web ADS-B fetch radius in nautical miles. */
+  rangeNm?: number;
   receiver: { lat: number; lon: number };
   weather?: VizRtlSdrWeather;
   aircraft: VizRtlSdrAircraft[];

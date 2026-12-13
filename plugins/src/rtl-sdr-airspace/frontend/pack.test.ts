@@ -178,8 +178,10 @@ describe("rtl-sdr-airspace pack", () => {
     expect(slots[0]![21]).toBe(2);
     // Steady active track ramps smoothly to full lifecycle (1.0), never stuck at 0.35
     expect(slots[1]![9]).toBeCloseTo(1, 5);
-    // Clamped inside 50 km outer ring and compressed vertically so high cruise stays in overview
-    expect(Math.hypot(slots[1]![0]!, slots[1]![2]!)).toBeLessThan(1.0);
+    // Clamped to 1.12× outer fade skirt (linear through 1.0× with no boundary pile-up) and compressed vertically
+    const rNorm = Math.hypot(slots[1]![0]!, slots[1]![2]!);
+    expect(rNorm).toBeGreaterThan(1.0);
+    expect(rNorm).toBeLessThanOrEqual(1.12 + 1e-6);
     expect(slots[1]![1]! * RS_WORLD_SPAN).toBeLessThan(350);
   });
 });

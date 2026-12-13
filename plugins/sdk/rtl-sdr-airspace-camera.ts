@@ -75,7 +75,7 @@ export type CameraDirectorInput = {
   yaw: number;
   /** Viewport width / height. */
   aspect: number;
-  /** Delayed, Catmull-Rom smoothed active aircraft poses. */
+  /** Continuous smoothed active aircraft poses. */
   aircraft: readonly TrackedAircraft[];
   /** True while user pointer drag, wheel burst, or OrbitControls damping is active. */
   userActive: boolean;
@@ -87,6 +87,10 @@ export type CameraDirectorInput = {
   liveCameraPosition?: readonly [number, number, number];
   liveCameraTarget?: readonly [number, number, number];
   liveCameraFov?: number;
+  /** Optional pinned aircraft hash (`trackHash01`) to focus in follow mode (from UI or MCP). */
+  focusHash?: number | null;
+  /** Optional curved terrain height lookup `(worldX, worldZ) => worldY` so follow-cam stays above ground. */
+  groundSurfaceY?: (x: number, z: number) => number;
 };
 
 export type CameraDirectorPose = {
@@ -94,6 +98,8 @@ export type CameraDirectorPose = {
   target: [number, number, number];
   fov: number;
   near: number;
+  /** Far clip plane extended for curved planetary Earth horizon. */
+  far?: number;
   /** True while user owns the camera (drag/zoom or post-interaction cooldown). */
   userYielded: boolean;
   phase: CameraDirectorPhase;
@@ -583,6 +589,7 @@ export class AirspaceCameraDirector {
         target: [this.aim[0], this.aim[1], this.aim[2]],
         fov: this.fov,
         near: 1.5,
+        far: 32_000,
         userYielded: true,
         phase: this.phase,
         followedHash: this.followedHash,
@@ -601,6 +608,7 @@ export class AirspaceCameraDirector {
           target: [this.aim[0], this.aim[1], this.aim[2]],
           fov: this.fov,
           near: 1.5,
+          far: 32_000,
           userYielded: true,
           phase: this.phase,
           followedHash: this.followedHash,
@@ -613,11 +621,21 @@ export class AirspaceCameraDirector {
     }
 
     const candidates = input.mode === 0 ? this.eligibleAircraft(input.aircraft) : [];
-    const allowFollow = input.mode === 0 && input.cameraMode !== "overview" && candidates.length > 0;
+    const pinnedAc =
+      input.focusHash && input.focusHash > 0
+        ? candidates.find((c) => Math.abs(c.hash - input.focusHash!) < 1e-4)
+        : undefined;
+    const allowFollow =
+      input.mode === 0 && (input.cameraMode !== "overview" || pinnedAc !== undefined) && candidates.length > 0;
 
     // 3. Handle graceful exit from follow when mode switches to spectrum, overview-only, or traffic clears.
     if ((this.phase === "follow" || this.phase === "to-follow") && !allowFollow) {
       this.enterToOverview();
+    }
+
+    // If a specific aircraft is pinned via UI/MCP, transition cleanly to follow it.
+    if (pinnedAc && this.followedHash !== pinnedAc.hash && allowFollow) {
+      this.enterToFollow(pinnedAc);
     }
 
     // Check whether currently followed aircraft is still present.
@@ -631,6 +649,8 @@ export class AirspaceCameraDirector {
 
     const shotKind = this.currentShotKind;
     const motionDamp = input.reducedMotion ? 0.65 : 1.0;
+    const minAltAt = (x: number, z: number): number =>
+      input.groundSurfaceY ? input.groundSurfaceY(x, z) + 26 : this.cfg.minCamAltY;
 
     // 4. Advance active director phase.
     if (this.phase === "user-resume") {
@@ -638,11 +658,20 @@ export class AirspaceCameraDirector {
       const u = smootherstep(this.phaseElapsed / Math.max(0.05, resumeS));
       const wantFollow = this.resumeTargetPhase === "follow" && allowFollow && followedAc !== undefined;
       const goal = wantFollow
-        ? computeFollowPose(followedAc!, shotKind, 0, input.reducedMotion, input.aspect, this.cfg.minCamAltY)
+        ? computeFollowPose(
+            followedAc!,
+            shotKind,
+            0,
+            input.reducedMotion,
+            input.aspect,
+            minAltAt(followedAc!.x, followedAc!.z),
+          )
         : overviewPose;
-      this.eye[0] = lerp(this.transFrom.eye[0], goal.position[0], u);
-      this.eye[1] = Math.max(this.cfg.minCamAltY, lerp(this.transFrom.eye[1], goal.position[1], u));
-      this.eye[2] = lerp(this.transFrom.eye[2], goal.position[2], u);
+      const ex = lerp(this.transFrom.eye[0], goal.position[0], u);
+      const ez = lerp(this.transFrom.eye[2], goal.position[2], u);
+      this.eye[0] = ex;
+      this.eye[1] = Math.max(minAltAt(ex, ez), lerp(this.transFrom.eye[1], goal.position[1], u));
+      this.eye[2] = ez;
       this.aim[0] = lerp(this.transFrom.aim[0], goal.target[0], u);
       this.aim[1] = lerp(this.transFrom.aim[1], goal.target[1], u);
       this.aim[2] = lerp(this.transFrom.aim[2], goal.target[2], u);
@@ -668,9 +697,9 @@ export class AirspaceCameraDirector {
       );
       if (allowFollow) {
         const shouldStartFollow =
-          input.cameraMode === "follow" || this.phaseElapsed >= overviewHoldS;
+          pinnedAc !== undefined || input.cameraMode === "follow" || this.phaseElapsed >= overviewHoldS;
         if (shouldStartFollow) {
-          const next = this.pickNextAircraft(candidates, this.lastFollowedHash);
+          const next = pinnedAc ?? this.pickNextAircraft(candidates, this.lastFollowedHash);
           if (next) {
             this.enterToFollow(next);
           }
@@ -685,11 +714,11 @@ export class AirspaceCameraDirector {
         0,
         input.reducedMotion,
         input.aspect,
-        this.cfg.minCamAltY,
+        minAltAt(followedAc.x, followedAc.z),
       );
       const gx = lerp(this.transFrom.eye[0], desired.position[0], u);
-      const gy = Math.max(this.cfg.minCamAltY, lerp(this.transFrom.eye[1], desired.position[1], u));
       const gz = lerp(this.transFrom.eye[2], desired.position[2], u);
+      const gy = Math.max(minAltAt(gx, gz), lerp(this.transFrom.eye[1], desired.position[1], u));
       const ax = lerp(this.transFrom.aim[0], desired.target[0], u);
       const ay = lerp(this.transFrom.aim[1], desired.target[1], u);
       const az = lerp(this.transFrom.aim[2], desired.target[2], u);
@@ -720,7 +749,7 @@ export class AirspaceCameraDirector {
         this.phaseElapsed,
         input.reducedMotion,
         input.aspect,
-        this.cfg.minCamAltY,
+        minAltAt(followedAc.x, followedAc.z),
       );
       this.stepSprings(
         desired.position,
@@ -730,11 +759,12 @@ export class AirspaceCameraDirector {
         4.4 * motionDamp,
         dt,
       );
-      if (this.eye[1] < this.cfg.minCamAltY) {
-        this.eye[1] = this.cfg.minCamAltY;
+      const floorY = minAltAt(this.eye[0], this.eye[2]);
+      if (this.eye[1] < floorY) {
+        this.eye[1] = floorY;
         if (this.eyeV[1] < 0) this.eyeV[1] = 0;
       }
-      if (this.phaseElapsed >= followHoldS) {
+      if (!pinnedAc && this.phaseElapsed >= followHoldS) {
         if (input.cameraMode === "follow") {
           const next = this.pickNextAircraft(candidates, this.followedHash);
           if (next) {
@@ -749,9 +779,11 @@ export class AirspaceCameraDirector {
     } else if (this.phase === "to-overview") {
       this.phaseElapsed += dt;
       const u = smootherstep(this.phaseElapsed / Math.max(0.05, transitionS));
-      this.eye[0] = lerp(this.transFrom.eye[0], overviewPose.position[0], u);
-      this.eye[1] = Math.max(this.cfg.minCamAltY, lerp(this.transFrom.eye[1], overviewPose.position[1], u));
-      this.eye[2] = lerp(this.transFrom.eye[2], overviewPose.position[2], u);
+      const ex = lerp(this.transFrom.eye[0], overviewPose.position[0], u);
+      const ez = lerp(this.transFrom.eye[2], overviewPose.position[2], u);
+      this.eye[0] = ex;
+      this.eye[1] = Math.max(minAltAt(ex, ez), lerp(this.transFrom.eye[1], overviewPose.position[1], u));
+      this.eye[2] = ez;
       this.aim[0] = lerp(this.transFrom.aim[0], overviewPose.target[0], u);
       this.aim[1] = lerp(this.transFrom.aim[1], overviewPose.target[1], u);
       this.aim[2] = lerp(this.transFrom.aim[2], overviewPose.target[2], u);
@@ -772,6 +804,7 @@ export class AirspaceCameraDirector {
       target: [this.aim[0], this.aim[1], this.aim[2]],
       fov: this.fov,
       near: lerp(2.0, 1.2, this.followWeight),
+      far: 32_000,
       userYielded: false,
       phase: this.phase,
       followedHash: this.followedHash,

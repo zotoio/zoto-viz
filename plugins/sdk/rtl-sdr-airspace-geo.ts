@@ -1,4 +1,4 @@
-/** Shared lat/lon ↔ local metres mapping for rtl-sdr-airspace (pack + host scenery). */
+/** Shared lat/lon ↔ local metres & Earth curvature mapping for rtl-sdr-airspace (pack + host scenery). */
 
 export const RS_HORIZ_METRES = 50_000;
 /** Vertical scene metres (alt mapping) → slot float. */
@@ -8,31 +8,86 @@ export const RS_WORLD_SPAN = 800;
 export const RS_ALT_BASE_Y = 22;
 
 /**
- * Map real altitude in feet to vertical scene metres (`0..RS_VERT_SCENE_METRES`).
- * Uses smooth hyperbolic compression so 2,000–25,000 ft traffic separates clearly
- * while high-cruise FL350–FL450 jets stay cleanly inside the overview frustum.
+ * Effective planetary curvature radius in world units (~3.6× gentle planetary exaggeration so
+ * Earth's curved horizon limb is unmistakably visible from overview & follow cameras while
+ * keeping the 50 km inner radar basin natural with ~11.4 u drop at 50 km).
  */
-export function altFtToSceneMetres(altFt: number): number {
-  const clamped = Math.max(0, Number.isFinite(altFt) ? altFt : 0);
-  return 1450 * (clamped / (clamped + 22_000));
+export const RS_EARTH_CURV_RADIUS_WORLD = 28_000;
+
+/** Metres per world unit (50,000 m / 800 u = 62.5 m/u). */
+export const RS_METRES_PER_WORLD_UNIT = RS_HORIZ_METRES / RS_WORLD_SPAN;
+
+/** World units per metre (800 u / 50,000 m = 0.016 u/m). */
+export const RS_WORLD_UNITS_PER_METRE = RS_WORLD_SPAN / RS_HORIZ_METRES;
+
+/**
+ * Parabolic Earth curvature drop in world Y units (`<= 0`) at horizontal world offset `(worldX, worldZ)`
+ * from the active receiver origin. Shared by curved satellite Earth rings, radar rings, aircraft
+ * altitude heights, drop-lines, ground footprints, and town label stalks.
+ */
+export function earthCurvatureDropWorld(worldX: number, worldZ: number): number {
+  const x = Number.isFinite(worldX) ? worldX : 0;
+  const z = Number.isFinite(worldZ) ? worldZ : 0;
+  const r2 = x * x + z * z;
+  if (r2 <= 0) return 0;
+  return -r2 / (2 * RS_EARTH_CURV_RADIUS_WORLD);
+}
+
+/** Unit surface normal of the curved Earth at horizontal world offset `(worldX, worldZ)`. */
+export function earthCurvatureNormal(worldX: number, worldZ: number): [number, number, number] {
+  const x = Number.isFinite(worldX) ? worldX : 0;
+  const z = Number.isFinite(worldZ) ? worldZ : 0;
+  const nx = x / RS_EARTH_CURV_RADIUS_WORLD;
+  const nz = z / RS_EARTH_CURV_RADIUS_WORLD;
+  const len = Math.hypot(nx, 1, nz) || 1;
+  return [nx / len, 1 / len, nz / len];
 }
 
 /**
- * Keep horizontal local metres linear inside 42 km and softly compress distant
- * live ADS-B hits toward the 50 km outer radar ring so tracks stay over terrain.
+ * Map real altitude in feet to vertical scene metres (`0..RS_VERT_SCENE_METRES`).
+ * Calibrated for unmistakable vertical height separation across flight levels:
+ * - 0 ft       → ~15 m   (~4.8 world u)
+ * - 3,200 ft   → ~93 m   (~30 world u, low coastal approach)
+ * - 11,500 ft  → ~297 m  (~95 world u, regional climb)
+ * - 24,000 ft  → ~603 m  (~193 world u, mid cruise FL240)
+ * - 36,000 ft  → ~897 m  (~287 world u, high cruise FL360)
+ * - 41,000 ft  → ~972 m  (~311 world u, stays cleanly inside overview frustum)
  */
-export function clampHorizRange(xM: number, zM: number): [number, number] {
+export function altFtToSceneMetres(altFt: number): number {
+  const clamped = Math.max(0, Number.isFinite(altFt) ? altFt : 0);
+  const lin = Math.min(clamped, 38_000) * 0.0245;
+  const high = clamped > 38_000 ? 135 * (1 - Math.exp(-(clamped - 38_000) / 14_000)) : 0;
+  return 15 + lin + high;
+}
+
+/** Convert altitude in feet directly to world Y height above local curved terrain surface. */
+export function altFtToWorldHeight(altFt: number): number {
+  return (altFtToSceneMetres(altFt) / RS_VERT_SCENE_METRES) * RS_WORLD_SPAN;
+}
+
+/**
+ * Keep horizontal local metres linear out to 1.12× `horizMetres` (no boundary pile-up).
+ * Beyond that hard-cap so far traffic still maps onto the outer terrain skirt.
+ * Pair with {@link horizRangeOpacity} to fade aircraft between 1.0× and 1.12×.
+ */
+export function clampHorizRange(xM: number, zM: number, horizMetres: number = RS_HORIZ_METRES): [number, number] {
   const x = Number.isFinite(xM) ? xM : 0;
   const z = Number.isFinite(zM) ? zM : 0;
+  const span = Math.max(10_000, Number.isFinite(horizMetres) ? horizMetres : RS_HORIZ_METRES);
   const r = Math.hypot(x, z);
-  const knee = RS_HORIZ_METRES * 0.84;
-  const cap = RS_HORIZ_METRES * 0.99;
-  if (r <= knee || r < 1e-6) return [x, z];
-  const excess = r - knee;
-  const headroom = cap - knee;
-  const compressed = knee + headroom * (1 - Math.exp(-excess / (headroom * 2.5)));
-  const k = compressed / r;
+  const cap = span * 1.12;
+  if (r <= cap || r < 1e-6) return [x, z];
+  const k = cap / r;
   return [x * k, z * k];
+}
+
+/** Soft opacity fade for aircraft between 1.0× and 1.12× radar range (world units or metres). */
+export function horizRangeOpacity(x: number, z: number, span: number = RS_WORLD_SPAN): number {
+  const s = Math.max(1, Number.isFinite(span) ? span : RS_WORLD_SPAN);
+  const r = Math.hypot(Number.isFinite(x) ? x : 0, Number.isFinite(z) ? z : 0);
+  if (r <= s) return 1;
+  if (r >= s * 1.12) return 0;
+  return Math.max(0, Math.min(1, 1 - (r - s) / (s * 0.12)));
 }
 
 export function llToLocal(
@@ -41,10 +96,24 @@ export function llToLocal(
   origin: { lat: number; lon: number },
 ): [number, number, number] {
   const mPerDegLat = 111_320;
-  const mPerDegLon = mPerDegLat * Math.cos((origin.lat * Math.PI) / 180);
+  const mPerDegLon = Math.max(1, mPerDegLat * Math.cos((origin.lat * Math.PI) / 180));
   const x = (lon - origin.lon) * mPerDegLon;
   const z = -(lat - origin.lat) * mPerDegLat;
   return [x, 0, z];
+}
+
+/** Inverse of `llToLocal`: convert local East (+xM) / South (+zM) metres back to lat/lon. */
+export function localToLatLon(
+  xM: number,
+  zM: number,
+  origin: { lat: number; lon: number },
+): { lat: number; lon: number } {
+  const mPerDegLat = 111_320;
+  const mPerDegLon = Math.max(1, mPerDegLat * Math.cos((origin.lat * Math.PI) / 180));
+  return {
+    lat: origin.lat - zM / mPerDegLat,
+    lon: origin.lon + xM / mPerDegLon,
+  };
 }
 
 export function latLonToTileFrac(lat: number, lon: number, zoom: number): { x: number; y: number; z: number } {
@@ -70,13 +139,14 @@ export function metresPerPixel(lat: number, zoom: number): number {
 }
 
 /** WebMercator tile grid covering a square span (metres) around origin lat/lon. */
-export function pickEarthZoom(lat: number, spanM: number, maxTiles = 28): number {
-  for (let z = 16; z >= 8; z--) {
+export function pickEarthZoom(lat: number, spanM: number, maxTiles = 28, minZoom = 8): number {
+  const lo = Math.max(2, Math.min(16, Math.round(minZoom)));
+  for (let z = 16; z >= lo; z--) {
     const mpp = metresPerPixel(lat, z);
     const tilesAcross = Math.ceil(spanM / (mpp * 256)) + 1;
     if (tilesAcross * tilesAcross <= maxTiles) return z;
   }
-  return 8;
+  return lo;
 }
 
 export function tilesForSpan(

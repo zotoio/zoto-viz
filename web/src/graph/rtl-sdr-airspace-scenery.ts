@@ -8,15 +8,32 @@ import {
   RS_META_CAMERA_MODE,
   type TrackedAircraft,
 } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
-import { RS_ALT_BASE_Y, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 import {
-  DEFAULT_RENDER_DELAY_S,
+  altFtToWorldHeight,
+  earthCurvatureNormal,
+  horizRangeOpacity,
+  localToLatLon,
+  RS_HORIZ_METRES,
+  RS_WORLD_SPAN,
+} from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import {
+  getLiverySpec,
+  liveryIdFromSlot,
+  trackHash01,
+  trackKeyFromHash01,
+  vertRateFromNorm,
+} from "../../../plugins/sdk/rtl-sdr-airspace-livery";
+import {
+  createContinuousTrack,
   dampEase,
-  type MotionSample,
-  pushSample,
-  sampleDelayedPose,
+  ingestContinuousSample,
+  stepContinuousTrack,
+  summarizeMotionTelemetry,
+  type ContinuousTrackState,
+  type MotionTelemetrySummary,
 } from "../../../plugins/sdk/rtl-sdr-airspace-motion";
 import { parseWeatherMeta } from "../../../plugins/sdk/rtl-sdr-airspace-weather-meta";
+import type { VizRtlSdrAircraft, VizRtlSdrFeed } from "../../../plugins/sdk/viz-contract";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import {
   createAircraftPool,
@@ -24,6 +41,7 @@ import {
   updateAircraftLighting,
 } from "./rtl-sdr-airspace-aircraft";
 import { createEarthGroundScenery, createRangeOverlays } from "./rtl-sdr-airspace-earth-ground";
+import { createAirspaceOverlay, type AircraftLabelInput } from "./rtl-sdr-airspace-overlay";
 import { createWeatherSkyScenery } from "./rtl-sdr-airspace-weather-sky";
 
 /** Matches plugins/src/rtl-sdr-airspace/frontend/airspace.ts slot layout. */
@@ -34,12 +52,12 @@ const AIR_PER_SLOT = 4;
 const AIR_FLOATS = 16;
 const SPEC_SLOT = 5;
 const MAX_AIR = AIR_SLOTS * AIR_PER_SLOT;
-/** Matches plugins/src/rtl-sdr-airspace/frontend/airspace.ts RS_WORLD_SPAN */
 const WORLD_SPAN = RS_WORLD_SPAN;
 const MAX_SPEC_BINS = 64;
 const TRAIL_LEN = 32;
-const TRAIL_MIN_STEP_DIST = 10;
-const TRAIL_MAX_STEP_S = 0.25;
+const TRAIL_MIN_STEP_DIST = 6;
+const TRAIL_MAX_STEP_S = 0.2;
+const MAX_STALKS = 48;
 
 export type SlotReader = (slot: number, index: number) => number;
 
@@ -65,7 +83,11 @@ type RenderedSlot = {
   pitch: number;
   roll: number;
   rssi: number;
+  liverySlot: number;
   airframe: number;
+  gsKt: number;
+  altFt: number;
+  vertRateFpm: number;
   opacity: number;
   cr: number;
   cg: number;
@@ -83,9 +105,56 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   root.add(weatherSky.root);
 
   const earthGround = createEarthGroundScenery();
-  root.add(earthGround.mesh);
+  root.add(earthGround.group);
 
   const overlays = createRangeOverlays(root);
+  const airspaceOverlay = createAirspaceOverlay();
+
+  // 3D Ground Town Stalks (pin base dot + vertical stalk + glowing tip dot, synced 1:1 to decluttered ground labels)
+  const stalkVerts = new Float32Array(MAX_STALKS * 2 * 3);
+  const stalkGeo = new THREE.BufferGeometry();
+  stalkGeo.setAttribute("position", new THREE.BufferAttribute(stalkVerts, 3));
+  const stalkMat = new THREE.LineBasicMaterial({
+    color: 0x8ad8ff,
+    transparent: true,
+    opacity: 0.78,
+    depthWrite: false,
+  });
+  const stalkLines = new THREE.LineSegments(stalkGeo, stalkMat);
+  stalkLines.name = "ground-place-stalks";
+  stalkLines.renderOrder = 4;
+  stalkLines.frustumCulled = false;
+  root.add(stalkLines);
+
+  const pinGeo = new THREE.SphereGeometry(2.3, 10, 8);
+  const pinMat = new THREE.MeshBasicMaterial({
+    color: 0x9ce6ff,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false,
+  });
+  const pinBases = new THREE.InstancedMesh(pinGeo, pinMat, MAX_STALKS);
+  pinBases.name = "ground-place-pins";
+  pinBases.count = 0;
+  pinBases.renderOrder = 4;
+  pinBases.frustumCulled = false;
+  root.add(pinBases);
+
+  const pinHaloGeo = new THREE.RingGeometry(2.6, 5.2, 18);
+  pinHaloGeo.rotateX(-Math.PI / 2);
+  const pinHaloMat = new THREE.MeshBasicMaterial({
+    color: 0x62ccf8,
+    transparent: true,
+    opacity: 0.55,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const pinHalos = new THREE.InstancedMesh(pinHaloGeo, pinHaloMat, MAX_STALKS);
+  pinHalos.name = "ground-place-halos";
+  pinHalos.count = 0;
+  pinHalos.renderOrder = 4;
+  pinHalos.frustumCulled = false;
+  root.add(pinHalos);
 
   const pool = createAircraftPool(MAX_AIR);
   for (const g of [...pool.jets, ...pool.regionals]) root.add(g);
@@ -161,282 +230,323 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   });
   const trails = new THREE.Mesh(trailGeo, trailMat);
   trails.name = "adsb-trails";
-  trails.renderOrder = 6;
+  trails.renderOrder = 4;
   trails.frustumCulled = false;
   root.add(trails);
 
-  // Subtle crisp altitude drop-lines from aircraft belly to local terrain height
-  const dropGeo = new THREE.BufferGeometry();
   const dropVerts = new Float32Array(MAX_AIR * 2 * 3);
+  const dropGeo = new THREE.BufferGeometry();
   dropGeo.setAttribute("position", new THREE.BufferAttribute(dropVerts, 3));
   const dropMat = new THREE.LineBasicMaterial({
-    color: 0x7cb8de,
+    color: 0xaad8ff,
     transparent: true,
-    opacity: 0.28,
+    opacity: 0.34,
     depthWrite: false,
   });
   const dropLines = new THREE.LineSegments(dropGeo, dropMat);
-  dropLines.name = "adsb-droplines";
+  dropLines.name = "adsb-drop-lines";
   dropLines.renderOrder = 4;
   dropLines.frustumCulled = false;
   root.add(dropLines);
 
-  // Flat ground rings seated on the Earth directly under each aircraft's drop-line
-  const groundRingGeo = new THREE.RingGeometry(6, 10.5, 28);
+  const groundRingGeo = new THREE.RingGeometry(13, 18, 28);
   groundRingGeo.rotateX(-Math.PI / 2);
   const groundRingMat = new THREE.MeshBasicMaterial({
-    color: 0x74bce6,
+    color: 0x7ac4e8,
     transparent: true,
-    opacity: 0.34,
+    opacity: 0.44,
     side: THREE.DoubleSide,
     depthWrite: false,
-    polygonOffset: true,
-    polygonOffsetFactor: -3,
-    polygonOffsetUnits: -3,
   });
   const groundRings = new THREE.InstancedMesh(groundRingGeo, groundRingMat, MAX_AIR);
-  groundRings.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  groundRings.count = 0;
   groundRings.name = "adsb-ground-rings";
+  groundRings.count = 0;
   groundRings.renderOrder = 3;
   groundRings.frustumCulled = false;
   root.add(groundRings);
 
-  // Spectrum waterfall ridge (FM / ISM spectrum mode)
-  const ridgeVerts = new Float32Array(MAX_SPEC_BINS * 4 * 3);
-  const ridgeIdx = new Uint16Array(MAX_SPEC_BINS * 6);
-  for (let i = 0; i < MAX_SPEC_BINS; i++) {
-    const v = i * 4;
-    const t = i * 6;
-    ridgeIdx[t] = v;
-    ridgeIdx[t + 1] = v + 1;
-    ridgeIdx[t + 2] = v + 2;
-    ridgeIdx[t + 3] = v + 1;
-    ridgeIdx[t + 4] = v + 3;
-    ridgeIdx[t + 5] = v + 2;
-  }
+  const ridgeVerts = new Float32Array(MAX_SPEC_BINS * 6 * 3);
   const ridgeGeo = new THREE.BufferGeometry();
   ridgeGeo.setAttribute("position", new THREE.BufferAttribute(ridgeVerts, 3));
-  ridgeGeo.setIndex(new THREE.BufferAttribute(ridgeIdx, 1));
-  const ridgeMat = new THREE.MeshBasicMaterial({
-    color: 0x66aaff,
-    transparent: true,
-    opacity: 0.62,
+  const ridgeMat = new THREE.MeshStandardMaterial({
+    color: 0x3b86c4,
+    emissive: 0x164a78,
+    emissiveIntensity: 0.55,
+    metalness: 0.3,
+    roughness: 0.42,
     side: THREE.DoubleSide,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
+    transparent: true,
+    opacity: 0.9,
   });
-  const ridge = new THREE.Mesh(ridgeGeo, ridgeMat);
-  ridge.name = "spectrum-ridge";
-  ridge.renderOrder = 5;
-  ridge.frustumCulled = false;
-  ridge.visible = false;
-  root.add(ridge);
+  const ridgeMesh = new THREE.Mesh(ridgeGeo, ridgeMat);
+  ridgeMesh.name = "spectrum-ridge";
+  ridgeMesh.renderOrder = 3;
+  ridgeMesh.frustumCulled = false;
+  ridgeMesh.visible = false;
+  root.add(ridgeMesh);
+
+  const director = new AirspaceCameraDirector();
+  const tracks = new Map<number, ContinuousTrackState>();
+  const trailRings = new Map<number, TrailRing>();
+  const displayOpacity = new Float32Array(MAX_AIR);
+  const displayScale = new Float32Array(MAX_AIR);
+
+  let liveFeed: VizRtlSdrFeed | undefined;
+  const liveByHash = new Map<number, VizRtlSdrAircraft>();
+  let activeAircraft: TrackedAircraft[] = [];
+  let renderedSlots: RenderedSlot[] = [];
+  let lastCamPos: [number, number, number] = [0, 720, 1460];
+  let lastSkyBright = 0.7;
+  let lastFollowWeight = 0;
+  let lastReceiverLat = -33.874;
+  let lastReceiverLon = 151.206;
+  let lastRangeKm = 50;
+  let lastShowGround = true;
+  let lastShowAircraft = true;
+  let lastFocusHash = 0;
+  let lastMode = 0;
+  let lastLiveFlag = false;
+  let lastSimFlag = true;
+  let lastSourceMode = 0;
+  let lastDirectorPhase = "overview";
+  let lastFollowedHash: number | null = null;
+  let lastRecvKey = "";
+  let simClock = 0;
+  let lastWallMs = 0;
+  let lastMotionTelemetry: MotionTelemetrySummary = summarizeMotionTelemetry([]);
+  let lastOverlayRangeKey = -1;
+  let lastOverlaySurfaceRev = -1;
 
   const m = new THREE.Matrix4();
   const pos = new THREE.Vector3();
-  const scale = new THREE.Vector3();
   const quat = new THREE.Quaternion();
-  const idQuat = new THREE.Quaternion();
-  const euler = new THREE.Euler();
-  const vTan = new THREE.Vector3();
-  const vView = new THREE.Vector3();
-  const vSide = new THREE.Vector3();
-  const vPrevSide = new THREE.Vector3();
-  const worldUp = new THREE.Vector3(0, 1, 0);
+  const scale = new THREE.Vector3();
+  const euler = new THREE.Euler(0, 0, 0, "YZX");
+  const upVec = new THREE.Vector3(0, 1, 0);
+  const surfNorm = new THREE.Vector3();
+  const surfQuat = new THREE.Quaternion();
+  const tangent = new THREE.Vector3();
+  const viewDir = new THREE.Vector3();
+  const sideVec = new THREE.Vector3();
+  const camVec = new THREE.Vector3();
+  const col = new THREE.Color();
 
-  const motionRings = new Map<number, MotionSample[]>();
-  const trailRings = new Map<number, TrailRing>();
-  const displayScale = new Float32Array(MAX_AIR);
-  const displayOpacity = new Float32Array(MAX_AIR);
-
-  const director = new AirspaceCameraDirector();
-  let activeAircraft: TrackedAircraft[] = [];
-  let renderedSlots: RenderedSlot[] = [];
-  let lastAudio = 0;
-  let lastCamPos: [number, number, number] = [0, 720, 1850];
-  let lastMode = 0;
+  function setLiveFeed(feed: VizRtlSdrFeed | undefined): void {
+    liveFeed = feed;
+    liveByHash.clear();
+    if (!feed?.aircraft) return;
+    for (const ac of feed.aircraft) {
+      liveByHash.set(trackKeyFromHash01(trackHash01(ac.icao)), ac);
+    }
+  }
 
   function applyCameraDependentVisuals(camPos: readonly [number, number, number], dt: number): void {
     lastCamPos = [camPos[0], camPos[1], camPos[2]];
-    if (lastMode === 1 || renderedSlots.length === 0) {
-      trailGeo.setDrawRange(0, 0);
-      return;
-    }
+    camVec.set(camPos[0], camPos[1], camPos[2]);
+    const dayScale = 0.58 + 0.42 * lastSkyBright;
 
-    const skyBright = weatherSky.skyBrightness();
-    const audioBoost = Math.min(0.18, lastAudio * 0.16);
-    const camX = camPos[0];
-    const camY = camPos[1];
-    const camZ = camPos[2];
+    let activeRibbonCount = 0;
+    for (const rs of renderedSlots) {
+      const dist = Math.hypot(rs.x - camPos[0], rs.y - camPos[1], rs.z - camPos[2]);
+      const targetScale = distanceAwareAircraftScale(dist, rs.rssi, rs.airframe);
+      const prevS = displayScale[rs.index] ?? 0;
+      const s = prevS > 0.001 && dt > 0 ? dampEase(prevS, targetScale, dt, 0.28) : targetScale;
+      displayScale[rs.index] = s;
 
-    for (let idx = 0; idx < renderedSlots.length; idx++) {
-      const slot = renderedSlots[idx]!;
-      const dist = Math.hypot(slot.x - camX, slot.y - camY, slot.z - camZ);
-      const targetScale = distanceAwareAircraftScale(dist, slot.rssi, slot.airframe);
-      const prevScale = displayScale[idx] ?? 0;
-      const nextScale = prevScale > 0.01 ? dampEase(prevScale, targetScale, dt, 0.22) : targetScale;
-      displayScale[idx] = nextScale;
-      const s = nextScale * (0.4 + slot.opacity * 0.6);
-      slot.mesh.scale.set(s, s, s);
+      const sEff = s * (0.4 + rs.opacity * 0.6);
+      rs.mesh.scale.setScalar(sEff);
 
-      // Anchor newest contrail vertex cleanly behind aircraft tail/exhaust
-      const basis = aircraftBasisFromHeading(slot.heading, slot.pitch);
-      const tailOffset = s * 2.15;
-      const tailTip = slot.trail[TRAIL_LEN - 1]!;
-      tailTip.set(
-        slot.x - basis.fwd3[0] * tailOffset,
-        slot.y - basis.fwd3[1] * tailOffset,
-        slot.z - basis.fwd3[2] * tailOffset,
-      );
+      const tAc = activeAircraft[rs.index];
+      if (tAc) tAc.visualScale = s;
 
-      // Build camera-facing tapered contrail ribbon
-      const vBase = idx * ribbonVertsPerAir;
-      // Blend crisp vapour-white with subtle livery/altitude tint; cool slightly against bright clouds
-      const vapourR = skyBright > 0.58 ? 0.86 : 0.94;
-      const vapourG = skyBright > 0.58 ? 0.91 : 0.97;
-      const vapourB = skyBright > 0.58 ? 0.98 : 1.0;
-      const tintMix = skyBright > 0.58 ? 0.26 : 0.18;
-      const colR = vapourR * (1 - tintMix) + slot.cr * tintMix;
-      const colG = vapourG * (1 - tintMix) + slot.cg * tintMix;
-      const colB = vapourB * (1 - tintMix) + slot.cb * tintMix;
+      const pts = rs.trail;
+      const aBase = activeRibbonCount * ribbonVertsPerAir;
+      // High-altitude jets (> 18,000 ft) form full crisp condensation contrails; lower-altitude
+      // regional turboprops leave only a delicate translucent slipstream wake.
+      const altTrailFactor =
+        rs.airframe >= 0.5
+          ? 0.22
+          : Math.max(0.28, Math.min(1.0, (rs.altFt - 8_000) / 16_000));
+      const baseHalfW =
+        Math.max(1.0, Math.min(4.4, s * 0.145)) *
+        (0.65 + 0.35 * altTrailFactor) *
+        (1 - 0.18 * lastFollowWeight);
+      col.setRGB(rs.cr, rs.cg, rs.cb);
+      const cr = 0.72 + col.r * 0.28;
+      const cg = 0.76 + col.g * 0.24;
+      const cb = 0.84 + col.b * 0.16;
 
-      const baseWidth = Math.max(1.4, s * 0.22);
-      // Soften alpha slightly up close in follow-cam so the feathered contrail reads as misty vapour
-      const closeAlphaScale = dist < 350 ? 0.58 + 0.42 * Math.max(0, (dist - 100) / 250) : 1.0;
-      let hasPrevSide = false;
-      for (let t = 0; t < TRAIL_LEN; t++) {
-        const pt = slot.trail[t]!;
-        const pPrev = slot.trail[Math.max(0, t - 1)]!;
-        const pNext = slot.trail[Math.min(TRAIL_LEN - 1, t + 1)]!;
-        vTan.subVectors(pNext, pPrev);
-        if (vTan.lengthSq() < 1e-6) {
-          vTan.set(basis.fwd3[0], basis.fwd3[1], basis.fwd3[2]);
+      for (let i = 0; i < TRAIL_LEN; i++) {
+        const pt = pts[i]!;
+        const f = i / (TRAIL_LEN - 1);
+        const prevPt = i > 0 ? pts[i - 1]! : pt;
+        const nextPt = i < TRAIL_LEN - 1 ? pts[i + 1]! : pt;
+        tangent.subVectors(nextPt, prevPt);
+        if (tangent.lengthSq() < 1e-6) {
+          const basis = aircraftBasisFromHeading(rs.heading, rs.pitch);
+          tangent.set(basis.fwd3[0], basis.fwd3[1], basis.fwd3[2]);
         } else {
-          vTan.normalize();
+          tangent.normalize();
         }
-        vView.set(camX - pt.x, camY - pt.y, camZ - pt.z);
-        if (vView.lengthSq() > 1e-6) vView.normalize();
-        vSide.crossVectors(vTan, vView);
-        if (vSide.lengthSq() < 0.02) {
-          // Camera nearly collinear with wake: fall back smoothly to previous frame or wing-right axis
-          if (hasPrevSide) {
-            vSide.copy(vPrevSide);
-          } else {
-            vSide.set(basis.right[0], basis.right[1], basis.right[2]);
-            if (vSide.lengthSq() < 1e-5) vSide.crossVectors(vTan, worldUp);
-          }
+        viewDir.subVectors(camVec, pt).normalize();
+        sideVec.crossVectors(tangent, viewDir);
+        if (sideVec.lengthSq() < 1e-5) {
+          sideVec.crossVectors(tangent, upVec);
         }
-        if (vSide.lengthSq() < 1e-5) {
-          vSide.set(1, 0, 0);
-        } else {
-          vSide.normalize();
-        }
-        // Parallel-transport sign continuity prevents any bowtie twist along curved wakes
-        if (hasPrevSide && vSide.dot(vPrevSide) < 0) {
-          vSide.negate();
-        }
-        vPrevSide.copy(vSide);
-        hasPrevSide = true;
+        sideVec.normalize();
 
-        // f = 0 at oldest dissipating tail, f = 1 right behind exhaust
-        const f = t / (TRAIL_LEN - 1);
-        // Taper profile: tight behind engines, billows gently mid-wake, feathers softly at tail
-        const widthProfile = 0.58 + Math.sin(f * Math.PI) * 1.15 + (1 - f) * 0.42;
-        const halfW = baseWidth * widthProfile;
+        const widthProfile = 0.32 + 0.68 * Math.pow(f, 0.62);
+        const halfW = baseHalfW * widthProfile;
+        const ageAlpha = Math.pow(f, 1.55) * (f > 0.94 ? ((1 - f) / 0.06) * 0.35 + 0.65 : 1);
+        const alpha = ageAlpha * rs.opacity * dayScale * 0.62 * altTrailFactor;
 
-        const alpha =
-          Math.pow(f, 1.35) *
-          (1 - Math.pow(f, 14) * 0.45) *
-          slot.opacity *
-          closeAlphaScale *
-          (0.68 + audioBoost);
+        const vL = aBase + i * 2;
+        const vR = vL + 1;
+        ribbonPositions[vL * 3] = pt.x - sideVec.x * halfW;
+        ribbonPositions[vL * 3 + 1] = pt.y - sideVec.y * halfW;
+        ribbonPositions[vL * 3 + 2] = pt.z - sideVec.z * halfW;
+        ribbonPositions[vR * 3] = pt.x + sideVec.x * halfW;
+        ribbonPositions[vR * 3 + 1] = pt.y + sideVec.y * halfW;
+        ribbonPositions[vR * 3 + 2] = pt.z + sideVec.z * halfW;
 
-        const voL = (vBase + t * 2) * 3;
-        const voR = voL + 3;
-        ribbonPositions[voL] = pt.x - vSide.x * halfW;
-        ribbonPositions[voL + 1] = pt.y - vSide.y * halfW;
-        ribbonPositions[voL + 2] = pt.z - vSide.z * halfW;
-        ribbonPositions[voR] = pt.x + vSide.x * halfW;
-        ribbonPositions[voR + 1] = pt.y + vSide.y * halfW;
-        ribbonPositions[voR + 2] = pt.z + vSide.z * halfW;
-
-        const coL = (vBase + t * 2) * 4;
-        const coR = coL + 4;
-        ribbonColors[coL] = colR;
-        ribbonColors[coL + 1] = colG;
-        ribbonColors[coL + 2] = colB;
-        ribbonColors[coL + 3] = alpha;
-        ribbonColors[coR] = colR;
-        ribbonColors[coR + 1] = colG;
-        ribbonColors[coR + 2] = colB;
-        ribbonColors[coR + 3] = alpha;
+        ribbonColors[vL * 4] = cr;
+        ribbonColors[vL * 4 + 1] = cg;
+        ribbonColors[vL * 4 + 2] = cb;
+        ribbonColors[vL * 4 + 3] = alpha;
+        ribbonColors[vR * 4] = cr;
+        ribbonColors[vR * 4 + 1] = cg;
+        ribbonColors[vR * 4 + 2] = cb;
+        ribbonColors[vR * 4 + 3] = alpha;
       }
+      activeRibbonCount++;
     }
 
-    trailGeo.setDrawRange(0, renderedSlots.length * ribbonQuadsPerAir * 6);
+    trailGeo.setDrawRange(0, activeRibbonCount * ribbonQuadsPerAir * 6);
     trailGeo.attributes.position!.needsUpdate = true;
     trailGeo.attributes.color!.needsUpdate = true;
   }
 
   function update(read: SlotReader, dt: number): void {
+    // Injectable wall clock: absorb hidden-tab resume gaps without rubber-banding tracks,
+    // while scene.ts keeps the shared scenery `dt` clamp for other plugins (aquarium etc.).
+    const wallMs =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+    let safeDt = Math.max(0, Math.min(0.2, Number.isFinite(dt) ? dt : 1 / 60));
+    if (lastWallMs > 0) {
+      const gapS = (wallMs - lastWallMs) / 1000;
+      if (gapS > 2) {
+        tracks.clear();
+        trailRings.clear();
+        safeDt = Math.min(0.05, safeDt);
+      } else if (gapS > 0) {
+        safeDt = Math.min(0.2, gapS);
+      }
+    }
+    lastWallMs = wallMs;
+    simClock += safeDt;
+
     const mode = read(SLOT_META, 0) >= 0.5 ? 1 : 0;
-    lastMode = mode;
+    const liveFlag = read(SLOT_META, 1) >= 0.5;
+    const simFlag = read(SLOT_META, 2) >= 0.5;
     const reducedMotion = read(SLOT_META, 3) >= 0.5;
-    const packClock = read(SLOT_META, 10) || performance.now() / 1000;
-    lastAudio = read(SLOT_META, 8) || 0;
-    const delay = reducedMotion ? DEFAULT_RENDER_DELAY_S * 0.6 : DEFAULT_RENDER_DELAY_S;
+    const specBins = Math.min(MAX_SPEC_BINS - 1, Math.round(read(SLOT_META, 5)));
     const wx = parseWeatherMeta(read);
-    weatherSky.update(wx, dt, reducedMotion, packClock);
-    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, wx.solarElevationDeg);
 
-    ridge.visible = mode === 1;
-    trails.visible = mode === 0;
-    dropLines.visible = mode === 0;
-    groundRings.visible = mode === 0;
+    lastMode = mode;
+    lastLiveFlag = liveFlag;
+    lastSimFlag = simFlag;
+    lastReceiverLat = wx.receiverLat;
+    lastReceiverLon = wx.receiverLon;
+    lastRangeKm = wx.rangeKm;
+    lastShowGround = wx.showGroundLabels;
+    lastShowAircraft = wx.showAircraftLabels;
+    lastFocusHash = wx.focusHash;
+    lastSourceMode = wx.sourceMode;
 
-    if (mode === 1) {
+    // Reset continuous tracks & contrails cleanly when receiver location moves to a new city
+    // or when rangeKm rescales world XZ (otherwise Hermite rubber-bands the rescale).
+    const recvKey = `${wx.receiverLat.toFixed(2)},${wx.receiverLon.toFixed(2)}`;
+    const rangeKey = Math.round(wx.rangeKm);
+    if ((lastRecvKey && lastRecvKey !== recvKey) || (lastOverlayRangeKey >= 0 && rangeKey !== lastOverlayRangeKey)) {
+      tracks.clear();
+      trailRings.clear();
+    }
+    lastRecvKey = recvKey;
+
+    weatherSky.update(wx, safeDt, reducedMotion, simClock);
+    lastSkyBright = weatherSky.skyBrightness();
+    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, wx.solarElevationDeg, weatherSky.horizonColor(), wx.rangeKm);
+    const surfaceRev = earthGround.surfaceRevision;
+    if (rangeKey !== lastOverlayRangeKey || surfaceRev !== lastOverlaySurfaceRev) {
+      // Rebuild rings/spokes only when rangeKm or elevation surface actually changes.
+      overlays.updateRange(wx.rangeKm, earthGround.sampleSurfaceYAt, surfaceRev);
+      lastOverlayRangeKey = rangeKey;
+      lastOverlaySurfaceRev = surfaceRev;
+    }
+    airspaceOverlay.syncPlaces(wx.receiverLat, wx.receiverLon, wx.rangeKm);
+
+    const isSpec = mode === 1;
+    ridgeMesh.visible = isSpec;
+    trails.visible = !isSpec;
+    dropLines.visible = !isSpec;
+    groundRings.visible = !isSpec;
+    stalkLines.visible = !isSpec && wx.showGroundLabels;
+    pinBases.visible = !isSpec && wx.showGroundLabels;
+    pinHalos.visible = !isSpec && wx.showGroundLabels;
+
+    if (isSpec) {
+      for (let i = 0; i < MAX_AIR; i++) {
+        pool.jets[i]!.visible = false;
+        pool.regionals[i]!.visible = false;
+      }
       activeAircraft = [];
       renderedSlots = [];
-      for (const g of [...pool.jets, ...pool.regionals]) g.visible = false;
-      groundRings.count = 0;
-      trailGeo.setDrawRange(0, 0);
-      dropGeo.setDrawRange(0, 0);
-      const n = Math.min(MAX_SPEC_BINS, Math.max(0, Math.floor(read(SPEC_SLOT, 0))));
-      const span = 1200;
-      const depth = -420;
+      const n = Math.max(4, specBins);
+      const span = 1280;
+      const depth = -180;
       for (let i = 0; i < n; i++) {
-        const p = read(SPEC_SLOT, i + 1);
-        const x0 = (i / Math.max(1, n - 1)) * span - span / 2;
-        const x1 = ((i + 1) / Math.max(1, n - 1)) * span - span / 2;
-        const yTop = p * 200 + 6;
-        const vi = i * 12;
+        const v = read(SPEC_SLOT, i + 1);
+        const x0 = -span / 2 + (i / n) * span;
+        const x1 = -span / 2 + ((i + 1) / n) * span;
+        const yTop = 8 + v * 340;
+        const vi = i * 18;
         ridgeVerts[vi] = x0;
         ridgeVerts[vi + 1] = 0;
         ridgeVerts[vi + 2] = depth;
-        ridgeVerts[vi + 3] = x0;
-        ridgeVerts[vi + 4] = yTop;
+        ridgeVerts[vi + 3] = x1;
+        ridgeVerts[vi + 4] = 0;
         ridgeVerts[vi + 5] = depth;
-        ridgeVerts[vi + 6] = x1;
-        ridgeVerts[vi + 7] = 0;
+        ridgeVerts[vi + 6] = x0;
+        ridgeVerts[vi + 7] = yTop;
         ridgeVerts[vi + 8] = depth;
-        ridgeVerts[vi + 9] = x1;
+        ridgeVerts[vi + 9] = x0;
         ridgeVerts[vi + 10] = yTop;
         ridgeVerts[vi + 11] = depth;
+        ridgeVerts[vi + 12] = x1;
+        ridgeVerts[vi + 13] = 0;
+        ridgeVerts[vi + 14] = depth;
+        ridgeVerts[vi + 15] = x1;
+        ridgeVerts[vi + 16] = yTop;
+        ridgeVerts[vi + 17] = depth;
       }
       ridgeGeo.setDrawRange(0, n * 6);
       ridgeGeo.attributes.position!.needsUpdate = true;
       return;
     }
 
+    const horizMetres = Math.max(25_000, Math.min(180_000, wx.rangeKm * 1000));
     const seenHashes = new Set<number>();
     type Row = {
       hash: number;
       x: number;
-      y: number;
+      altHeightWorld: number;
       z: number;
       heading: number;
-      vert: number;
+      gsKt: number;
+      altFt: number;
+      vertFpm: number;
       lifecycle: number;
       rssi: number;
       livery: number;
@@ -452,24 +562,36 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         const slot = AIR_SLOT0 + s;
         const base = j * AIR_FLOATS;
         const x = read(slot, base) * WORLD_SPAN;
-        const y = read(slot, base + 1) * WORLD_SPAN + RS_ALT_BASE_Y;
+        const rawAltSlot = read(slot, base + 1);
         const z = read(slot, base + 2) * WORLD_SPAN;
         const rssi = read(slot, base + 3);
         if (Math.abs(x) + Math.abs(z) < 2 && rssi < 0.02) continue;
 
         const hash = read(slot, base + 8);
-        const trackKey = Math.round(hash * 1e6);
+        const trackKey = trackKeyFromHash01(hash);
         seenHashes.add(trackKey);
+
+        const liveAc = liveByHash.get(trackKey);
         const headingDeg = read(slot, base + 4) * 360;
-        const vertFpm = (read(slot, base + 7) - 0.5) * 6000;
+        const vertFpm = liveAc ? liveAc.vertRateFpm : vertRateFromNorm(read(slot, base + 7));
         const lifecycle = read(slot, base + 9);
+        const gsSlot = read(slot, base + 14);
+        const altFtSlot = read(slot, base + 15);
+        // Prefer live feed / packed gs; default 0 so Hermite uses chord inference instead of a fake 280 kt cruise.
+        const gsKt = liveAc ? liveAc.gsKt : gsSlot > 0 ? gsSlot * 600 : 0;
+        const altFt = liveAc ? liveAc.altFt : altFtSlot > 0 ? altFtSlot * 50_000 : rawAltSlot * 25_000;
+        // True calibrated height above the local curved terrain surface!
+        const altHeightWorld = altFtSlot > 0 || liveAc ? altFtToWorldHeight(altFt) : Math.max(12, rawAltSlot * WORLD_SPAN);
+
         rows.push({
           hash: trackKey,
           x,
-          y,
+          altHeightWorld,
           z,
           heading: headingDeg,
-          vert: vertFpm,
+          gsKt,
+          altFt,
+          vertFpm,
           lifecycle,
           rssi,
           livery: read(slot, base + 5),
@@ -479,28 +601,43 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
           cb: read(slot, base + 12),
         });
 
-        let ring = motionRings.get(trackKey);
-        if (!ring) {
-          ring = [];
-          motionRings.set(trackKey, ring);
-        }
-        const last = ring[ring.length - 1];
-        if (!last || Math.hypot(last.x - x, last.y - y, last.z - z) > 0.5 || packClock - last.t > 1.5) {
-          pushSample(ring, {
-            t: packClock,
-            x,
-            y,
-            z,
-            heading: headingDeg,
-            vertRate: vertFpm,
-            lifecycle,
-          });
+        let tr = tracks.get(trackKey);
+        if (!tr) {
+          tr = createContinuousTrack(
+            {
+              t: simClock,
+              x,
+              y: altHeightWorld,
+              z,
+              heading: headingDeg,
+              gsKt,
+              vertRateFpm: vertFpm,
+              lifecycle,
+            },
+            horizMetres,
+          );
+          tracks.set(trackKey, tr);
+        } else {
+          ingestContinuousSample(
+            tr,
+            {
+              t: simClock,
+              x,
+              y: altHeightWorld,
+              z,
+              heading: headingDeg,
+              gsKt,
+              vertRateFpm: vertFpm,
+              lifecycle,
+            },
+            horizMetres,
+          );
         }
       }
     }
 
-    for (const key of motionRings.keys()) {
-      if (!seenHashes.has(key)) motionRings.delete(key);
+    for (const key of tracks.keys()) {
+      if (!seenHashes.has(key)) tracks.delete(key);
     }
     for (const key of trailRings.keys()) {
       if (!seenHashes.has(key)) trailRings.delete(key);
@@ -514,11 +651,20 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
 
     for (const row of rows) {
       if (count >= MAX_AIR) break;
-      const pose = sampleDelayedPose(motionRings.get(row.hash) ?? [], packClock, delay, reducedMotion);
-      if (!pose) continue;
+      const trState = tracks.get(row.hash);
+      if (!trState) continue;
 
+      // Advance steady-rate continuous dead-reckoning pose every animation frame!
+      const pose = stepContinuousTrack(trState, simClock, safeDt, reducedMotion);
+
+      // Requirement 5: seat aircraft strictly at `curvedGroundSurfaceY(x, z) + calibratedAltHeight`
+      const surfaceY = earthGround.sampleSurfaceYAt(pose.x, pose.z);
+      const worldY = surfaceY + Math.max(8, pose.y);
+
+      const rangeFade = horizRangeOpacity(pose.x, pose.z, WORLD_SPAN);
+      const targetOp = row.lifecycle * rangeFade;
       const prevOp = displayOpacity[count] ?? 0;
-      const nextOp = prevOp > 0.001 ? dampEase(prevOp, row.lifecycle, dt, 0.45) : row.lifecycle;
+      const nextOp = prevOp > 0.001 ? dampEase(prevOp, targetOp, safeDt, 0.45) : targetOp;
       displayOpacity[count] = nextOp;
 
       const mesh = syncAircraftVisual(pool, count, row.livery, row.airframe);
@@ -532,7 +678,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         "YZX",
       );
       quat.setFromEuler(euler);
-      pos.set(pose.x, pose.y, pose.z);
+      pos.set(pose.x, worldY, pose.z);
       mesh.matrixAutoUpdate = true;
       mesh.position.copy(pos);
       mesh.quaternion.copy(quat);
@@ -541,7 +687,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         mesh,
         nextOp,
         wx.solarElevationDeg,
-        packClock,
+        simClock,
         (row.hash % 997) / 997,
         reducedMotion,
       );
@@ -552,20 +698,22 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         displayScale[count] && displayScale[count]! > 1
           ? displayScale[count]!
           : distanceAwareAircraftScale(
-              Math.hypot(pose.x - lastCamPos[0], pose.y - lastCamPos[1], pose.z - lastCamPos[2]),
+              Math.hypot(pose.x - lastCamPos[0], worldY - lastCamPos[1], pose.z - lastCamPos[2]),
               row.rssi,
               row.airframe,
             );
-      const tailBack = estScale * (0.4 + nextOp * 0.6) * 2.15;
+      // Camera-independent world-space trail anchor so zooming between Overview and Follow
+      // never shifts or kinks the recorded 3D contrail spine.
+      const tailBack = 9.0;
       const exX = pose.x - basis.fwd3[0] * tailBack;
-      const exY = pose.y - basis.fwd3[1] * tailBack;
+      const exY = worldY - basis.fwd3[1] * tailBack;
       const exZ = pose.z - basis.fwd3[2] * tailBack;
 
       let tr = trailRings.get(row.hash);
       if (!tr) {
         const pts: THREE.Vector3[] = [];
         for (let i = 0; i < TRAIL_LEN; i++) {
-          const back = (TRAIL_LEN - 1 - i) * 4.0;
+          const back = (TRAIL_LEN - 1 - i) * 3.5;
           pts.push(
             new THREE.Vector3(
               exX - basis.fwd3[0] * back,
@@ -574,38 +722,44 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
             ),
           );
         }
-        tr = { points: pts, lastCommitT: packClock };
+        tr = { points: pts, lastCommitT: simClock };
         trailRings.set(row.hash, tr);
       } else {
+        tr.points[TRAIL_LEN - 1]!.set(exX, exY, exZ);
         const anchor = tr.points[TRAIL_LEN - 2]!;
         const moved = Math.hypot(exX - anchor.x, exY - anchor.y, exZ - anchor.z);
-        if (moved >= TRAIL_MIN_STEP_DIST || packClock - tr.lastCommitT >= TRAIL_MAX_STEP_S) {
+        if (moved >= TRAIL_MIN_STEP_DIST || simClock - tr.lastCommitT >= TRAIL_MAX_STEP_S) {
           const recycled = tr.points.shift()!;
           recycled.set(exX, exY, exZ);
           tr.points.push(recycled);
-          tr.lastCommitT = packClock;
+          tr.lastCommitT = simClock;
         }
       }
 
-      const groundY = earthGround.sampleElevationAt(pose.x, pose.z) + 2.0;
+      // Vertical altitude drop-line strictly from aircraft down to curved Earth surface beneath it
+      const groundAnchorY = surfaceY + 1.0;
       dropVerts[dropI++] = pose.x;
-      dropVerts[dropI++] = Math.max(groundY + 2, pose.y - 5);
+      dropVerts[dropI++] = Math.max(groundAnchorY + 2, worldY - 5);
       dropVerts[dropI++] = pose.z;
       dropVerts[dropI++] = pose.x;
-      dropVerts[dropI++] = groundY;
+      dropVerts[dropI++] = groundAnchorY;
       dropVerts[dropI++] = pose.z;
 
-      const pulse = 0.88 + 0.12 * Math.sin(packClock * 2.2 + row.hash * 0.001);
-      pos.set(pose.x, groundY + 0.4, pose.z);
+      // Ground footprint ring seated flush on the curved Earth surface and tilted to local Earth normal
+      const pulse = 0.88 + 0.12 * Math.sin(simClock * 2.2 + row.hash * 0.001);
+      const [nx, ny, nz] = earthCurvatureNormal(pose.x, pose.z);
+      surfNorm.set(nx, ny, nz);
+      surfQuat.setFromUnitVectors(upVec, surfNorm);
+      pos.set(pose.x, groundAnchorY + 0.5, pose.z);
       const ringS = 1.05 + row.rssi * 0.55 * pulse;
       scale.set(ringS, 1, ringS);
-      m.compose(pos, idQuat, scale);
+      m.compose(pos, surfQuat, scale);
       groundRings.setMatrixAt(count, m);
 
       nextTracked.push({
         hash: row.hash,
         x: pose.x,
-        y: pose.y,
+        y: worldY,
         z: pose.z,
         heading: pose.heading,
         pitch: pose.pitch,
@@ -619,13 +773,17 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         hash: row.hash,
         mesh,
         x: pose.x,
-        y: pose.y,
+        y: worldY,
         z: pose.z,
         heading: pose.heading,
         pitch: pose.pitch,
         roll: pose.roll,
         rssi: row.rssi,
+        liverySlot: row.livery,
         airframe: row.airframe,
+        gsKt: row.gsKt,
+        altFt: row.altFt,
+        vertRateFpm: row.vertFpm,
         opacity: nextOp,
         cr: row.cr,
         cg: row.cg,
@@ -639,7 +797,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     for (let i = count; i < MAX_AIR; i++) {
       pool.jets[i]!.visible = false;
       pool.regionals[i]!.visible = false;
-      displayOpacity[i] = dampEase(displayOpacity[i] ?? 0, 0, dt, 0.35);
+      displayOpacity[i] = dampEase(displayOpacity[i] ?? 0, 0, safeDt, 0.35);
       displayScale[i] = 0;
     }
 
@@ -651,8 +809,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     dropGeo.setDrawRange(0, count * 2);
     dropGeo.attributes.position!.needsUpdate = true;
 
-    // Refresh scale + contrail ribbons immediately (refined again with exact frame camera in cameraPose)
-    applyCameraDependentVisuals(lastCamPos, dt);
+    lastMotionTelemetry = summarizeMotionTelemetry(tracks.values());
+    root.userData.motionTelemetry = lastMotionTelemetry;
+
+    applyCameraDependentVisuals(lastCamPos, safeDt);
   }
 
   function cameraPose(ctx: SceneryCameraContext): SceneryCameraPoseResult {
@@ -660,6 +820,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     const reducedMotion = ctx.read(SLOT_META, 3) >= 0.5;
     const yaw = ctx.read(SLOT_META, 6);
     const cameraMode = decodeCameraMode(ctx.read(SLOT_META, RS_META_CAMERA_MODE));
+    const focusHash = lastFocusHash > 0 ? trackKeyFromHash01(lastFocusHash) : null;
 
     const out = director.step({
       dt: ctx.dt,
@@ -675,14 +836,18 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       liveCameraPosition: ctx.currentPosition,
       liveCameraTarget: ctx.currentTarget,
       liveCameraFov: ctx.currentFov,
+      focusHash,
+      groundSurfaceY: earthGround.sampleSurfaceYAt,
     });
 
+    lastFollowWeight = out.followWeight;
+    lastDirectorPhase = out.phase;
+    lastFollowedHash = out.followedHash;
     const camPos = out.userYielded ? ctx.currentPosition : out.position;
     applyCameraDependentVisuals(camPos, 0);
 
-    // Keep altitude drop-lines refined and unobtrusive during close-up follow shots
     const isClose = out.phase === "follow" || out.phase === "to-follow";
-    dropMat.opacity = dampEase(dropMat.opacity, isClose ? 0.14 : 0.28, Math.max(0.016, ctx.dt), 0.6);
+    dropMat.opacity = dampEase(dropMat.opacity, isClose ? 0.16 : 0.34, Math.max(0.016, ctx.dt), 0.6);
 
     root.userData.cameraState = {
       phase: out.phase,
@@ -697,15 +862,140 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       position: out.position,
       target: out.target,
       near: out.near,
+      far: out.far ?? 32_000,
       fov: out.fov,
     };
   }
 
+  function updateOverlay(camera: THREE.Camera, container: HTMLElement): void {
+    const horizMetres = Math.max(25_000, Math.min(180_000, lastRangeKm * 1000));
+    const origin = { lat: lastReceiverLat, lon: lastReceiverLon };
+    const acInputs: AircraftLabelInput[] = [];
+    let followedCallsign: string | undefined;
+
+    for (const rs of renderedSlots) {
+      const liveAc = liveByHash.get(rs.hash);
+      const spec = getLiverySpec(liveryIdFromSlot(rs.liverySlot));
+      const xM = (rs.x / WORLD_SPAN) * horizMetres;
+      const zM = (rs.z / WORLD_SPAN) * horizMetres;
+      // Prefer true ADS-B lat/lon; inverse-project only when the live feed has no fix
+      // (range-compressed world coords would otherwise skew labels near the radar rim).
+      const ll =
+        liveAc && Number.isFinite(liveAc.lat) && Number.isFinite(liveAc.lon)
+          ? { lat: liveAc.lat, lon: liveAc.lon }
+          : localToLatLon(xM, zM, origin);
+      const callsign = liveAc?.callsign || `${spec.airlineName.split(" ")[0]!.toUpperCase().slice(0, 3)}${(rs.hash % 899) + 100}`;
+      const isFollowed = lastFollowedHash !== null && rs.hash === lastFollowedHash;
+      if (isFollowed) followedCallsign = callsign;
+      acInputs.push({
+        hash: rs.hash,
+        callsign,
+        airlineName: spec.airlineName,
+        aircraftType: liveAc?.aircraftType || spec.defaultType,
+        hudAccent: spec.hudAccent,
+        x: rs.x,
+        y: rs.y,
+        z: rs.z,
+        altFt: rs.altFt,
+        gsKt: rs.gsKt,
+        heading: rs.heading,
+        vertRateFpm: rs.vertRateFpm,
+        lat: ll.lat,
+        lon: ll.lon,
+        squawk: liveAc?.squawk,
+        isFollowed,
+        opacity: rs.opacity,
+      });
+    }
+
+    const src: "local" | "virtual" | "sim" =
+      liveFeed?.source ?? (lastSourceMode === 2 ? "virtual" : lastSourceMode === 1 ? "local" : "sim");
+    const locName = liveFeed?.locationName || "Sydney, Australia";
+
+    const visiblePlaceIndices = airspaceOverlay.render({
+      container,
+      camera,
+      aircraft: acInputs,
+      showAircraftLabels: lastShowAircraft,
+      showGroundLabels: lastShowGround,
+      isFollowShot: lastDirectorPhase === "follow" || lastDirectorPhase === "to-follow",
+      surfaceYAt: earthGround.sampleSurfaceYAt,
+      hud: {
+        source: src,
+        live: liveFeed ? liveFeed.live : lastLiveFlag,
+        simulated: liveFeed ? liveFeed.simulated : lastSimFlag,
+        locationName: locName,
+        lat: lastReceiverLat,
+        lon: lastReceiverLon,
+        aircraftCount: renderedSlots.length,
+        cameraPhase: lastDirectorPhase,
+        followedCallsign,
+        mode: lastMode === 1 ? "spectrum" : "adsb",
+        rangeKm: lastRangeKm,
+        bufferDelayMs: lastMotionTelemetry.avgDelayMs,
+        bufferJitterMs: lastMotionTelemetry.avgJitterMs,
+        interpolatingCount: lastMotionTelemetry.interpolatingCount,
+      },
+    });
+
+    // Update 3D vertical stalks + glowing terrain base pins strictly for visible decluttered places!
+    const allPlaces = airspaceOverlay.getPlaces();
+    let si = 0;
+    let pinCount = 0;
+    if (lastMode === 0 && lastShowGround && visiblePlaceIndices.length > 0) {
+      for (const idx of visiblePlaceIndices) {
+        if (pinCount >= MAX_STALKS) break;
+        const p = allPlaces[idx];
+        if (!p) continue;
+        const gy = earthGround.sampleSurfaceYAt(p.worldX, p.worldZ);
+        const topY = gy + p.stalkHeight;
+        stalkVerts[si++] = p.worldX;
+        stalkVerts[si++] = gy + 0.6;
+        stalkVerts[si++] = p.worldZ;
+        stalkVerts[si++] = p.worldX;
+        stalkVerts[si++] = topY;
+        stalkVerts[si++] = p.worldZ;
+
+        const [nx, ny, nz] = earthCurvatureNormal(p.worldX, p.worldZ);
+        surfNorm.set(nx, ny, nz);
+        surfQuat.setFromUnitVectors(upVec, surfNorm);
+
+        pos.set(p.worldX, gy + 1.1, p.worldZ);
+        scale.setScalar(p.kind === "airport" || p.kind === "city" ? 1.15 : 0.85);
+        m.compose(pos, surfQuat, scale);
+        pinBases.setMatrixAt(pinCount, m);
+
+        pos.set(p.worldX, gy + 0.8, p.worldZ);
+        scale.setScalar(p.kind === "airport" ? 1.35 : 1.0);
+        m.compose(pos, surfQuat, scale);
+        pinHalos.setMatrixAt(pinCount, m);
+        pinCount++;
+      }
+    }
+    stalkGeo.setDrawRange(0, pinCount * 2);
+    stalkGeo.attributes.position!.needsUpdate = true;
+    pinBases.count = pinCount;
+    pinBases.instanceMatrix.needsUpdate = true;
+    pinHalos.count = pinCount;
+    pinHalos.instanceMatrix.needsUpdate = true;
+  }
+
+  function resetCamera(): void {
+    director.reset();
+  }
+
   function dispose(): void {
+    airspaceOverlay.dispose();
     pool.dispose();
     weatherSky.dispose();
     earthGround.dispose();
     overlays.dispose();
+    stalkGeo.dispose();
+    stalkMat.dispose();
+    pinGeo.dispose();
+    pinMat.dispose();
+    pinHaloGeo.dispose();
+    pinHaloMat.dispose();
     ridgeGeo.dispose();
     ridgeMat.dispose();
     trailGeo.dispose();
@@ -719,6 +1009,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
 
   root.userData.onSlots = update;
   root.userData.cameraPose = cameraPose;
+  root.userData.updateOverlay = updateOverlay;
+  root.userData.setLiveFeed = setLiveFeed;
+  root.userData.resetCamera = resetCamera;
   root.userData.dispose = dispose;
 
   return { root, update, dispose };
@@ -729,6 +1022,7 @@ export function rtlSdrStagePose(read: SlotReader, viewAspect?: number): {
   position: [number, number, number];
   target: [number, number, number];
   near: number;
+  far?: number;
   fov?: number;
 } {
   const aspect =
@@ -740,6 +1034,7 @@ export function rtlSdrStagePose(read: SlotReader, viewAspect?: number): {
     position: pose.position,
     target: pose.target,
     near: pose.near,
+    far: 32_000,
     fov: pose.fov,
   };
 }

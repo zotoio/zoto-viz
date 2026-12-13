@@ -445,3 +445,210 @@ class McpHttpTests(AioHTTPTestCase):
         assert empty.status == 200
         scalar = await self.client.post("/mcp", json="nope")
         assert scalar.status == 400
+
+
+def test_mcp_airspace_controls_and_virtual_location(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from service import rtlsdr_earth, rtlsdr_location
+
+    monkeypatch.setattr(paths, "config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr(rtlsdr_earth, "_cache_root", lambda: tmp_path / "earth-cache")
+    monkeypatch.setattr(rtlsdr_location, "poll_virtual_adsb", lambda *a, **kw: ([], ""))
+    rtlsdr_location.invalidate_virtual_adsb_cache()
+
+    # Search places via MCP
+    search = json.loads(
+        plugin_mcp.call_tool("search_airspace_places", {"query": "London Heathrow"})["content"][0]["text"]
+    )
+    assert search["ok"] is True
+    assert search["results"]
+    assert "Heathrow" in search["results"][0]["name"]
+
+    # Switch to virtual ADS-B location via query + activate
+    moved = json.loads(
+        plugin_mcp.call_tool(
+            "set_airspace_location",
+            {"source": "virtual", "query": "Tokyo Haneda", "rangeNm": 60, "activate": True},
+        )["content"][0]["text"]
+    )
+    assert moved["ok"] is True
+    assert moved["location"]["source"] == "virtual"
+    assert "Haneda" in moved["location"]["name"]
+    assert moved["live"]["patch"]["mode"] == "plugin:rtl-sdr-airspace"
+
+    # Toggle airspace knobs live via MCP
+    ctrl = json.loads(
+        plugin_mcp.call_tool(
+            "set_airspace_controls",
+            {
+                "cameraMode": "follow",
+                "focusAircraft": "QFA547",
+                "showGroundLabels": False,
+                "showAircraftLabels": True,
+                "weatherOverride": "sunset",
+                "rangeKm": 80,
+                "dream": False,
+                "feed": False,
+            },
+        )["content"][0]["text"]
+    )
+    assert ctrl["ok"] is True
+    assert ctrl["controls"]["cameraMode"] == "follow"
+    assert ctrl["controls"]["focusAircraft"] == "QFA547"
+    assert ctrl["controls"]["showGroundLabels"] == "0"
+    assert ctrl["controls"]["showAircraftLabels"] == "1"
+    assert ctrl["controls"]["weatherOverride"] == "sunset"
+    assert ctrl["controls"]["rangeKm"] == "80"
+    assert ctrl["applied"]["dream"] is False
+    assert ctrl["applied"]["feed"]["on"] is False
+
+    # Read back merged live airspace state
+    state = json.loads(plugin_mcp.call_tool("get_airspace_state", {})["content"][0]["text"])
+    assert state["ok"] is True
+    assert state["location"]["source"] == "virtual"
+    # Visual rangeKm must keep the virtual ADS-B fetch radius (rangeNm) in lockstep.
+    assert abs(float(state["location"]["rangeNm"]) - 80 / 1.852) < 0.2
+    assert state["controls"]["focusAircraft"] == "QFA547"
+    assert state["controls"]["showGroundLabels"] == "0"
+    assert state["groundPlacesCount"] >= 1
+
+    # Switch back to local RTL-SDR
+    back = json.loads(
+        plugin_mcp.call_tool("set_airspace_location", {"source": "local"})["content"][0]["text"]
+    )
+    assert back["ok"] is True
+    assert back["location"]["source"] == "local"
+
+
+def test_mcp_universal_core_and_plugin_view_control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_scan = {
+        "plugins": [
+            {
+                "id": "topology",
+                "name": "Topology",
+                "version": 1,
+                "visualisation": {"engine": "graph", "base": "topology"},
+                "config": [{"key": "spread", "type": "number", "default": "1"}],
+            },
+            {
+                "id": "rtl-sdr-airspace",
+                "name": "RTL-SDR Airspace",
+                "version": 1,
+                "needsReview": True,
+                "config": [
+                    {"key": "cameraMode", "type": "select", "default": "auto"},
+                    {"key": "showGroundLabels", "type": "checkbox", "default": "1"},
+                ],
+            },
+        ],
+        "errors": [],
+        "blocked": [],
+    }
+    monkeypatch.setattr(plugin_mcp.plugins, "scan", lambda: fake_scan)
+    monkeypatch.setattr(plugin_mcp.profiles, "current_settings", lambda: {"mode": "plugin:topology", "dream": True})
+
+    # List all views (core + plugin)
+    listed = json.loads(plugin_mcp.call_tool("list_views", {})["content"][0]["text"])
+    assert listed["ok"] is True
+    by_id = {v["id"]: v for v in listed["views"]}
+    assert by_id["topology"]["kind"] == "core"
+    assert by_id["topology"]["active"] is True
+    assert by_id["rtl-sdr-airspace"]["kind"] == "plugin"
+
+    # Filter by kind
+    core_only = json.loads(plugin_mcp.call_tool("list_views", {"kind": "core"})["content"][0]["text"])
+    assert [v["id"] for v in core_only["views"]] == ["topology"]
+
+    # Update settings on a plugin view + activate + assign mosaic pane
+    upd = json.loads(
+        plugin_mcp.call_tool(
+            "set_view_settings",
+            {
+                "id": "plugin:rtl-sdr-airspace",
+                "values": {"showGroundLabels": False, "cameraMode": "overview"},
+                "activate": True,
+                "pane": 1,
+                "theme": "ocean",
+            },
+        )["content"][0]["text"]
+    )
+    assert upd["ok"] is True
+    assert upd["values"]["showGroundLabels"] == "0"
+    assert upd["applied"]["mode"] == "plugin:rtl-sdr-airspace"
+    assert upd["applied"]["theme"] == "ocean"
+    assert upd["applied"]["viewAction"]["action"] == "set_mosaic_pane"
+    assert upd["applied"]["viewAction"]["pane"] == 1
+
+    # get_view_settings reflects live-patched values
+    got = json.loads(plugin_mcp.call_tool("get_view_settings", {"id": "rtl-sdr-airspace"})["content"][0]["text"])
+    assert got["ok"] is True
+    assert got["view"]["liveValues"]["showGroundLabels"] == "0"
+    assert got["view"]["effectiveValues"]["cameraMode"] == "overview"
+    assert got["global"]["theme"] == "ocean"
+
+    # trigger_view_action supports reset_camera, focus_aircraft, select_device, toggle_dream, roll_dice
+    cam = json.loads(plugin_mcp.call_tool("trigger_view_action", {"action": "reset_camera"})["content"][0]["text"])
+    assert cam["ok"] is True
+    assert cam["applied"]["viewAction"]["action"] == "reset_camera"
+
+    foc = json.loads(
+        plugin_mcp.call_tool("trigger_view_action", {"action": "focus_aircraft", "target": "VOZ876"})["content"][0]["text"]
+    )
+    assert foc["ok"] is True
+    assert foc["applied"]["plugins"]["rtl-sdr-airspace"]["focusAircraft"] == "VOZ876"
+    assert foc["applied"]["plugins"]["rtl-sdr-airspace"]["cameraMode"] == "follow"
+
+    sel = json.loads(
+        plugin_mcp.call_tool("trigger_view_action", {"action": "select_device", "target": "192.168.1.10"})["content"][0]["text"]
+    )
+    assert sel["ok"] is True
+    assert sel["applied"]["viewAction"] == {"action": "select_device", "target": "192.168.1.10"}
+
+    drm = json.loads(
+        plugin_mcp.call_tool("trigger_view_action", {"action": "toggle_dream", "enabled": False})["content"][0]["text"]
+    )
+    assert drm["ok"] is True
+    assert drm["applied"]["dream"] is False
+
+
+def test_set_airspace_controls_translates_feed_harmony_and_validates_camera_mode(tmp_path, monkeypatch):
+    from service import rtlsdr_feed
+
+    written_feeds: list[str] = []
+    monkeypatch.setattr(rtlsdr_feed, "write_feed_mode", lambda m: written_feeds.append(m) or m)
+
+    # mode="spectrum" translates to plugin knob feed="spectrum_fm" and persists collector mode
+    res = json.loads(
+        plugin_mcp.call_tool(
+            "set_airspace_controls",
+            {"mode": "spectrum", "harmony": "V", "cameraMode": "overview"},
+        )["content"][0]["text"]
+    )
+    assert res["ok"] is True
+    assert res["controls"]["feed"] == "spectrum_fm"
+    assert "mode" not in res["controls"]
+    assert res["controls"]["harmony"] == "V"
+    assert res["controls"]["cameraMode"] == "overview"
+    assert written_feeds == ["spectrum_fm"]
+
+    # Explicit rfFeed="spectrum_ism" and friendly harmony alias translate cleanly
+    res2 = json.loads(
+        plugin_mcp.call_tool(
+            "set_airspace_controls",
+            {"rfFeed": "spectrum_ism", "harmony": "triadic"},
+        )["content"][0]["text"]
+    )
+    assert res2["ok"] is True
+    assert res2["controls"]["feed"] == "spectrum_ism"
+    assert res2["controls"]["harmony"] == "T"
+    assert written_feeds == ["spectrum_fm", "spectrum_ism"]
+
+    # Unsupported cameraMode="user" returns an explicit error instead of silently succeeding
+    err = plugin_mcp.call_tool("set_airspace_controls", {"cameraMode": "user"})
+    assert err["isError"] is True
+
+    # Tight validation: NaN/out-of-range rangeKm, bad weatherOverride, overlong focusAircraft, non-bool flags
+    assert plugin_mcp.call_tool("set_airspace_controls", {"rangeKm": float("nan")})["isError"] is True
+    assert plugin_mcp.call_tool("set_airspace_controls", {"rangeKm": 10})["isError"] is True
+    assert plugin_mcp.call_tool("set_airspace_controls", {"weatherOverride": "foggy"})["isError"] is True
+    assert plugin_mcp.call_tool("set_airspace_controls", {"focusAircraft": "X" * 20})["isError"] is True
+    assert plugin_mcp.call_tool("set_airspace_controls", {"showGroundLabels": "yes"})["isError"] is True

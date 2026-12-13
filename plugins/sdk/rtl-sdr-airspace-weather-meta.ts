@@ -11,8 +11,132 @@ export const RS_META_WEATHER_CODE = 17;
 export const RS_META_RECV_LAT = 18;
 export const RS_META_RECV_LON = 19;
 export const RS_META_STORM_PHASE = 20;
+/** 0 = default(on), 1 = on, 2 = off — keeps legacy zero-filled slots default-on. */
+export const RS_META_SHOW_GROUND_LABELS = 22;
+/** 0 = default(on), 1 = on, 2 = off — keeps legacy zero-filled slots default-on. */
+export const RS_META_SHOW_AIRCRAFT_LABELS = 23;
+/** Radar range radius in km (0 = default 50 km). */
+export const RS_META_RANGE_KM = 24;
+/** Track hash (0..1) of an explicitly focused aircraft (0 = none). */
+export const RS_META_FOCUS_HASH = 25;
+/** Weather override mode: 0 = live, 1 = clear-day, 2 = sunset, 3 = overcast, 4 = storm, 5 = night. */
+export const RS_META_WEATHER_OVERRIDE = 26;
+/** Active feed source: 0 = sim, 1 = local-rtlsdr, 2 = virtual-adsb. */
+export const RS_META_SOURCE_MODE = 27;
+
+export type WeatherOverrideMode = "live" | "clear-day" | "sunset" | "overcast" | "storm" | "night";
 
 export const DEFAULT_RECV = { lat: -33.874, lon: 151.206 };
+
+export function encodeToggleFlag(on: boolean): number {
+  return on ? 1 : 2;
+}
+
+export function decodeToggleFlag(slotVal: number, defaultOn = true): boolean {
+  const r = Math.round(Number.isFinite(slotVal) ? slotVal : 0);
+  if (r === 1) return true;
+  if (r === 2) return false;
+  return defaultOn;
+}
+
+export function encodeWeatherOverride(mode: string | undefined): number {
+  switch ((mode || "live").toLowerCase()) {
+    case "clear-day":
+      return 1;
+    case "sunset":
+      return 2;
+    case "overcast":
+      return 3;
+    case "storm":
+      return 4;
+    case "night":
+      return 5;
+    default:
+      return 0;
+  }
+}
+
+export function decodeWeatherOverride(v: number): WeatherOverrideMode {
+  switch (Math.round(Number.isFinite(v) ? v : 0)) {
+    case 1:
+      return "clear-day";
+    case 2:
+      return "sunset";
+    case 3:
+      return "overcast";
+    case 4:
+      return "storm";
+    case 5:
+      return "night";
+    default:
+      return "live";
+  }
+}
+
+export function applyWeatherOverride(
+  base: VizRtlSdrWeather,
+  mode: WeatherOverrideMode,
+): VizRtlSdrWeather {
+  if (mode === "live") return base;
+  if (mode === "clear-day") {
+    return {
+      weatherCode: 0,
+      cloudCover: 14,
+      isDay: true,
+      precipMm: 0,
+      visibilityM: 25_000,
+      windSpeedKmh: 12,
+      solarElevationDeg: 44,
+      description: "Clear sky (override)",
+    };
+  }
+  if (mode === "sunset") {
+    return {
+      weatherCode: 2,
+      cloudCover: 36,
+      isDay: true,
+      precipMm: 0,
+      visibilityM: 20_000,
+      windSpeedKmh: 16,
+      solarElevationDeg: 4.5,
+      description: "Golden sunset (override)",
+    };
+  }
+  if (mode === "overcast") {
+    return {
+      weatherCode: 3,
+      cloudCover: 88,
+      isDay: true,
+      precipMm: 0.2,
+      visibilityM: 12_000,
+      windSpeedKmh: 24,
+      solarElevationDeg: 28,
+      description: "Overcast (override)",
+    };
+  }
+  if (mode === "storm") {
+    return {
+      weatherCode: 95,
+      cloudCover: 98,
+      isDay: true,
+      precipMm: 6.5,
+      visibilityM: 6_500,
+      windSpeedKmh: 52,
+      solarElevationDeg: 18,
+      description: "Thunderstorm (override)",
+    };
+  }
+  return {
+    weatherCode: 1,
+    cloudCover: 18,
+    isDay: false,
+    precipMm: 0,
+    visibilityM: 22_000,
+    windSpeedKmh: 10,
+    solarElevationDeg: -28,
+    description: "Clear night (override)",
+  };
+}
 
 export function solarElevationFallback(lat: number, lon: number, nowSec?: number): number {
   const ts = nowSec ?? Date.now() / 1000;
@@ -59,7 +183,17 @@ export function packWeatherMeta(meta: number[], weather: VizRtlSdrWeather, recei
   meta[RS_META_STORM_PHASE] = 0;
 }
 
-export type ParsedWeatherMeta = VizRtlSdrWeather & { receiverLat: number; receiverLon: number; stormPhase: number };
+export type ParsedWeatherMeta = VizRtlSdrWeather & {
+  receiverLat: number;
+  receiverLon: number;
+  stormPhase: number;
+  showGroundLabels: boolean;
+  showAircraftLabels: boolean;
+  rangeKm: number;
+  focusHash: number;
+  weatherOverride: WeatherOverrideMode;
+  sourceMode: number;
+};
 
 export function parseWeatherMeta(read: (slot: number, index: number) => number): ParsedWeatherMeta {
   const latSlot = read(0, RS_META_RECV_LAT);
@@ -67,7 +201,8 @@ export function parseWeatherMeta(read: (slot: number, index: number) => number):
   const receiverLat = latSlot > 0 ? latSlot * 180 - 90 : DEFAULT_RECV.lat;
   const receiverLon = lonSlot > 0 ? lonSlot * 360 - 180 : DEFAULT_RECV.lon;
   const solarElevationDeg = read(0, RS_META_SOLAR_EL) * 180 - 90;
-  return {
+  const weatherOverride = decodeWeatherOverride(read(0, RS_META_WEATHER_OVERRIDE));
+  const rawWeather: VizRtlSdrWeather = {
     weatherCode: Math.round(read(0, RS_META_WEATHER_CODE) * 100),
     cloudCover: read(0, RS_META_CLOUD) * 100,
     isDay: read(0, RS_META_IS_DAY) >= 0.5,
@@ -76,9 +211,21 @@ export function parseWeatherMeta(read: (slot: number, index: number) => number):
     windSpeedKmh: read(0, RS_META_WIND) * 80,
     solarElevationDeg,
     description: "",
+  };
+  const effective = applyWeatherOverride(rawWeather, weatherOverride);
+  const rawRange = read(0, RS_META_RANGE_KM);
+  const rangeKm = rawRange >= 15 && rawRange <= 250 ? rawRange : 50;
+  return {
+    ...effective,
     receiverLat: Number.isFinite(receiverLat) ? receiverLat : DEFAULT_RECV.lat,
     receiverLon: Number.isFinite(receiverLon) ? receiverLon : DEFAULT_RECV.lon,
     stormPhase: read(0, RS_META_STORM_PHASE),
+    showGroundLabels: decodeToggleFlag(read(0, RS_META_SHOW_GROUND_LABELS), true),
+    showAircraftLabels: decodeToggleFlag(read(0, RS_META_SHOW_AIRCRAFT_LABELS), true),
+    rangeKm,
+    focusHash: read(0, RS_META_FOCUS_HASH),
+    weatherOverride,
+    sourceMode: Math.round(read(0, RS_META_SOURCE_MODE)),
   };
 }
 

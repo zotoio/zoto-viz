@@ -257,3 +257,176 @@ def test_earth_tile_content_type_sniffs_jpeg_and_png(monkeypatch: pytest.MonkeyP
         )
     )
     assert resp_elev.content_type == "image/png"
+
+
+def test_virtual_location_config_and_geocoding_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from service import paths, rtlsdr_earth, rtlsdr_location
+
+    monkeypatch.setattr(paths, "config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr(rtlsdr_earth, "_cache_root", lambda: tmp_path / "cache")
+    rtlsdr_location.invalidate_virtual_adsb_cache()
+
+    # Default is local Sydney
+    cfg = rtlsdr_location.read_location_config()
+    assert cfg["source"] == "local"
+    assert abs(cfg["lat"] - (-33.874)) < 0.01
+
+    # Direct lat, lon geocoding works offline without network
+    hits = rtlsdr_location.geocode_place("51.4700, -0.4543", allow_network=False)
+    assert len(hits) == 1
+    assert abs(hits[0]["lat"] - 51.47) < 0.001
+    assert abs(hits[0]["lon"] - (-0.4543)) < 0.001
+
+    # Quick preset matching works offline
+    lhr = rtlsdr_location.geocode_place("London Heathrow", allow_network=False)
+    assert lhr and "Heathrow" in lhr[0]["name"]
+
+    # Mocked Nominatim query caches cleanly on disk under isolated EARTH_CACHE_DIR
+    calls = {"n": 0}
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._payload
+
+    def fake_urlopen(req: object, timeout: float = 5.0) -> _FakeResp:
+        calls["n"] += 1
+        return _FakeResp(json.dumps([
+            {"lat": "-37.8136", "lon": "144.9631", "name": "Melbourne", "display_name": "Melbourne, Victoria, Australia", "address": {"country": "Australia"}}
+        ]).encode("utf-8"))
+
+    monkeypatch.setattr(rtlsdr_location.urllib.request, "urlopen", fake_urlopen)
+    mel1 = rtlsdr_location.geocode_place("Melbourne Victoria", allow_network=True)
+    mel2 = rtlsdr_location.geocode_place("Melbourne Victoria", allow_network=True)
+    assert mel1 and mel1[0]["name"] == "Melbourne"
+    assert mel2 == mel1
+    assert calls["n"] == 1  # served from cache on second call
+
+    # Persist virtual mode and verify reload
+    updated = rtlsdr_location.write_location_config({
+        "source": "virtual",
+        "lat": 51.47,
+        "lon": -0.4543,
+        "name": "London Heathrow",
+        "rangeNm": 50,
+    })
+    assert updated["source"] == "virtual"
+    assert updated["name"] == "London Heathrow"
+    assert (tmp_path / "cfg" / "rtl-sdr-airspace-location.json").is_file()
+
+    # Non-finite rangeNm is rejected (NaN would otherwise clamp oddly via min/max)
+    import math as _math
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="finite"):
+        rtlsdr_location.write_location_config({"rangeNm": float("nan")})
+    with _pytest.raises(ValueError, match="finite"):
+        rtlsdr_location.write_location_config({"rangeNm": float("inf")})
+    assert _math.isfinite(rtlsdr_location.read_location_config()["rangeNm"])
+
+    # Atomic write leaves no .tmp sibling and never half-written JSON
+    cfg_path = tmp_path / "cfg" / "rtl-sdr-airspace-location.json"
+    assert cfg_path.is_file()
+    assert not cfg_path.with_suffix(cfg_path.suffix + ".tmp").exists()
+    raw = cfg_path.read_text(encoding="utf-8")
+    assert json.loads(raw)["name"] == "London Heathrow"
+
+
+def test_virtual_adsb_parsing_and_graceful_fallback(core, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from service import paths, rtlsdr_earth, rtlsdr_location
+
+    monkeypatch.setattr(paths, "config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr(rtlsdr_earth, "_cache_root", lambda: tmp_path / "cache")
+    monkeypatch.delenv("ZOTO_VIZ_RTLSDR_FORCE_SIM", raising=False)
+    rtlsdr_location.invalidate_virtual_adsb_cache()
+
+    # 1. Parses adsb.lol response cleanly
+    sample_adsb = {
+        "ac": [
+            {
+                "hex": "40093b",
+                "flight": "BAW117 ",
+                "lat": 51.48,
+                "lon": -0.44,
+                "alt_baro": 14200,
+                "track": 272.0,
+                "gs": 345.0,
+                "baro_rate": 1100.0,
+                "rssi": -8.5,
+                "squawk": "1420",
+                "t": "A35K",
+                "r": "G-XWBA",
+            }
+        ]
+    }
+    monkeypatch.setattr(rtlsdr_location, "_http_get_json", lambda url, timeout=4.0: sample_adsb)
+    ac_list, provider = rtlsdr_location.fetch_virtual_adsb_sync(51.47, -0.4543, 45.0)
+    assert provider == "adsb.lol"
+    assert len(ac_list) == 1
+    assert ac_list[0]["callsign"] == "BAW117"
+    assert ac_list[0]["squawk"] == "1420"
+    assert ac_list[0]["aircraftType"] == "A35K"
+
+    # 2. When all web APIs fail, RtlSdrService falls back gracefully to localized virtual sim
+    monkeypatch.setattr(rtlsdr_location, "_http_get_json", lambda url, timeout=4.0: None)
+    monkeypatch.setattr(rtlsdr_location, "poll_virtual_adsb", lambda *a, **kw: ([], ""))
+    rtlsdr_location.write_location_config({"source": "virtual", "lat": 51.47, "lon": -0.4543, "name": "London Heathrow"})
+    svc = core.RtlSdrService()
+    payload = svc.tick()
+    assert payload["source"] == "virtual"
+    assert payload["locationName"] == "London Heathrow"
+    assert abs(payload["receiver"]["lat"] - 51.47) < 0.01
+    assert len(payload["aircraft"]) >= 4
+    # Distinct vertical flight levels in fallback sim too
+    alts = sorted(a["altFt"] for a in payload["aircraft"])
+    assert alts[-1] - alts[0] > 20_000
+
+
+def test_ground_places_resolver_cache_and_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiohttp.test_utils import make_mocked_request
+    from service import rtlsdr_earth, rtlsdr_places
+
+    monkeypatch.setattr(rtlsdr_earth, "_cache_root", lambda: tmp_path / "places-cache")
+
+    # Offline fallback around Sydney includes Sydney, Sydney Airport, Parramatta, Manly
+    syd = rtlsdr_places.fetch_places_around(-33.874, 151.206, radius_km=75.0, allow_network=False)
+    names = {p["name"] for p in syd}
+    assert "Sydney" in names
+    assert any("Airport" in n for n in names)
+
+    # Mocked Overpass query merges + writes disk cache
+    monkeypatch.setattr(
+        rtlsdr_places,
+        "_fetch_overpass_places",
+        lambda lat, lon, radius_km: [
+            {"name": "Paris", "lat": 48.8566, "lon": 2.3522, "kind": "city", "importance": 10},
+            {"name": "Charles de Gaulle (CDG)", "lat": 49.0097, "lon": 2.5479, "kind": "airport", "importance": 10},
+            {"name": "Versailles", "lat": 48.8049, "lon": 2.1204, "kind": "town", "importance": 8},
+        ],
+    )
+    paris = rtlsdr_places.fetch_places_around(48.9, 2.4, radius_km=60.0, allow_network=True)
+    assert any(p["name"] == "Paris" for p in paris)
+    assert any("CDG" in p["name"] for p in paris)
+    assert list((tmp_path / "places-cache").glob("places_*.json"))
+
+    import asyncio
+
+    monkeypatch.setattr(rtlsdr_places, "_fetch_overpass_places", lambda *a, **kw: [])
+    req = make_mocked_request(
+        "GET",
+        "/api/plugins/rtl-sdr-airspace/places?lat=-33.874&lon=151.206",
+        match_info={"id": "rtl-sdr-airspace"},
+    )
+    resp = asyncio.run(rtlsdr_places.api_places_http(req))
+    assert resp.status == 200
+    body = json.loads(resp.text)
+    assert body["ok"] is True
+    assert len(body["places"]) >= 5

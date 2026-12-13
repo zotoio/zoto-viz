@@ -13,7 +13,20 @@ import {
   type AirspaceCameraMode,
 } from "plugins/sdk/rtl-sdr-airspace-camera";
 import { mapCallsignToLivery, trackHash01, vertRateNorm } from "plugins/sdk/rtl-sdr-airspace-livery";
-import { normaliseWeather, packWeatherMeta } from "plugins/sdk/rtl-sdr-airspace-weather-meta";
+import {
+  applyWeatherOverride,
+  encodeToggleFlag,
+  encodeWeatherOverride,
+  normaliseWeather,
+  packWeatherMeta,
+  RS_META_FOCUS_HASH,
+  RS_META_RANGE_KM,
+  RS_META_SHOW_AIRCRAFT_LABELS,
+  RS_META_SHOW_GROUND_LABELS,
+  RS_META_SOURCE_MODE,
+  RS_META_WEATHER_OVERRIDE,
+  type WeatherOverrideMode,
+} from "plugins/sdk/rtl-sdr-airspace-weather-meta";
 import { aircraftColour, harmonyHues, spectrumColour, type HarmonyTemplate } from "./munsell";
 
 export { RS_HORIZ_METRES, RS_WORLD_SPAN } from "plugins/sdk/rtl-sdr-airspace-geo";
@@ -29,10 +42,13 @@ export const RS_SPEC_SLOT = 5;
 
 export type TrackState = {
   icao: string;
+  callsign: string;
   lat: number;
   lon: number;
   altFt: number;
   track: number;
+  gsKt: number;
+  vertRateFpm: number;
   rssi: number;
   x: number;
   y: number;
@@ -46,6 +62,11 @@ export type AirspaceOptions = {
   reducedMotion: boolean;
   feed: string;
   cameraMode: AirspaceCameraMode;
+  focusAircraft: string;
+  showGroundLabels: boolean;
+  showAircraftLabels: boolean;
+  rangeKm: number;
+  weatherOverride: WeatherOverrideMode;
 };
 
 const DEFAULT_OPTS: AirspaceOptions = {
@@ -53,7 +74,20 @@ const DEFAULT_OPTS: AirspaceOptions = {
   reducedMotion: false,
   feed: "adsb",
   cameraMode: "auto",
+  focusAircraft: "",
+  showGroundLabels: true,
+  showAircraftLabels: true,
+  rangeKm: 50,
+  weatherOverride: "live",
 };
+
+function parseBoolDefault(val: string | undefined, def: boolean): boolean {
+  if (val === undefined || val === "") return def;
+  const s = val.trim().toLowerCase();
+  if (s === "0" || s === "false" || s === "off" || s === "no") return false;
+  if (s === "1" || s === "true" || s === "on" || s === "yes") return true;
+  return def;
+}
 
 export function parseAirspaceOptions(cfg: Record<string, string> | undefined): AirspaceOptions {
   const h = (cfg?.harmony || "Y").toUpperCase();
@@ -61,65 +95,102 @@ export function parseAirspaceOptions(cfg: Record<string, string> | undefined): A
   const cmRaw = (cfg?.cameraMode || DEFAULT_OPTS.cameraMode).toLowerCase();
   const cameraMode: AirspaceCameraMode =
     cmRaw === "overview" || cmRaw === "follow" ? cmRaw : "auto";
+  const woRaw = (cfg?.weatherOverride || "live").toLowerCase();
+  const weatherOverride: WeatherOverrideMode =
+    woRaw === "clear-day" || woRaw === "sunset" || woRaw === "overcast" || woRaw === "storm" || woRaw === "night"
+      ? woRaw
+      : "live";
+  const rangeNum = Number(cfg?.rangeKm);
+  const rangeKm = Number.isFinite(rangeNum) && rangeNum >= 20 && rangeNum <= 200 ? rangeNum : DEFAULT_OPTS.rangeKm;
   return {
     harmony,
     reducedMotion: cfg?.reducedMotion === "true" || cfg?.reducedMotion === "1",
     feed: (cfg?.feed || "adsb").toLowerCase(),
     cameraMode,
+    focusAircraft: (cfg?.focusAircraft || "").trim().toUpperCase(),
+    showGroundLabels: parseBoolDefault(cfg?.showGroundLabels, true),
+    showAircraftLabels: parseBoolDefault(cfg?.showAircraftLabels, true),
+    rangeKm,
+    weatherOverride,
   };
 }
 
 const tracks = new Map<string, TrackState>();
+let lastOriginKey = "";
 
 function ease(current: number, target: number, dt: number, tau: number): number {
-  const a = 1 - Math.exp(-dt / Math.max(0.001, tau));
+  const a = 1 - Math.exp(-Math.max(0, dt) / Math.max(0.001, tau));
   return current + (target - current) * a;
 }
 
+/**
+ * Ingest discrete ADS-B frame updates cleanly without destructive exponential slowing.
+ * Passing authoritative raw fixes `(tx, ty, tz)` + `gsKt` + `vertRateFpm` allows the host's
+ * 60–120 FPS continuous dead-reckoning tracker to glide smoothly with zero start/stop stutters.
+ */
 export function ingestRtlFeed(frame: VizDataFrame, dt: number, opts: AirspaceOptions): VizRtlSdrFeed | undefined {
   const feed = frame.rtlsdr;
   if (!feed) return undefined;
   const origin = feed.receiver;
-  const tau = opts.reducedMotion ? 1.8 : 0.65;
+  const originKey = `${origin.lat.toFixed(3)},${origin.lon.toFixed(3)}`;
+  if (lastOriginKey && lastOriginKey !== originKey) {
+    // Location switched (e.g. Sydney -> London Heathrow): drop stale previous-city tracks cleanly.
+    tracks.clear();
+  }
+  lastOriginKey = originKey;
+
+  const horizMetres = Math.max(25_000, Math.min(180_000, (opts.rangeKm || 50) * 1000));
+  const safeDt = Math.max(0, Math.min(1.5, Number.isFinite(dt) ? dt : 0));
   const seen = new Set<string>();
+
   for (const ac of feed.aircraft) {
     seen.add(ac.icao);
     const [rawX, , rawZ] = llToLocal(ac.lat, ac.lon, origin);
-    const [tx, tz] = clampHorizRange(rawX, rawZ);
+    const [tx, tz] = clampHorizRange(rawX, rawZ, horizMetres);
     const ty = altFtToSceneMetres(ac.altFt);
+    const scaledX = tx * (RS_HORIZ_METRES / horizMetres);
+    const scaledZ = tz * (RS_HORIZ_METRES / horizMetres);
     let st = tracks.get(ac.icao);
     if (!st) {
       st = {
         icao: ac.icao,
+        callsign: ac.callsign || "",
         lat: ac.lat,
         lon: ac.lon,
         altFt: ac.altFt,
         track: ac.track,
+        gsKt: ac.gsKt,
+        vertRateFpm: ac.vertRateFpm,
         rssi: ac.rssi,
-        x: tx,
+        x: scaledX,
         y: ty,
-        z: tz,
+        z: scaledZ,
         age: 0,
-        seenFor: Math.max(0, dt),
+        seenFor: safeDt,
       };
       tracks.set(ac.icao, st);
     } else {
+      st.callsign = ac.callsign || st.callsign;
       st.lat = ac.lat;
       st.lon = ac.lon;
       st.altFt = ac.altFt;
       st.track = ac.track;
+      st.gsKt = ac.gsKt;
+      st.vertRateFpm = ac.vertRateFpm;
       st.rssi = ac.rssi;
-      st.x = ease(st.x, tx, dt, tau);
-      st.y = ease(st.y, ty, dt, tau);
-      st.z = ease(st.z, tz, dt, tau);
+      // Preserve exact authoritative fix coordinates so host dead-reckoning never sees
+      // exponentially-decelerating pseudo-samples between 1 Hz ticks.
+      st.x = scaledX;
+      st.y = ty;
+      st.z = scaledZ;
       st.age = 0;
-      st.seenFor += Math.max(0, dt);
+      st.seenFor += safeDt;
     }
   }
   for (const [id, st] of tracks) {
     if (!seen.has(id)) {
-      st.age += dt;
-      st.rssi = ease(st.rssi, 0, dt, 0.5);
+      st.age += safeDt;
+      st.rssi = ease(st.rssi, 0, safeDt, 0.5);
     }
     if (st.age > 28) tracks.delete(id);
   }
@@ -151,8 +222,25 @@ export function packAirspaceSlots(
   meta[9] = harmonyHues(opts.harmony)[0]! / 100;
   meta[10] = clock;
   const recv = feed?.receiver ?? { lat: -33.874, lon: 151.206 };
-  packWeatherMeta(meta, normaliseWeather(feed, clock), recv);
+  const weather = applyWeatherOverride(normaliseWeather(feed, clock), opts.weatherOverride);
+  packWeatherMeta(meta, weather, recv);
   meta[RS_META_CAMERA_MODE] = encodeCameraMode(opts.cameraMode);
+  meta[RS_META_SHOW_GROUND_LABELS] = encodeToggleFlag(opts.showGroundLabels);
+  meta[RS_META_SHOW_AIRCRAFT_LABELS] = encodeToggleFlag(opts.showAircraftLabels);
+  meta[RS_META_RANGE_KM] = opts.rangeKm;
+  meta[RS_META_WEATHER_OVERRIDE] = encodeWeatherOverride(opts.weatherOverride);
+  meta[RS_META_SOURCE_MODE] =
+    feed?.source === "virtual" ? 2 : feed?.source === "local" || (feed?.live && !feed.simulated) ? 1 : 0;
+
+  let focusHash = 0;
+  if (opts.focusAircraft) {
+    const q = opts.focusAircraft.toUpperCase();
+    const matched = list.find(
+      (st) => st.callsign.trim().toUpperCase() === q || st.icao.trim().toUpperCase() === q,
+    );
+    if (matched) focusHash = trackHash01(matched.icao);
+  }
+  meta[RS_META_FOCUS_HASH] = focusHash;
 
   let ai = 0;
   for (const st of list) {
@@ -160,8 +248,9 @@ export function packAirspaceSlots(
     const base = (ai % RS_AIR_PER_SLOT) * RS_AIR_FLOATS;
     const row = slots[slotIdx]!;
     const ac = feed?.aircraft.find((a) => a.icao === st.icao);
-    const vert = ac?.vertRateFpm ?? 0;
-    const callsign = ac?.callsign ?? "";
+    const vert = ac?.vertRateFpm ?? st.vertRateFpm ?? 0;
+    const callsign = ac?.callsign ?? st.callsign ?? "";
+    const gsKt = ac?.gsKt ?? st.gsKt ?? 0;
     const { liveryId, airframe } = mapCallsignToLivery(callsign);
     const [cr, cg, cb] = aircraftColour(st.altFt, vert, opts.harmony);
     const displayRssi = Math.max(st.rssi, 0.32);
@@ -181,6 +270,8 @@ export function packAirspaceSlots(
     row[base + 11] = cg;
     row[base + 12] = cb;
     row[base + 13] = (st.track * Math.PI) / 180;
+    row[base + 14] = Math.max(0, Math.min(2, gsKt / 600));
+    row[base + 15] = Math.max(0, Math.min(2, st.altFt / 50_000));
     ai++;
   }
 
@@ -196,6 +287,7 @@ export function packAirspaceSlots(
 
 export function resetAirspaceTracks(): void {
   tracks.clear();
+  lastOriginKey = "";
 }
 
 export function feedModeFromConfig(opts: AirspaceOptions): string {

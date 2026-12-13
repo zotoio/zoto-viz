@@ -1,4 +1,4 @@
-"""RTL-SDR collectors: readsb ADS-B JSON, rtl_power sweeps, simulation, mutual exclusion."""
+"""RTL-SDR collectors: readsb ADS-B JSON, virtual web ADS-B, rtl_power sweeps, simulation."""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from service import paths
+from service import paths, rtlsdr_location
 
 FeedMode = Literal["adsb", "spectrum_fm", "spectrum_ism"]
 
@@ -36,9 +36,11 @@ def _weather_mod() -> Any:
     spec.loader.exec_module(mod)
     _WEATHER = mod
     return mod
+
+
 SpectrumBand = Literal["fm", "ism915"]
 
-# Andrew's Sydney studio — centre of the demo airspace (approx.).
+# Sydney — default centre of the demo airspace.
 DEFAULT_RECEIVER_LAT = -33.874
 DEFAULT_RECEIVER_LON = 151.206
 
@@ -157,19 +159,27 @@ def parse_aircraft_json(text: str) -> list[dict[str, Any]]:
         gs = _float(row.get("gs"), _float(row.get("speed"), 0.0))
         vr = _float(row.get("baro_rate"), _float(row.get("geom_rate"), 0.0))
         rssi_db = _float(row.get("rssi"), -30.0)
-        out.append(
-            {
-                "icao": hex_id,
-                "callsign": callsign,
-                "lat": lat_f,
-                "lon": lon_f,
-                "altFt": alt_ft,
-                "track": track,
-                "gsKt": gs,
-                "vertRateFpm": vr,
-                "rssiDb": rssi_db,
-            }
-        )
+        item: dict[str, Any] = {
+            "icao": hex_id,
+            "callsign": callsign,
+            "lat": lat_f,
+            "lon": lon_f,
+            "altFt": alt_ft,
+            "track": track,
+            "gsKt": gs,
+            "vertRateFpm": vr,
+            "rssiDb": rssi_db,
+        }
+        squawk = str(row.get("squawk") or "").strip()
+        if squawk:
+            item["squawk"] = squawk
+        ac_type = str(row.get("t") or "").strip().upper()
+        if ac_type:
+            item["aircraftType"] = ac_type
+        reg = str(row.get("r") or "").strip().upper()
+        if reg:
+            item["reg"] = reg
+        out.append(item)
     return out
 
 
@@ -213,47 +223,119 @@ def _rssi_norm(db: float) -> float:
     return max(0.0, min(1.0, (db + 35.0) / 25.0))
 
 
+def _regional_callsigns(lat: float, lon: float) -> list[tuple[str, str, str, str]]:
+    """Return 5 region-authentic `(icao, callsign, type, squawk)` tuples for fallback demo traffic."""
+    if lat < -10 and lon > 110:
+        # Australia / NZ (Sydney, Melbourne, Brisbane, Auckland)
+        return [
+            ("7c5b34", "RXA123", "SF34", "3104"),
+            ("7c4519", "VOZ876", "B738", "4217"),
+            ("c81a42", "ANZ104", "A20N", "5120"),
+            ("7c2f41", "JST414", "A320", "2541"),
+            ("7c6db2", "QFA547", "B738", "1402"),
+        ]
+    if 35 <= lat <= 62 and -12 <= lon <= 30:
+        # Europe (London Heathrow, Paris, Frankfurt)
+        return [
+            ("406b12", "BAW117", "B77W", "2214"),
+            ("4009c8", "VIR45", "A35K", "4102"),
+            ("3944f1", "AFR1680", "A320", "3318"),
+            ("8963e4", "UAE007", "A388", "5240"),
+            ("06a12f", "QTR003", "B77W", "1455"),
+        ]
+    if 24 <= lat <= 50 and -130 <= lon <= -65:
+        # North America (JFK, LAX, SFO)
+        return [
+            ("a1b2c3", "UAL901", "B738", "2104"),
+            ("a4d5e6", "DAL412", "A321", "4410"),
+            ("a7f809", "AAL108", "B77W", "3512"),
+            ("a91234", "SWA882", "B738", "1744"),
+            ("7c6db2", "QFA11", "A388", "5122"),
+        ]
+    # Asia-Pacific / Middle East (Tokyo, Singapore, Dubai)
+    return [
+        ("84a120", "ANA215", "B789", "2410"),
+        ("85b340", "JAL043", "B77W", "3125"),
+        ("76cd11", "SIA636", "A359", "4218"),
+        ("780a44", "CPA504", "A359", "5140"),
+        ("8963e4", "UAE318", "A388", "1305"),
+    ]
+
+
 @dataclass
 class SimState:
     t0: float = field(default_factory=time.time)
     phase: float = 0.0
+    _last_mono: float = field(default_factory=time.monotonic)
 
-    def step(self, dt: float = 1.0) -> None:
-        self.phase += dt
+    def step(self, dt: float | None = None) -> None:
+        now = time.monotonic()
+        if dt is None:
+            real_dt = max(0.05, min(3.0, now - self._last_mono))
+            self.phase += real_dt
+        else:
+            self.phase += dt
+        self._last_mono = now
 
-    def aircraft(self) -> list[dict[str, Any]]:
+    def aircraft(
+        self,
+        center_lat: float = DEFAULT_RECEIVER_LAT,
+        center_lon: float = DEFAULT_RECEIVER_LON,
+    ) -> list[dict[str, Any]]:
+        """
+        Generate 5 smooth, physically coherent demo flights spanning distinct flight levels:
+        3,200 ft (low approach), 11,500 ft (climb), 18,500 ft (mid descent),
+        24,000 ft (FL240 cruise), and 36,000 ft (FL360 high cruise).
+        Reported `gsKt`, `track`, and `vertRateFpm` match exact path derivatives so
+        client-side dead-reckoning produces silky-smooth, zero-stutter motion.
+        """
         t = self.phase
-        specs = [
-            ("7c6db2", "QFA547", 0.0, 0.06, 8300.0, 170.0, 287.0, -896.0, -21.4),
-            ("7c4519", "VOZ876", 0.9, -0.04, 12000.0, 250.0, 420.0, 640.0, -24.0),
-            ("c0ffee", "RXA123", 1.7, 0.03, 4500.0, 90.0, 190.0, -320.0, -28.5),
-            ("abcd12", "JST414", 2.4, -0.05, 22000.0, 310.0, 510.0, 120.0, -19.0),
+        ident = _regional_callsigns(center_lat, center_lon)
+        # (p0, radius_m, omega_rad_s, base_alt_ft, alt_amp_ft, alt_freq, rssi_db)
+        # Note: omega * radius_m == real airspeed in m/s (~100..240 m/s = 195..465 kt!)
+        orbits = [
+            (0.25, 11_500.0, 0.0088, 3_200.0, 320.0, 0.032, -16.5),   # ~197 kt low coastal approach
+            (1.45, 17_200.0, -0.0094, 11_500.0, 850.0, 0.028, -19.0), # ~315 kt regional climb
+            (2.75, 22_000.0, 0.0089, 18_500.0, 720.0, 0.024, -21.5),  # ~381 kt mid descent
+            (4.05, 27_500.0, -0.0079, 24_000.0, 420.0, 0.020, -18.2), # ~422 kt FL240 cruise
+            (5.30, 33_000.0, 0.0073, 36_000.0, 180.0, 0.015, -17.0),  # ~468 kt FL360 high cruise
         ]
+        m_per_deg_lat = 111_320.0
+        m_per_deg_lon = max(10_000.0, m_per_deg_lat * math.cos(math.radians(center_lat)))
+
         rows: list[dict[str, Any]] = []
-        for icao, call, p0, drift, alt, _track, gs, _vr, rssi in specs:
-            ang = p0 + t * 0.05
-            lat = DEFAULT_RECEIVER_LAT + math.sin(ang) * 0.35 + drift * math.sin(t * 0.11)
-            lon = DEFAULT_RECEIVER_LON + math.cos(ang * 1.07) * 0.42 + drift * math.cos(t * 0.09)
-            dlat_dt = 0.05 * 0.35 * math.cos(ang) + drift * 0.11 * math.cos(t * 0.11)
-            dlon_dt = -0.05 * 1.07 * 0.42 * math.sin(ang * 1.07) - drift * 0.09 * math.sin(t * 0.09)
-            v_north = dlat_dt * 111_320.0
-            v_east = dlon_dt * 111_320.0 * math.cos(math.radians(DEFAULT_RECEIVER_LAT))
+        for (icao, call, ac_type, squawk), (p0, rad_m, omega, base_alt, alt_amp, alt_freq, rssi) in zip(ident, orbits):
+            ang = p0 + t * omega
+            # Slightly elliptical flight track over the basin
+            rx = rad_m * 1.08
+            rz = rad_m * 0.92
+            east_m = math.cos(ang) * rx
+            north_m = math.sin(ang) * rz
+            v_east = -omega * math.sin(ang) * rx
+            v_north = omega * math.cos(ang) * rz
+
+            lat = center_lat + north_m / m_per_deg_lat
+            lon = center_lon + east_m / m_per_deg_lon
             tangent_track = math.degrees(math.atan2(v_east, v_north)) % 360.0
-            alt_now = alt + math.sin(t * 0.08 + p0) * 280.0
-            vr_now = 280.0 * 0.08 * math.cos(t * 0.08 + p0) * 60.0
-            fade = 0.55 + 0.45 * math.sin(t * 0.3 + p0)
+            gs_kt = math.hypot(v_east, v_north) / 0.514444
+
+            alt_now = max(1_200.0, base_alt + math.sin(t * alt_freq + p0) * alt_amp)
+            vr_now = alt_amp * alt_freq * math.cos(t * alt_freq + p0) * 60.0
+            fade = 0.78 + 0.22 * math.sin(t * 0.18 + p0)
             rows.append(
                 {
                     "icao": icao,
                     "callsign": call,
+                    "aircraftType": ac_type,
+                    "squawk": squawk,
                     "lat": lat,
                     "lon": lon,
-                    "altFt": alt_now,
-                    "track": tangent_track,
-                    "gsKt": gs,
-                    "vertRateFpm": vr_now,
+                    "altFt": round(alt_now, 1),
+                    "track": round(tangent_track, 2),
+                    "gsKt": round(gs_kt, 1),
+                    "vertRateFpm": round(vr_now, 1),
                     "rssiDb": rssi,
-                    "rssi": max(0.38, _rssi_norm(rssi) * fade),
+                    "rssi": max(0.45, min(1.0, _rssi_norm(rssi) * fade)),
                 }
             )
         return rows
@@ -284,19 +366,24 @@ def _serialise_aircraft(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for row in rows[:24]:
         rssi_db = _float(row.get("rssiDb"), -30.0)
-        out.append(
-            {
-                "icao": str(row.get("icao") or ""),
-                "callsign": str(row.get("callsign") or ""),
-                "lat": float(row.get("lat") or 0),
-                "lon": float(row.get("lon") or 0),
-                "altFt": float(row.get("altFt") or 0),
-                "track": float(row.get("track") or 0),
-                "gsKt": float(row.get("gsKt") or 0),
-                "vertRateFpm": float(row.get("vertRateFpm") or 0),
-                "rssi": float(row.get("rssi")) if row.get("rssi") is not None else _rssi_norm(rssi_db),
-            }
-        )
+        item: dict[str, Any] = {
+            "icao": str(row.get("icao") or ""),
+            "callsign": str(row.get("callsign") or ""),
+            "lat": float(row.get("lat") or 0),
+            "lon": float(row.get("lon") or 0),
+            "altFt": float(row.get("altFt") or 0),
+            "track": float(row.get("track") or 0),
+            "gsKt": float(row.get("gsKt") or 0),
+            "vertRateFpm": float(row.get("vertRateFpm") or 0),
+            "rssi": float(row.get("rssi")) if row.get("rssi") is not None else _rssi_norm(rssi_db),
+        }
+        if row.get("squawk"):
+            item["squawk"] = str(row["squawk"])
+        if row.get("aircraftType"):
+            item["aircraftType"] = str(row["aircraftType"])
+        if row.get("reg"):
+            item["reg"] = str(row["reg"])
+        out.append(item)
     return out
 
 
@@ -310,28 +397,37 @@ def build_payload(
     band: SpectrumBand | None = None,
     stats: dict[str, Any] | None = None,
     weather: dict[str, Any] | None = None,
+    receiver_lat: float = DEFAULT_RECEIVER_LAT,
+    receiver_lon: float = DEFAULT_RECEIVER_LON,
+    source: str | None = None,
+    location_name: str | None = None,
+    range_nm: float | None = None,
 ) -> dict[str, Any]:
     ac = _serialise_aircraft(aircraft or [])
     spec = list(spectrum or [])
     wmod = _weather_mod()
     if weather is None:
         try:
-            weather = wmod.fetch_weather(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON)
+            weather = wmod.fetch_weather(receiver_lat, receiver_lon)
         except Exception:
-            weather = wmod.fallback_weather(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON)
-    return {
+            weather = wmod.fallback_weather(receiver_lat, receiver_lon)
+    payload: dict[str, Any] = {
         "mode": "adsb" if mode == "adsb" else "spectrum",
         "feed": mode,
         "live": live,
         "simulated": simulated,
         "band": band,
-        "receiver": {"lat": DEFAULT_RECEIVER_LAT, "lon": DEFAULT_RECEIVER_LON},
+        "source": source or ("local" if (live and not simulated) else "sim"),
+        "locationName": location_name or rtlsdr_location.DEFAULT_NAME,
+        "rangeNm": range_nm if range_nm is not None else rtlsdr_location.DEFAULT_RANGE_NM,
+        "receiver": {"lat": receiver_lat, "lon": receiver_lon},
         "weather": wmod.serialise_weather(weather),
         "aircraft": ac,
         "spectrum": spec,
         "stats": stats or {},
         "ts": time.time(),
     }
+    return payload
 
 
 def _kill_proc(proc: subprocess.Popen[Any] | None) -> None:
@@ -352,7 +448,7 @@ def _kill_proc(proc: subprocess.Popen[Any] | None) -> None:
 
 
 class RtlSdrService:
-    """Manages readsb or rtl_power with mutual exclusion and simulation fallback."""
+    """Manages local readsb/rtl_power, virtual web ADS-B locations, and realistic simulation fallback."""
 
     def __init__(self) -> None:
         self._mode: FeedMode | None = None
@@ -419,7 +515,6 @@ class RtlSdrService:
                     start_new_session=True,
                 )
             else:
-                # Spectrum uses one-shot rtl_power per tick (no long-lived process on the dongle).
                 self._proc = None
             self._live = True
         except (OSError, FileNotFoundError):
@@ -466,35 +561,107 @@ class RtlSdrService:
 
     def tick(self, mode: FeedMode | None = None) -> dict[str, Any]:
         want = mode or read_feed_mode()
+        loc = rtlsdr_location.read_location_config()
+        loc_source = str(loc.get("source") or "local")
+        loc_lat = float(loc.get("lat", DEFAULT_RECEIVER_LAT))
+        loc_lon = float(loc.get("lon", DEFAULT_RECEIVER_LON))
+        loc_name = str(loc.get("name") or rtlsdr_location.DEFAULT_NAME)
+        range_nm = float(loc.get("rangeNm", rtlsdr_location.DEFAULT_RANGE_NM))
+
+        self._sim.step()
+
+        # Virtual ADS-B Location mode (real-world public web ADS-B + localized sim fallback).
+        # Always release the local RTL-SDR dongle so virtual mode never holds the USB device.
+        if want == "adsb" and loc_source == "virtual":
+            if self._mode is not None or self._live or self._proc is not None:
+                self._stop_locked()
+            web_ac, provider = rtlsdr_location.poll_virtual_adsb(loc_lat, loc_lon, range_nm)
+            if web_ac:
+                return build_payload(
+                    mode=want,
+                    live=True,
+                    simulated=False,
+                    aircraft=web_ac,
+                    stats={"provider": provider, "aircraft_count": len(web_ac)},
+                    receiver_lat=loc_lat,
+                    receiver_lon=loc_lon,
+                    source="virtual",
+                    location_name=loc_name,
+                    range_nm=range_nm,
+                )
+            return build_payload(
+                mode=want,
+                live=False,
+                simulated=True,
+                aircraft=self._sim.aircraft(loc_lat, loc_lon),
+                stats={"provider": provider or "fallback-sim"},
+                receiver_lat=loc_lat,
+                receiver_lon=loc_lon,
+                source="virtual",
+                location_name=loc_name,
+                range_nm=range_nm,
+            )
+
         if want != self._mode:
             self.set_mode(want)
 
-        self._sim.step(1.0)
         if not self._live:
             if want == "adsb":
                 return build_payload(
                     mode=want,
                     live=False,
                     simulated=True,
-                    aircraft=self._sim.aircraft(),
+                    aircraft=self._sim.aircraft(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON),
+                    receiver_lat=DEFAULT_RECEIVER_LAT,
+                    receiver_lon=DEFAULT_RECEIVER_LON,
+                    source="local",
+                    location_name=rtlsdr_location.DEFAULT_NAME,
+                    range_nm=range_nm,
                 )
             band: SpectrumBand = "fm" if want == "spectrum_fm" else "ism915"
             spec = self._sim.spectrum_fm() if band == "fm" else self._sim.spectrum_ism()
-            return build_payload(mode=want, live=False, simulated=True, spectrum=spec, band=band)
+            return build_payload(
+                mode=want,
+                live=False,
+                simulated=True,
+                spectrum=spec,
+                band=band,
+                receiver_lat=DEFAULT_RECEIVER_LAT,
+                receiver_lon=DEFAULT_RECEIVER_LON,
+                source="local",
+                location_name=rtlsdr_location.DEFAULT_NAME,
+                range_nm=range_nm,
+            )
 
         if want == "adsb":
             ac, stats = self._read_adsb()
             if not ac:
-                ac = self._sim.aircraft()
+                ac = self._sim.aircraft(DEFAULT_RECEIVER_LAT, DEFAULT_RECEIVER_LON)
                 return build_payload(
                     mode=want,
                     live=True,
                     simulated=True,
                     aircraft=ac,
                     stats={**stats, "warmup": True},
+                    receiver_lat=DEFAULT_RECEIVER_LAT,
+                    receiver_lon=DEFAULT_RECEIVER_LON,
+                    source="local",
+                    location_name=rtlsdr_location.DEFAULT_NAME,
+                    range_nm=range_nm,
                 )
             self._last_stats = stats
-            return build_payload(mode=want, live=True, simulated=False, aircraft=ac, stats=stats)
+            return build_payload(
+                mode=want,
+                live=True,
+                simulated=False,
+                aircraft=ac,
+                stats=stats,
+                receiver_lat=DEFAULT_RECEIVER_LAT,
+                receiver_lon=DEFAULT_RECEIVER_LON,
+                source="local",
+                location_name=rtlsdr_location.DEFAULT_NAME,
+                range_nm=range_nm,
+            )
 
         band = "fm" if want == "spectrum_fm" else "ism915"
         spec = self._read_spectrum(band)  # type: ignore[arg-type]
@@ -507,5 +674,21 @@ class RtlSdrService:
                 spectrum=spec,
                 band=band,
                 stats={"warmup": True},
+                receiver_lat=DEFAULT_RECEIVER_LAT,
+                receiver_lon=DEFAULT_RECEIVER_LON,
+                source="local",
+                location_name=rtlsdr_location.DEFAULT_NAME,
+                range_nm=range_nm,
             )
-        return build_payload(mode=want, live=True, simulated=False, spectrum=spec, band=band)
+        return build_payload(
+            mode=want,
+            live=True,
+            simulated=False,
+            spectrum=spec,
+            band=band,
+            receiver_lat=DEFAULT_RECEIVER_LAT,
+            receiver_lon=DEFAULT_RECEIVER_LON,
+            source="local",
+            location_name=rtlsdr_location.DEFAULT_NAME,
+            range_nm=range_nm,
+        )
