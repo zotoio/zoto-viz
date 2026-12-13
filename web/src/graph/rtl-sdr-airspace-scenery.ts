@@ -36,6 +36,7 @@ import {
 import { parseWeatherMeta } from "../../../plugins/sdk/rtl-sdr-airspace-weather-meta";
 import { instruments, RS_META_INSTRUMENT } from "../../../plugins/sdk/rtl-sdr-spectrum";
 import type { VizRtlSdrAircraft, VizRtlSdrFeed } from "../../../plugins/sdk/viz-contract";
+import { apiFetch } from "../core/http";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import {
   createAircraftPool,
@@ -46,6 +47,28 @@ import { createEarthGroundScenery, createRangeOverlays } from "./rtl-sdr-airspac
 import { createAirspaceOverlay, formatRouteLine, type AircraftLabelInput } from "./rtl-sdr-airspace-overlay";
 import { createWeatherSkyScenery } from "./rtl-sdr-airspace-weather-sky";
 import { createSpectrumStage } from "./rtl-sdr-spectrum";
+
+function sceneryNetworkEnabled(): boolean {
+  if (typeof process !== "undefined" && process.env.VITEST === "true") return false;
+  const env =
+    typeof import.meta !== "undefined"
+      ? (import.meta as ImportMeta & { env?: { VITEST?: boolean; MODE?: string } }).env
+      : undefined;
+  if (env?.VITEST || env?.MODE === "test") return false;
+  return typeof fetch === "function";
+}
+
+/** Prefer a boot `/location` pin until packed meta catches up (avoids Sydney flash). */
+export function resolveSceneryReceiver(
+  metaLat: number,
+  metaLon: number,
+  pinned: { lat: number; lon: number } | null,
+): { lat: number; lon: number; pinned: { lat: number; lon: number } | null } {
+  if (!pinned) return { lat: metaLat, lon: metaLon, pinned: null };
+  const close = Math.hypot(metaLat - pinned.lat, metaLon - pinned.lon) < 0.05;
+  if (close) return { lat: metaLat, lon: metaLon, pinned: null };
+  return { lat: pinned.lat, lon: pinned.lon, pinned };
+}
 
 /** Matches plugins/src/rtl-sdr-airspace/frontend/airspace.ts slot layout. */
 const SLOT_META = 0;
@@ -347,6 +370,32 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   let lastFollowWeight = 0;
   let lastReceiverLat = -33.874;
   let lastReceiverLon = 151.206;
+  // Gate terrain / places until GET /location resolves so the first requests are not Sydney defaults.
+  let locationGateOpen = !sceneryNetworkEnabled();
+  let pinnedOrigin: { lat: number; lon: number } | null = null;
+  if (sceneryNetworkEnabled()) {
+    void apiFetch("/api/plugins/rtl-sdr-airspace/location")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((doc: { lat?: number; lon?: number } | null) => {
+        if (
+          doc &&
+          typeof doc.lat === "number" &&
+          Number.isFinite(doc.lat) &&
+          typeof doc.lon === "number" &&
+          Number.isFinite(doc.lon)
+        ) {
+          pinnedOrigin = { lat: doc.lat, lon: doc.lon };
+          lastReceiverLat = doc.lat;
+          lastReceiverLon = doc.lon;
+        }
+      })
+      .catch(() => {
+        /* fall through to packed meta receiver */
+      })
+      .finally(() => {
+        locationGateOpen = true;
+      });
+  }
   let lastRangeKm = 50;
   let lastShowGround = true;
   let lastShowAircraft = true;
@@ -537,8 +586,6 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     lastMode = mode;
     lastLiveFlag = liveFlag;
     lastSimFlag = simFlag;
-    lastReceiverLat = wx.receiverLat;
-    lastReceiverLon = wx.receiverLon;
     lastRangeKm = wx.rangeKm;
     lastShowGround = wx.showGroundLabels;
     lastShowAircraft = wx.showAircraftLabels;
@@ -546,9 +593,16 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     lastSourceMode = wx.sourceMode;
     lastPlayoutBufferS = wx.playoutBufferS;
 
+    const resolved = resolveSceneryReceiver(wx.receiverLat, wx.receiverLon, pinnedOrigin);
+    pinnedOrigin = resolved.pinned;
+    const sceneryLat = resolved.lat;
+    const sceneryLon = resolved.lon;
+    lastReceiverLat = sceneryLat;
+    lastReceiverLon = sceneryLon;
+
     // Reset continuous tracks & contrails cleanly when receiver location moves to a new city
     // or when rangeKm rescales world XZ (otherwise Hermite rubber-bands the rescale).
-    const recvKey = `${wx.receiverLat.toFixed(2)},${wx.receiverLon.toFixed(2)}`;
+    const recvKey = `${sceneryLat.toFixed(2)},${sceneryLon.toFixed(2)}`;
     const rangeKey = Math.round(wx.rangeKm);
     if ((lastRecvKey && lastRecvKey !== recvKey) || (lastOverlayRangeKey >= 0 && rangeKey !== lastOverlayRangeKey)) {
       tracks.clear();
@@ -561,7 +615,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     lastSkyBright = weatherSky.skyBrightness();
     // Lock ground / night-lights / aircraft lights to the sky's live ephemeris (or override).
     const solarEl = weatherSky.effectiveSolarElevation();
-    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, solarEl, weatherSky.horizonColor(), wx.rangeKm);
+    if (locationGateOpen) {
+      earthGround.updateReceiver(sceneryLat, sceneryLon, solarEl, weatherSky.horizonColor(), wx.rangeKm);
+      airspaceOverlay.syncPlaces(sceneryLat, sceneryLon, wx.rangeKm);
+    }
     const surfaceRev = earthGround.surfaceRevision;
     if (rangeKey !== lastOverlayRangeKey || surfaceRev !== lastOverlaySurfaceRev) {
       // Rebuild rings/spokes only when rangeKm or elevation surface actually changes.
@@ -569,7 +626,6 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       lastOverlayRangeKey = rangeKey;
       lastOverlaySurfaceRev = surfaceRev;
     }
-    airspaceOverlay.syncPlaces(wx.receiverLat, wx.receiverLon, wx.rangeKm);
 
     const isSpec = mode === 1;
     ridgeMesh.visible = isSpec;
@@ -1099,6 +1155,11 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         live: liveFeed ? liveFeed.live : lastLiveFlag,
         simulated: liveFeed ? liveFeed.simulated : lastSimFlag,
         locationName: locName,
+        locationTitle: liveFeed?.locationTitle,
+        locationAirport: liveFeed?.locationAirport,
+        locationIata: liveFeed?.locationIata,
+        locationCity: liveFeed?.locationCity,
+        locationCountry: liveFeed?.locationCountry,
         lat: lastReceiverLat,
         lon: lastReceiverLon,
         aircraftCount: renderedSlots.length,

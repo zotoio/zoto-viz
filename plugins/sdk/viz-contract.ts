@@ -210,6 +210,16 @@ export interface VizRtlSdrFeed {
   source?: "local" | "virtual" | "sim";
   /** Human-readable place name for active receiver location. */
   locationName?: string;
+  /** Airport name for the airspace title overlay. */
+  locationAirport?: string;
+  /** IATA code for the airspace title overlay. */
+  locationIata?: string;
+  /** City for the airspace title overlay. */
+  locationCity?: string;
+  /** Country for the airspace title overlay. */
+  locationCountry?: string;
+  /** Formatted title: `Airport (IATA) · City, Country`. */
+  locationTitle?: string;
   /** Active radar / web ADS-B fetch radius in nautical miles. */
   rangeNm?: number;
   receiver: { lat: number; lon: number };

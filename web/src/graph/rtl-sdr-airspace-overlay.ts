@@ -1,6 +1,11 @@
 import * as THREE from "three";
 import { llToLocal, RS_HORIZ_METRES, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import {
+  formatAirspaceLocationTitle,
+  pluginConfigFromLocationDoc,
+} from "../../../plugins/sdk/rtl-sdr-airspace-location";
 import { apiFetch } from "../core/http";
+import { writePluginConfig } from "../plugins/plugin";
 import { createAirspaceRadio } from "./rtl-sdr-airspace-radio";
 
 export type GroundPlace = {
@@ -43,6 +48,12 @@ export type AirspaceHudStatus = {
   live: boolean;
   simulated: boolean;
   locationName: string;
+  /** Formatted `Airport (IATA) · City, Country` title (top-centre overlay). */
+  locationTitle?: string;
+  locationAirport?: string;
+  locationIata?: string;
+  locationCity?: string;
+  locationCountry?: string;
   lat: number;
   lon: number;
   aircraftCount: number;
@@ -253,6 +264,36 @@ function ensureOverlayStyles(): void {
   font-weight: 700;
   border-color: rgba(132, 224, 255, 0.52);
   color: #ffffff;
+}
+.rs-location-title {
+  position: absolute;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(720px, calc(100% - 48px));
+  padding: 6px 14px;
+  border-radius: 8px;
+  background: rgba(8, 14, 26, 0.42);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(170, 210, 245, 0.22);
+  color: #f4f8ff;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.35;
+  text-align: center;
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.55),
+    0 0 18px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  z-index: 5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rs-location-title[hidden] {
+  display: none;
 }
 .rs-hud-wrap {
   position: absolute;
@@ -500,6 +541,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   let acLayerEl: HTMLDivElement | null = null;
   let townLayerEl: HTMLDivElement | null = null;
   let hudWrapEl: HTMLDivElement | null = null;
+  let locationTitleEl: HTMLDivElement | null = null;
   let radio: ReturnType<typeof createAirspaceRadio> | null = null;
   let hudPillEl: HTMLButtonElement | null = null;
   let hudPopEl: HTMLDivElement | null = null;
@@ -607,11 +649,24 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   async function applyLocationPatch(patch: Record<string, unknown>): Promise<void> {
     if (!networkEnabled()) return;
     try {
-      await apiFetch("/api/plugins/rtl-sdr-airspace/location", {
+      const res = await apiFetch("/api/plugins/rtl-sdr-airspace/location", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
+      if (res.ok) {
+        const doc = (await res.json()) as {
+          source?: string;
+          lat?: number;
+          lon?: number;
+          name?: string;
+        };
+        try {
+          writePluginConfig("rtl-sdr-airspace", pluginConfigFromLocationDoc(doc));
+        } catch {
+          /* ignore storage failures */
+        }
+      }
     } catch {
       /* ignore transient offline error */
     }
@@ -768,22 +823,47 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
       if (hudPopEl) hudPopEl.hidden = !popOpen;
     });
 
+    locationTitleEl = document.createElement("div");
+    locationTitleEl.className = "rs-location-title";
+    locationTitleEl.setAttribute("data-airspace-location-title", "1");
+    locationTitleEl.setAttribute("aria-live", "polite");
+
     radio = createAirspaceRadio();
     const bar = document.createElement("div");
     bar.className = "rs-hud-bar";
     bar.append(hudPillEl, radio.button);
     hudWrapEl.append(hudPopEl, radio.panel, bar);
-    rootEl.append(svgEl, townLayerEl, acLayerEl, hudWrapEl);
+    rootEl.append(svgEl, townLayerEl, acLayerEl, locationTitleEl, hudWrapEl);
     container.appendChild(rootEl);
+  }
+
+  function resolveLocationTitle(hud: AirspaceHudStatus): string {
+    const explicit = (hud.locationTitle || "").trim();
+    if (explicit) return explicit;
+    return formatAirspaceLocationTitle({
+      airport: hud.locationAirport,
+      iata: hud.locationIata,
+      city: hud.locationCity,
+      country: hud.locationCountry,
+      name: hud.locationName,
+    });
   }
 
   function updateHud(hud: AirspaceHudStatus): void {
     if (!hudPillEl) return;
     radio?.update(hud.mode === "adsb" ? `${hud.source}:${hud.lat.toFixed(3)}:${hud.lon.toFixed(3)}` : "");
+    const title = resolveLocationTitle(hud);
     const bufBucket = hud.bufferDelayMs ? Math.round(hud.bufferDelayMs / 100) : 0;
-    const sig = `${hud.source}|${hud.live}|${hud.simulated}|${hud.locationName}|${hud.lat.toFixed(3)}|${hud.lon.toFixed(3)}|${hud.aircraftCount}|${hud.cameraPhase}|${hud.followedCallsign ?? ""}|${hud.followedRoute ?? ""}|${hud.mode}|${hud.rangeKm}|${bufBucket}`;
+    const sig = `${hud.source}|${hud.live}|${hud.simulated}|${hud.locationName}|${title}|${hud.lat.toFixed(3)}|${hud.lon.toFixed(3)}|${hud.aircraftCount}|${hud.cameraPhase}|${hud.followedCallsign ?? ""}|${hud.followedRoute ?? ""}|${hud.mode}|${hud.rangeKm}|${bufBucket}`;
     if (sig === lastHudSig) return;
     lastHudSig = sig;
+
+    if (locationTitleEl) {
+      const showTitle = hud.mode === "adsb" && Boolean(title);
+      locationTitleEl.hidden = !showTitle;
+      locationTitleEl.textContent = showTitle ? title : "";
+      locationTitleEl.title = showTitle ? title : "";
+    }
 
     const isVirtual = hud.source === "virtual";
     const isLive = hud.live && !hud.simulated;
@@ -862,9 +942,10 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     updateHud(params.hud);
 
     const occupied: Rect2D[] = [
-      // Reserve bottom-left for HUD pill & top edge for zoto-viz header chrome
+      // Reserve bottom-left for HUD pill, top edge for zoto-viz header, and top-centre title
       { x: 0, y: h - 56, w: 480, h: 56 },
       { x: 0, y: 0, w, h: 42 },
+      { x: Math.max(0, w * 0.5 - 360), y: 42, w: Math.min(720, w), h: 40 },
     ];
     const svgParts: string[] = [];
     const seenAc = new Set<number>();

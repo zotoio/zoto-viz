@@ -10,7 +10,7 @@ import { mockPartial } from "../../test-support/mock-partial";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import { createAircraftPool, syncAircraftVisual, updateAircraftLighting } from "./rtl-sdr-airspace-aircraft";
 import { createEarthGroundScenery, shadeNightLights } from "./rtl-sdr-airspace-earth-ground";
-import { buildRtlSdrAirspaceScenery } from "./rtl-sdr-airspace-scenery";
+import { buildRtlSdrAirspaceScenery, resolveSceneryReceiver } from "./rtl-sdr-airspace-scenery";
 
 const AIR_FLOATS = 16;
 
@@ -40,6 +40,17 @@ function makeFakeEarthTextures(lat: number, lon: number): EarthGroundTextures {
 }
 
 describe("rtl-sdr-airspace scenery", () => {
+  it("keeps a boot /location pin until packed meta catches up", () => {
+    const pin = { lat: -37.669, lon: 144.841 };
+    const held = resolveSceneryReceiver(-33.874, 151.206, pin);
+    expect(held.lat).toBeCloseTo(-37.669, 4);
+    expect(held.lon).toBeCloseTo(144.841, 4);
+    expect(held.pinned).toEqual(pin);
+    const caught = resolveSceneryReceiver(-37.67, 144.84, pin);
+    expect(caught.pinned).toBeNull();
+    expect(caught.lat).toBeCloseTo(-37.67, 4);
+  });
+
   it("retains distinct sweeps, clearing history on band or source changes", () => {
     const history = new SweepHistory();
     let stamp = 0;
