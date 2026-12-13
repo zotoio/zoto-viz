@@ -8,7 +8,7 @@ import {
   RS_WORLD_SPAN,
 } from "./airspace";
 import { LiveryId, mapCallsignToLivery } from "plugins/sdk/rtl-sdr-airspace-livery";
-import { instruments, RS_META_INSTRUMENT, RS_META_SWEEP } from "plugins/sdk/rtl-sdr-spectrum";
+import { instruments, RS_META_INSTRUMENT, RS_META_PEAK_MHZ, RS_META_SWEEP } from "plugins/sdk/rtl-sdr-spectrum";
 import { aircraftColour, harmonyHues } from "./munsell";
 import type { VizDataFrame } from "../../../sdk/viz-contract";
 
@@ -28,7 +28,7 @@ describe("rtl-sdr-airspace pack", () => {
     expect(slots[0]![RS_META_INSTRUMENT]).toBe(view.id);
     expect(slots[0]![RS_META_SWEEP]).toBe(1500);
     expect(slots[5]![63]).toBe(0.98);
-    frame.rtlsdr!.band = "fm";
+    frame.rtlsdr!.band = "ism915";
     const demo = packAirspaceSlots(frame.rtlsdr, frame, opts, 5, 2);
     expect(demo[0]!.slice(0, 3)).toEqual([1, 0, 1]);
     expect(demo[5]!.slice(1).some(v => v > 0.4)).toBe(true);
@@ -39,6 +39,23 @@ describe("rtl-sdr-airspace pack", () => {
     const opts = parseAirspaceOptions({ feed: "adsb", playoutBufferSec: "1" });
     const frame = { t: 1, dt: 1, audio: 0, packets: [], rf: [], talkers: [], headlines: [] };
     expect(packAirspaceSlots(undefined, frame, opts, 1, 2)[0]![RS_META_INSTRUMENT]).toBe(0);
+  });
+
+  it("keeps a measured airband peak out of the playout slot", () => {
+    const opts = parseAirspaceOptions({ feed: "spectrum_airband", playoutBufferSec: "12" });
+    const frame: VizDataFrame = {
+      t: 1, dt: 1, audio: 0, packets: [], rf: [], talkers: [], headlines: [],
+      rtlsdr: {
+        mode: "spectrum", band: "airband", feed: "spectrum_airband", ts: 10,
+        live: true, simulated: false, aircraft: [], receiver: { lat: 0, lon: 0 },
+        spectrum: [0.2, 0.9], stats: { peakMHz: 120.121 },
+      },
+    };
+    const meta = packAirspaceSlots(frame.rtlsdr, frame, opts, 1, 2)[0]!;
+    expect(meta[RS_META_PEAK_MHZ]).toBeCloseTo(120.121);
+    expect(meta[28]).toBe(0);
+    frame.rtlsdr!.stats = { peakMHz: 1090 };
+    expect(packAirspaceSlots(frame.rtlsdr, frame, opts, 1, 2)[0]![RS_META_PEAK_MHZ]).toBe(0);
   });
 
   it("parses playoutBufferSec with a 30s default", () => {

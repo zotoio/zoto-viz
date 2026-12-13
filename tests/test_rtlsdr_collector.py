@@ -75,6 +75,8 @@ def test_feed_mode_file_isolated(core, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("feed", "band", "sweep"), [
+    ("spectrum_airband", "airband", "118M:137M:25k"),
+    ("spectrum_fm", "fm", "87.5M:108M:25k"),
     ("spectrum_dab", "dab", "174M:230M:100k"),
     ("spectrum_tv", "tv", "470M:694M:250k"),
     ("spectrum_900", "cell900", "935M:960M:50k"),
@@ -116,11 +118,13 @@ def test_spectrum_views(core, monkeypatch, feed, band, sweep):
     live = svc.tick()
     assert live["live"] and not live["simulated"]
     assert live["spectrum"] == [0.0] * 62 + [1.0]
+    assert live["stats"]["peakMHz"] == pytest.approx(high - 0.001, abs=1e-6)
     assert svc.tick()["ts"] == live["ts"]  # same sweep, not another row of history
     svc._proc.file.write_text(f"d,t,{low * 1e6},0,100,1,-65,-65\n")
     svc._proc.returncode = 0
     quiet = svc.tick()
     assert quiet["live"] and quiet["spectrum"] == [0.0] * 63
+    assert "peakMHz" not in quiet["stats"]
     svc._proc.returncode = 1
     assert svc.tick()["simulated"]
     svc._proc.returncode = 0

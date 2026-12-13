@@ -24,11 +24,12 @@ export function createAirspaceRadio() {
   panel.hidden = true;
   panel.innerHTML = `
     <strong>Pilot &amp; tower audio</strong>
-    <p>Use an authorized direct audio stream or a second receiver. Audio is independent of aircraft tracking.</p>
+    <p>1090 MHz tracking has no voice. Use a stream you are allowed to hear, or a second receiver. Tuner 0 stays on ADS-B.</p>
     <div class="rs-hud-search-row">
-      <input class="rs-hud-input" type="url" aria-label="ATC stream URL" placeholder="https://… or http://localhost:…" autocomplete="off" spellcheck="false">
+      <input class="rs-hud-input" type="url" aria-label="ATC stream URL" placeholder="https://… or http://127.0.0.1:8771/stream" autocomplete="off" spellcheck="false">
       <button class="rs-hud-chip" type="button">Play</button>
     </div>
+    <button class="rs-hud-chip" type="button" data-radio="local">Radio 2</button>
     <label>Volume <input type="range" min="0" max="100" value="35"></label>
     <span role="status"></span>`;
   const url = panel.querySelector<HTMLInputElement>('input[type="url"]')!;
@@ -116,6 +117,11 @@ export function createAirspaceRadio() {
     });
   }
   play.addEventListener("click", togglePlayback);
+  panel.querySelector<HTMLButtonElement>('[data-radio="local"]')!.addEventListener("click", () => {
+    if (active) return;
+    url.value = "http://127.0.0.1:8771/stream";
+    status.textContent = "Tuner 0 stays on ADS-B. Start the airband helper on dongle 1 or later, then press Play.";
+  });
   url.addEventListener("keydown", e => { if (e.key === "Enter") togglePlayback(); });
   volume.addEventListener("input", () => {
     if (audio) audio.volume = volume.valueAsNumber / 100;

@@ -61,4 +61,15 @@ describe("Airspace radio", () => {
     expect(pause).toHaveBeenCalledTimes(4);
     expect(audio.hasAttribute("src")).toBe(false);
   });
+
+  it("fills the second-receiver address without opening the tuner", () => {
+    const radio = createAirspaceRadio();
+    radio.update("Sydney");
+    const url = radio.panel.querySelector("input")!;
+    radio.panel.querySelector<HTMLButtonElement>('[data-radio="local"]')!.click();
+    expect(url.value).toBe("http://127.0.0.1:8771/stream");
+    expect(radio.panel.textContent).toContain("Tuner 0");
+    expect(radio.button.classList.contains("playing")).toBe(false);
+    radio.dispose();
+  });
 });

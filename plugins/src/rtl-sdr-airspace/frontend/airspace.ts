@@ -28,7 +28,7 @@ import {
   RS_META_WEATHER_OVERRIDE,
   type WeatherOverrideMode,
 } from "plugins/sdk/rtl-sdr-airspace-weather-meta";
-import { instruments, RS_META_INSTRUMENT, RS_META_SWEEP, RS_SPECTRUM_BINS } from "plugins/sdk/rtl-sdr-spectrum";
+import { instruments, RS_META_INSTRUMENT, RS_META_PEAK_MHZ, RS_META_SWEEP, RS_SPECTRUM_BINS } from "plugins/sdk/rtl-sdr-spectrum";
 import { clampPlayoutBufferS, DEFAULT_PLAYOUT_BUFFER_S } from "plugins/sdk/rtl-sdr-airspace-motion";
 import { aircraftColour, harmonyHues, type HarmonyTemplate } from "./munsell";
 
@@ -233,6 +233,9 @@ export function packAirspaceSlots(
     meta[3] = opts.reducedMotion ? 1 : 0;
     meta[7] = aspect;
     meta[RS_META_INSTRUMENT] = instrument.id;
+    const rawPeak = match ? feed.stats?.peakMHz : undefined;
+    meta[RS_META_PEAK_MHZ] = typeof rawPeak === "number"
+      && rawPeak >= instrument.low && rawPeak <= instrument.high ? rawPeak : 0;
     // Epoch seconds lose sweep precision in float32. Keep only a local cycle.
     meta[RS_META_SWEEP] = match && feed.ts ? Math.round((feed.ts % 10000) * 1000) : Math.floor(clock);
     const spec = match ? feed.spectrum : idleSpectrum(instrument.band, Math.floor(clock));
@@ -323,7 +326,19 @@ function packSpectrum(row: number[], bins: number[]): number {
 }
 
 /** Golden sweeps for monitors running without Python plugins. */
-function idleSpectrum(band: VizRtlSdrFeed["band"], t: number): number[] {
+function idleSpectrum(band: NonNullable<VizRtlSdrFeed["band"]>, t: number): number[] {
+  if (band === "airband") {
+    const voices = [7, 21, 24, 40, 44];
+    const on = voices[Math.abs(t) % voices.length]!;
+    return Array.from({ length: RS_SPECTRUM_BINS }, (_, i) => (i === on ? 0.86 : i === on + 1 ? 0.4 : 0.05));
+  }
+  if (band === "fm") {
+    const carriers = new Set([26, 51, 54, 58, 62]);
+    const wobble = 0.04 * Math.sin(t);
+    return Array.from({ length: RS_SPECTRUM_BINS }, (_, i) => (
+      carriers.has(i) ? 0.9 : carriers.has(i - 1) ? 0.45 : 0.08 + wobble
+    ));
+  }
   const period = band === "dab" ? 7 : band === "tv" ? 11 : 13;
   return Array.from({ length: RS_SPECTRUM_BINS }, (_, i) => {
     const x = i % period;

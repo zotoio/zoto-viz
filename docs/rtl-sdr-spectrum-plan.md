@@ -5,9 +5,11 @@ or pass its feed ID to `set_airspace_controls` as `rfFeed`. ADS-B stays the defa
 
 | View / feed ID | Activity source | How to read it |
 | --- | --- | --- |
-| Prism Choir · `spectrum_dab` | VHF Band III, 174–230 MHz. Digital radio multiplexes occupy broad, persistent blocks where DAB/DAB+ is on air. | A stained-glass rosette runs clockwise from 12 o'clock. Stronger bins extend the facets; a second outline holds recent peaks. |
-| Afterglow Range · `spectrum_tv` | UHF 470–694 MHz. Terrestrial TV transmitters produce wide plateaus with gaps between occupied channels. | A sunset landscape stacks consecutive sweeps, low to high frequency from left to right. The brightest front ridge is now; distant ridges are older. |
-| Pulse Loom · `spectrum_900` | 935–960 MHz. The common 900 MHz cellular downlink range carries persistent base-station signals and varying load where deployed. | Light threads run left to right, low frequencies at the bottom. Strength widens and brightens each strand; changes travel down the weave. |
+| Voice Ribbon · `spectrum_airband` | VHF airband, 118–137 MHz at 25 kHz. On the Sydney studio antenna this was the strongest band: bursts around 120, 124–125 and 130–132 MHz. A sweep shows relative power, not words, and it does not name a tower. | Time runs downward. The top row is the newest sweep. Bright marks are short rises above the local floor. |
+| Carrier Skyline · `spectrum_fm` | FM broadcast, 87.5–108 MHz at 25 kHz. The same antenna held steady carriers near 96.1, 104.1, 104.9, 106.5 and 107.7 MHz. | Each bin is a tower. Height is relative power. Carriers that stay up keep their height across recent sweeps. |
+| Prism Choir · `spectrum_dab` | VHF Band III, 174–230 MHz. The Sydney sweep found a stable carrier at 211.58 MHz (digital TV channel 10's range), not a full DAB+ multiplex. Sydney DAB+ sits near 202.9–206.4 MHz and may be weak on an ADS-B antenna. | A stained-glass rosette runs clockwise from 12 o'clock. The gold 211.6 mark is that survey reference, not a decoded station. |
+| Afterglow Range · `spectrum_tv` | UHF 470–694 MHz. Terrestrial TV can make wide plateaus. On the Sydney ADS-B antenna this range was near the noise floor, so a quiet picture can be an honest measurement. | A sunset landscape stacks consecutive sweeps, low to high frequency from left to right. The brightest front ridge is now; distant ridges are older. |
+| Pulse Loom · `spectrum_900` | 935–960 MHz. Where a 900 MHz downlink is strong, base stations hold persistent threads. The Sydney one-shot sweep did not clear the floor here. | Light threads run left to right, low frequencies at the bottom. Strength widens and brightens each strand; changes travel down the weave. |
 
 ## Build sequence
 
@@ -33,6 +35,18 @@ For live measurements, connect an RTL-SDR with a suitable antenna, make `rtl_pow
 3. Press **Play** and adjust volume. Close the panel to keep listening. **Stop**, master sound off, leaving ADS-B or changing receiver stops playback. The browser contacts the source directly; the monitor does not proxy or save the URL in a profile.
 
 The audio source is manually selected and may have its own delay. It is not synchronized to a callsign, and virtual locations do not automatically tune a tower.
+
+## Second receiver, when you add one
+
+One dongle cannot stay on 1090 MHz and listen to 118–137 MHz at the same time. Leave the ADS-B tuner on device 0. When a second RTL-SDR is plugged in, start the helper yourself. It binds to loopback, opens only device 1 or higher, and does not retune if a browser adds a query string:
+
+```bash
+python plugins/src/rtl-sdr-airspace/datasource/airband_audio.py --device 1 --freq 120.5
+```
+
+`--freq` is the civil VHF channel in MHz (118–137, at most three decimal places). You choose it. The Sydney sweep's strongest bin was near 120.121 MHz, but that single pass did not prove it was a tower or that speech was present. Pick the channel you are allowed to monitor.
+
+In the ADS-B view, turn **Sound** on, open **ATC audio**, press **Radio 2**, then **Play**. That fills `http://127.0.0.1:8771/stream`. The page is on the monitor, so 127.0.0.1 is the machine running the browser. Stop the helper with Ctrl-C. It serves one listener at a time and closes `rtl_fm` and `ffmpeg` when the listener goes away. `rtl_fm` and `ffmpeg` must be on `PATH`. The monitor never starts this helper.
 
 ## ADS-B: lights after dark
 

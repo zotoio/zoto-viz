@@ -834,7 +834,7 @@ SET_AIRSPACE_CONTROLS_TOOL: dict[str, Any] = {
     "name": "set_airspace_controls",
     "description": (
         "Configure RTL-SDR Airspace view controls live over the monitor WebSocket patch stream. "
-        "Use to change rfFeed / mode (ADS-B, FM, ISM, Prism Choir/DAB, Afterglow Range/TV, Pulse Loom/900), "
+        "Use to change rfFeed / mode (ADS-B, Voice Ribbon/airband, Carrier Skyline/FM, ISM, Prism Choir/Band III, Afterglow Range/TV, Pulse Loom/900), "
         "cameraMode (auto, overview, follow), "
         "focusAircraft (callsign or ICAO, empty string to clear), showGroundLabels (town names on stalks), "
         "showAircraftLabels (per-aircraft live telemetry tags), weatherOverride, rangeKm (25-150), "

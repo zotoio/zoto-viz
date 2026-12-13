@@ -37,14 +37,15 @@ def _weather_mod() -> Any:
     return mod
 
 
-SpectrumBand = Literal["fm", "ism915", "dab", "tv", "cell900"]
+SpectrumBand = Literal["fm", "ism915", "dab", "tv", "cell900", "airband"]
 BANDS: dict[FeedMode, SpectrumBand] = {
-    "spectrum_fm": "fm", "spectrum_ism": "ism915",
+    "spectrum_airband": "airband", "spectrum_fm": "fm", "spectrum_ism": "ism915",
     "spectrum_dab": "dab", "spectrum_tv": "tv", "spectrum_900": "cell900",
 }
 # MHz endpoints and maximum kHz bin width. Keep the whole band in one sweep.
+# Airband and FM use 25 kHz so a voice or carrier is not smeared across a coarse bin.
 SWEEPS: dict[SpectrumBand, tuple[float, float, int]] = {
-    "fm": (87.5, 108, 200), "ism915": (915, 928, 200),
+    "airband": (118, 137, 25), "fm": (87.5, 108, 25), "ism915": (915, 928, 200),
     "dab": (174, 230, 100), "tv": (470, 694, 250), "cell900": (935, 960, 50),
 }
 
@@ -189,8 +190,7 @@ def parse_aircraft_json(text: str) -> list[dict[str, Any]]:
     return out
 
 
-def parse_rtl_power_csv(text: str, *, band: SpectrumBand | None = None, max_bins: int = 63) -> list[float]:
-    """Peak-pool by frequency, not CSV position: hops can overlap or arrive out of order."""
+def _csv_power_samples(text: str) -> list[tuple[float, float]]:
     samples: list[tuple[float, float]] = []
     for ln in text.splitlines():
         parts = ln.split(",")
@@ -209,6 +209,26 @@ def parse_rtl_power_csv(text: str, *, band: SpectrumBand | None = None, max_bins
                 continue
             if math.isfinite(db):
                 samples.append((start + i * step, db))
+    return samples
+
+
+def spectrum_peak_mhz(text: str, band: SpectrumBand) -> float | None:
+    """Strongest raw bin before the 63-bin display pool. None when the sweep is quiet."""
+    low, high, _ = SWEEPS[band]
+    low_hz, high_hz = low * 1e6, high * 1e6
+    picked = [(hz, db) for hz, db in _csv_power_samples(text) if low_hz <= hz < high_hz]
+    if not picked:
+        return None
+    floor = sorted(db for _, db in picked)[len(picked) // 10]
+    best_hz, best_db = max(picked, key=lambda item: item[1])
+    if best_db - floor < 3:
+        return None
+    return best_hz / 1e6
+
+
+def parse_rtl_power_csv(text: str, *, band: SpectrumBand | None = None, max_bins: int = 63) -> list[float]:
+    """Peak-pool by frequency, not CSV position: hops can overlap or arrive out of order."""
+    samples = _csv_power_samples(text)
     if not samples or max_bins < 1:
         return []
     if band:
@@ -362,15 +382,23 @@ class SimState:
         return rows
 
     def spectrum_fm(self) -> list[float]:
+        """Steady demo carriers. Positions echo a broadcast layout; the view stays labeled DEMO."""
         t = self.phase
-        bins = 96
-        out = [0.0] * bins
-        for i in range(bins):
-            base = 0.18 + 0.12 * math.sin((i / bins) * math.pi * 2.0 + t * 0.4)
-            out[i] = base
-        peak = int(bins * 0.38 + math.sin(t * 0.07) * 3.0)
-        for j in range(max(0, peak - 2), min(bins, peak + 3)):
-            out[j] = min(1.0, out[j] + 0.55 + 0.15 * math.sin(t))
+        out = [0.08 + 0.02 * math.sin(i * 0.2 + t * 0.15) for i in range(63)]
+        for centre in (26, 51, 54, 58, 62):
+            out[centre] = 0.92
+            if centre:
+                out[centre - 1] = max(out[centre - 1], 0.46)
+        return out
+
+    def spectrum_airband(self) -> list[float]:
+        """Short demo bursts. Not a claim about which voice channel is on the air."""
+        voices = (7, 21, 24, 40, 44)
+        out = [0.05] * 63
+        on = voices[int(self.phase) % len(voices)]
+        out[on] = 0.88
+        if on + 1 < 63:
+            out[on + 1] = 0.42
         return out
 
     def spectrum_ism(self) -> list[float]:
@@ -385,6 +413,8 @@ class SimState:
     def spectrum(self, band: SpectrumBand) -> list[float]:
         if band == "fm":
             return self.spectrum_fm()
+        if band == "airband":
+            return self.spectrum_airband()
         if band == "ism915":
             return self.spectrum_ism()
         # Illustrative multiplexes (centre and half-width in display bins).
@@ -449,7 +479,9 @@ def build_payload(
     ac = _serialise_aircraft(aircraft or [])
     spec = list(spectrum or [])
     wmod = _weather_mod()
-    if weather is None and mode in ("spectrum_dab", "spectrum_tv", "spectrum_900"):
+    if weather is None and mode in (
+        "spectrum_airband", "spectrum_fm", "spectrum_dab", "spectrum_tv", "spectrum_900",
+    ):
         weather = wmod.fallback_weather(receiver_lat, receiver_lon)
     if weather is None:
         try:
@@ -505,6 +537,7 @@ class RtlSdrService:
         self._last_stats: dict[str, Any] = {}
         self._sweep_started = 0.0
         self._last_sweep: dict[str, Any] | None = None
+        self._peak_mhz: float | None = None
 
     def _readsb_cmd(self, out_dir: Path) -> list[str]:
         readsb = _tool("readsb")
@@ -541,6 +574,7 @@ class RtlSdrService:
             self._tmpdir = None
         self._json_path = None
         self._last_sweep = None
+        self._peak_mhz = None
         self._mode = None
 
     def set_mode(self, mode: FeedMode) -> None:
@@ -603,11 +637,15 @@ class RtlSdrService:
                     return None
                 _kill_proc(self._proc)
             bins = []
+            peak: float | None = None
             if self._proc.returncode == 0:
                 try:
-                    bins = parse_rtl_power_csv(output.read_text(encoding="ascii"), band=band)
+                    raw = output.read_text(encoding="ascii")
+                    bins = parse_rtl_power_csv(raw, band=band)
+                    peak = spectrum_peak_mhz(raw, band) if bins else None
                 except (OSError, UnicodeError):
                     pass
+            self._peak_mhz = peak
             self._proc = None
         try:
             self._proc = subprocess.Popen(
@@ -671,10 +709,13 @@ class RtlSdrService:
             bins = self._read_spectrum(band) if self._live else []
             if bins is None and self._last_sweep:
                 return self._last_sweep
+            stats: dict[str, Any] = {"warmup": bins is None}
+            if bins and self._peak_mhz is not None:
+                stats["peakMHz"] = round(self._peak_mhz, 3)
             self._last_sweep = build_payload(
                 mode=want, band=band, live=bool(bins), simulated=not bins,
                 spectrum=bins or self._sim.spectrum(band), range_nm=range_nm,
-                stats={"warmup": bins is None},
+                stats=stats,
             )
             return self._last_sweep
 

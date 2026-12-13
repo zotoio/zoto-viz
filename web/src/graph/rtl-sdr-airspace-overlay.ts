@@ -279,6 +279,7 @@ function ensureOverlayStyles(): void {
 .rs-radio-panel p { margin: 6px 0 10px; line-height: 1.45; color: #bbd5ec; }
 .rs-radio-panel label { display: flex; align-items: center; gap: 8px; }
 .rs-radio-panel input[type=range] { flex: 1; accent-color: #75d9ef; }
+.rs-radio-panel [data-radio="local"] { margin-top: 8px; }
 .rs-radio-panel [role=status]:not(:empty) { display: block; margin-top: 6px; color: #9bdff7; }
 .rs-hud-dot {
   width: 7px;

@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { RS_META_SWEEP, RS_SPECTRUM_BINS, type Instrument } from "../../../plugins/sdk/rtl-sdr-spectrum";
+import { BAND_III_HEARTBEAT_MHZ, RS_META_PEAK_MHZ, RS_META_SWEEP, RS_SPECTRUM_BINS, type Instrument } from "../../../plugins/sdk/rtl-sdr-spectrum";
 import type { SlotReader } from "./rtl-sdr-airspace-scenery";
 
 const TAU = Math.PI * 2;
@@ -46,6 +46,15 @@ function halo(c: Pen, x: number, y: number, r: number, color: string): void {
   disc(c, x, y, r, light);
 }
 
+function mhzLabel(n: number): string {
+  const rounded = Math.round(n * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function ticks(view: Instrument, steps: number): string[] {
+  return Array.from({ length: steps + 1 }, (_, i) => mhzLabel(view.low + (view.high - view.low) * i / steps));
+}
+
 function text(c: Pen, s: string, x: number, y: number, size: number, color: string, align: CanvasTextAlign = "left"): void {
   c.fillStyle = color;
   c.font = `500 ${size}px ui-monospace, monospace`;
@@ -53,7 +62,7 @@ function text(c: Pen, s: string, x: number, y: number, size: number, color: stri
   c.fillText(s, x, y);
 }
 
-function prism(c: Pen, w: number, h: number, rows: number[][], bins: number[], t: number): void {
+function prism(c: Pen, w: number, h: number, rows: number[][], bins: number[], t: number, view: Instrument): void {
   const r = Math.min(w * 0.415, h * 0.38);
   c.save();
   c.translate(w / 2, h * 0.52);
@@ -104,12 +113,23 @@ function prism(c: Pen, w: number, h: number, rows: number[][], bins: number[], t
   disc(c, 0, 0, r * 0.041, "#eeffff");
   for (let i = 0; i < 4; i++) {
     const a = i * TAU / 4;
-    text(c, String(174 + i * 14), Math.sin(a) * r * 1.096, 5 - Math.cos(a) * r * 1.09, 15, "#c6ddff", "center");
+    const label = mhzLabel(view.low + (view.high - view.low) * i / 4);
+    text(c, label, Math.sin(a) * r * 1.096, 5 - Math.cos(a) * r * 1.09, 15, "#c6ddff", "center");
+  }
+  if (view.band === "dab") {
+    const u = (BAND_III_HEARTBEAT_MHZ - view.low) / (view.high - view.low);
+    const a = u * TAU;
+    c.save();
+    c.rotate(a);
+    c.fillStyle = "#ffd27a";
+    c.fillRect(-1.2, -r * 1.16, 2.4, 14);
+    c.restore();
+    text(c, "211.6", Math.sin(a) * r * 1.28, 5 - Math.cos(a) * r * 1.28, 14, "#ffd27a", "center");
   }
   c.restore();
 }
 
-function range(c: Pen, w: number, h: number, rows: number[][], bins: number[]): void {
+function range(c: Pen, w: number, h: number, rows: number[][], bins: number[], view: Instrument): void {
   const sky = c.createLinearGradient(0, 0, 0, h * 0.59);
   sky.addColorStop(0, "#120e31");
   sky.addColorStop(0.55, "#60205d");
@@ -156,12 +176,12 @@ function range(c: Pen, w: number, h: number, rows: number[][], bins: number[]): 
     c.fillStyle = mountain;
     c.fill(path);
   }
-  for (let i = 0; i <= 4; i++) {
-    text(c, String(470 + i * 56), w * (0.06 + 0.22 * i), h * 0.885, 15, "#b2e8ff", "center");
+  for (const [i, label] of ticks(view, 4).entries()) {
+    text(c, label, w * (0.06 + 0.22 * i), h * 0.885, 15, "#b2e8ff", "center");
   }
 }
 
-function loom(c: Pen, w: number, h: number, rows: number[][], bins: number[], t: number): void {
+function loom(c: Pen, w: number, h: number, rows: number[][], bins: number[], t: number, view: Instrument): void {
   halo(c, w * 0.34, h * 0.52, h * 0.7, "#083848");
   halo(c, w * 0.72, h * 0.5, h * 0.57, "#342052");
   const start = w * 0.11;
@@ -204,8 +224,69 @@ function loom(c: Pen, w: number, h: number, rows: number[][], bins: number[], t:
     c.globalAlpha = 1;
   });
   c.restore();
-  for (let i = 0; i <= 5; i++) {
-    text(c, String(935 + i * 5), start - 14, h * (0.84 - i * 0.128) + 5, 15, "#b3ddea", "right");
+  for (const [i, label] of ticks(view, 5).entries()) {
+    text(c, label, start - 14, h * (0.84 - i * 0.128) + 5, 15, "#b3ddea", "right");
+  }
+}
+
+function ribbon(c: Pen, w: number, h: number, rows: number[][], bins: number[], view: Instrument): void {
+  const left = w * 0.08;
+  const right = w * 0.96;
+  const top = h * 0.2;
+  const bottom = h * 0.86;
+  c.fillStyle = "#07111f";
+  c.fillRect(left, top, right - left, bottom - top);
+  for (const [i, label] of ticks(view, 4).entries()) {
+    const x = left + (right - left) * i / 4;
+    c.fillStyle = "#8fd0ff24";
+    c.fillRect(x, top, 1, bottom - top);
+    text(c, label, x, bottom + 22, 14, "#b7d7ee", "center");
+  }
+  rows.forEach((row, j) => {
+    const y = top + (j / DEPTH) * (bottom - top);
+    const band = (bottom - top) / DEPTH;
+    const source = j === 0 ? bins : row;
+    source.forEach((level, i) => {
+      if (level < 0.22) return;
+      const x = left + (i / source.length) * (right - left);
+      const bw = (right - left) / source.length;
+      c.fillStyle = `hsla(${24 + level * 18}, 92%, ${46 + level * 28}%, ${0.28 + level * 0.7})`;
+      c.fillRect(x, y, Math.max(2, bw * 1.15), Math.max(2, band * 0.82));
+    });
+  });
+  c.strokeStyle = "#ffe1b8";
+  c.strokeRect(left, top, right - left, (bottom - top) / DEPTH);
+}
+
+function skyline(c: Pen, w: number, h: number, rows: number[][], bins: number[], view: Instrument): void {
+  const dusk = c.createLinearGradient(0, h * 0.12, 0, h * 0.84);
+  dusk.addColorStop(0, "#10182e");
+  dusk.addColorStop(0.62, "#243256");
+  dusk.addColorStop(1, "#c47a48");
+  c.fillStyle = dusk;
+  c.fillRect(0, h * 0.12, w, h * 0.74);
+  const ground = h * 0.8;
+  const left = w * 0.07;
+  const right = w * 0.96;
+  bins.forEach((level, i) => {
+    const hold = Math.max(level, ...rows.slice(0, 8).map(row => row[i] ?? 0));
+    const bw = (right - left) / bins.length;
+    const x = left + i * bw;
+    const bh = hold * h * 0.5;
+    const tower = c.createLinearGradient(0, ground - bh, 0, ground);
+    tower.addColorStop(0, hold > 0.55 ? "#fff1c2" : "#8fd0e8");
+    tower.addColorStop(1, "#1a2744");
+    c.fillStyle = tower;
+    c.fillRect(x + bw * 0.18, ground - bh, bw * 0.64, bh);
+    if (hold > 0.5) {
+      c.fillStyle = "#fff6d0";
+      c.fillRect(x + bw * 0.34, ground - bh + 6, Math.max(1, bw * 0.14), 3);
+    }
+  });
+  c.fillStyle = "#140e18";
+  c.fillRect(0, ground, w, h - ground);
+  for (const [i, label] of ticks(view, 4).entries()) {
+    text(c, label, left + (right - left) * i / 4, ground + 28, 14, "#f0d2b4", "center");
   }
 }
 
@@ -278,9 +359,11 @@ export function createSpectrumStage() {
     c.fillRect(0, 0, width, height);
     c.translate(document.body.dataset.chrome === "left" ? left : 0, top);
     c.lineWidth = 1;
-    if (view.band === "dab") prism(c, w, h, rows, bins, t);
-    else if (view.band === "tv") range(c, w, h, rows, bins);
-    else loom(c, w, h, rows, bins, t);
+    if (view.band === "dab") prism(c, w, h, rows, bins, t, view);
+    else if (view.band === "tv") range(c, w, h, rows, bins, view);
+    else if (view.band === "cell900") loom(c, w, h, rows, bins, t, view);
+    else if (view.band === "airband") ribbon(c, w, h, rows, bins, view);
+    else skyline(c, w, h, rows, bins, view);
 
     const pad = w * 0.05;
     const size = Math.min(19, w / 43, h / 35);
@@ -291,10 +374,18 @@ export function createSpectrumStage() {
     c.fillText(view.title, pad, h * 0.065 + size * 3);
     text(c, live ? "●  LIVE  /  RTL-SDR" : "○  DEMO  /  SIMULATED", w - pad, h * 0.065, size, live ? "#79ffbd" : "#ffd18e", "right");
     const peak = Math.max(...current);
-    const freq = view.low + (current.indexOf(peak) + 0.5) / current.length * (view.high - view.low);
-    text(c, peak > 0 ? `PEAK  ≈ ${freq.toFixed(1)} MHz` : "QUIET", w - pad, h * 0.065 + size * 1.9, size, "#e7efff", "right");
-    const guide = view.band === "dab" ? "CLOCKWISE  /  8-SWEEP PEAK HOLD"
-      : view.band === "tv" ? "FRONT RIDGE  /  LATEST SWEEP" : "LOW → HIGH  /  BOTTOM TO TOP";
+    const marked = read(0, RS_META_PEAK_MHZ);
+    const precise = marked >= view.low && marked <= view.high;
+    const freq = precise
+      ? marked
+      : view.low + (current.indexOf(peak) + 0.5) / current.length * (view.high - view.low);
+    const digits = precise && view.band === "airband" ? 3 : 1;
+    text(c, peak > 0 ? `PEAK  ≈ ${freq.toFixed(digits)} MHz` : "QUIET", w - pad, h * 0.065 + size * 1.9, size, "#e7efff", "right");
+    const guide = view.band === "dab" ? "CLOCKWISE  /  211.6 MARK IS A SURVEY REFERENCE"
+      : view.band === "tv" ? "FRONT RIDGE  /  LATEST SWEEP"
+      : view.band === "airband" ? "NEWEST ROW ON TOP  /  BURSTS FADE DOWNWARD"
+      : view.band === "fm" ? "TOWER HEIGHT  /  STEADY CARRIERS"
+      : "LOW → HIGH  /  BOTTOM TO TOP";
     text(c, guide, pad, h * 0.95, size * 0.86, accent);
     text(c, "RELATIVE POWER", w - pad, h * 0.95, size * 0.86, "#c2cbe5", "right");
     c.restore();
