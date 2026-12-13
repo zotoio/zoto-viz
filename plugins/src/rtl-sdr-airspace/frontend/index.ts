@@ -1,9 +1,7 @@
 import type { VizDataFrame, VizPresentTick } from "../../../sdk/viz-contract";
 import { getVizZoto } from "../../../sdk/viz-zoto";
 import {
-  feedModeFromConfig,
   ingestRtlFeed,
-  mapConfigFeedToApi,
   packAirspaceSlots,
   parseAirspaceOptions,
   resetAirspaceTracks,
@@ -15,31 +13,10 @@ const host = getVizZoto();
 
 let opts: AirspaceOptions = parseAirspaceOptions({});
 let liveFrame: VizDataFrame | null = null;
-let lastConfigFeed = "";
 let lastPresentMs = 0;
-
-async function persistFeed(feed: string): Promise<void> {
-  // Sandbox iframes run with opaque origin + connect-src 'none' CSP; skip doomed network PUT there.
-  if (typeof location !== "undefined" && location.origin === "null") return;
-  const api = mapConfigFeedToApi(feed);
-  try {
-    await fetch(`/api/plugins/rtl-sdr-airspace/rtlsdr-feed`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ feed: api }),
-    });
-  } catch {
-    /* monitor may be offline — viz still runs on idle/sim */
-  }
-}
 
 function applyConfig(cfg: Record<string, string>): void {
   opts = parseAirspaceOptions(cfg);
-  const f = feedModeFromConfig(opts);
-  if (f !== lastConfigFeed) {
-    lastConfigFeed = f;
-    void persistFeed(f);
-  }
 }
 
 host.onConfig = (cfg) => applyConfig(cfg);
@@ -69,7 +46,6 @@ host.onPresent = (tick: VizPresentTick) => {
   for (let s = 0; s < slots.length; s++) host.writeBuffer(s, slots[s]!);
 
   const h = harmonyHues(opts.harmony as HarmonyTemplate)[0]! / 100;
-  host.writeUniform("uBright", feed?.live && !feed.simulated ? 0.95 : 0.82);
   host.writeUniform("uOpacity", feed?.mode === "spectrum" ? 0.92 : 0.88);
   host.writeUniform("uAudio", liveFrame.audio);
   host.writeUniform("uAccent", [0.45 + h * 0.2, 0.55, 0.92]);

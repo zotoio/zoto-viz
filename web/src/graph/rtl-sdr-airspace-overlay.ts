@@ -448,6 +448,7 @@ export type AirspaceOverlayController = {
     surfaceYAt: (wx: number, wz: number) => number;
     hud: AirspaceHudStatus;
   }): number[];
+  setHidden(hidden: boolean): void;
   dispose(): void;
 };
 
@@ -1003,6 +1004,9 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     syncPlaces,
     getPlaces: () => places,
     render,
+    setHidden(hidden) {
+      if (rootEl) rootEl.hidden = hidden;
+    },
     dispose,
   };
 }

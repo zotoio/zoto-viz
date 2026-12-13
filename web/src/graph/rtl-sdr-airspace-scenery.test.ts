@@ -2,6 +2,8 @@ import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import type { EarthGroundTextures } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
 import { RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import { instruments, RS_META_INSTRUMENT, RS_META_SWEEP } from "../../../plugins/sdk/rtl-sdr-spectrum";
+import { SweepHistory } from "./rtl-sdr-spectrum";
 import { mockPartial } from "../../test-support/mock-partial";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import { createAircraftPool, syncAircraftVisual, updateAircraftLighting } from "./rtl-sdr-airspace-aircraft";
@@ -30,6 +32,22 @@ function makeFakeEarthTextures(lat: number, lon: number): EarthGroundTextures {
 }
 
 describe("rtl-sdr-airspace scenery", () => {
+  it("retains distinct sweeps, clearing history on band or source changes", () => {
+    const history = new SweepHistory();
+    let stamp = 0;
+    const read = (slot: number, i: number) => slot === 0 && i === RS_META_SWEEP ? stamp : 1;
+    for (; stamp < 100; stamp++) {
+      expect(history.push(instruments[0], true, read)).toBe(true);
+      expect(history.push(instruments[0], true, read)).toBe(false);
+    }
+    expect(history.rows.length).toBe(24);
+    history.push(instruments[1], true, read);
+    expect(history.rows.length).toBe(1);
+    stamp++;
+    history.push(instruments[1], false, read);
+    expect(history.rows.length).toBe(1);
+  });
+
   it("shows aircraft ground rings and tapered contrail ribbons when air slots carry traffic", () => {
     const sc = buildRtlSdrAirspaceScenery();
     expect(sc.root.name).toBe("rtl-sdr-airspace-scenery");
@@ -320,6 +338,19 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     expect(stalks.visible).toBe(false);
     expect(stalks.geometry.drawRange.count).toBe(0);
     expect((acTags[0] as HTMLElement).style.display).toBe("none");
+
+    for (const view of instruments) {
+      slots[0]![RS_META_INSTRUMENT] = view.id;
+      sc.update(read, 1 / 60);
+      updateOverlay(cam, container);
+      expect(sc.root.getObjectByName("spectrum-instrument")!.visible).toBe(true);
+      expect(sc.root.getObjectByName("airspace-globe")!.visible).toBe(false);
+      expect(hudBadge!.closest("[hidden]")).not.toBeNull();
+    }
+    slots[0]![RS_META_INSTRUMENT] = 0;
+    sc.update(read, 1 / 60);
+    expect(sc.root.getObjectByName("airspace-globe")!.visible).toBe(true);
+    expect(hudBadge!.closest("[hidden]")).toBeNull();
 
     sc.dispose();
     container.remove();

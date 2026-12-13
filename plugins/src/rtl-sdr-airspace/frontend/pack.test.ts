@@ -8,10 +8,33 @@ import {
   RS_WORLD_SPAN,
 } from "./airspace";
 import { LiveryId, mapCallsignToLivery } from "plugins/sdk/rtl-sdr-airspace-livery";
+import { instruments, RS_META_INSTRUMENT, RS_META_SWEEP } from "plugins/sdk/rtl-sdr-spectrum";
 import { aircraftColour, harmonyHues } from "./munsell";
 import type { VizDataFrame } from "../../../sdk/viz-contract";
 
 describe("rtl-sdr-airspace pack", () => {
+  it.each(instruments)("packs the entire $band band and substitutes only labeled demos", (view) => {
+    const opts = parseAirspaceOptions({ feed: view.feed, reducedMotion: "true" });
+    const frame: VizDataFrame = {
+      t: 1, dt: 1, audio: 0, packets: [], rf: [], talkers: [], headlines: [],
+      rtlsdr: {
+        mode: "spectrum", band: view.band, feed: view.feed, ts: 1800000001.5,
+        live: true, simulated: false, aircraft: [], receiver: { lat: 0, lon: 0 },
+        spectrum: [...new Array(127).fill(0), 0.98],
+      },
+    };
+    const slots = packAirspaceSlots(frame.rtlsdr, frame, opts, 5, 2);
+    expect(slots[0]!.slice(0, 6)).toEqual([1, 1, 0, 1, 0, 63]);
+    expect(slots[0]![RS_META_INSTRUMENT]).toBe(view.id);
+    expect(slots[0]![RS_META_SWEEP]).toBe(1500);
+    expect(slots[5]![63]).toBe(0.98);
+    frame.rtlsdr!.band = "fm";
+    const demo = packAirspaceSlots(frame.rtlsdr, frame, opts, 5, 2);
+    expect(demo[0]!.slice(0, 3)).toEqual([1, 0, 1]);
+    expect(demo[5]!.slice(1).some(v => v > 0.4)).toBe(true);
+    expect(packAirspaceSlots(undefined, frame, opts, 6, 2)[5]).not.toEqual(demo[5]);
+  });
+
   it("eases aircraft tracks without popping", () => {
     resetAirspaceTracks();
     const opts = parseAirspaceOptions({ harmony: "Y", reducedMotion: "true", feed: "adsb" });
