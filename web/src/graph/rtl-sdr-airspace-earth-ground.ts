@@ -298,10 +298,21 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     const r = Math.hypot(worldX, worldZ);
 
     // Prefer crisp inner DEM inside ~92% of the inner disc; blend to mid DEM across the seam.
+    // When mid DEM is present, sample inner untapered so the blend weight is applied once
+    // (avoid a circular depression from double-tapering identical heightfields).
     if (elevRgba && elevW > 0 && elevH > 0 && r <= innerHalf) {
-      const inner = sampleHeightfieldWorld(elevRgba, elevW, elevH, worldX, worldZ, activeInnerSpan, 0.88);
-      if (r <= innerHalf * 0.88 || !midElevRgba) return inner;
-      const mid = sampleHeightfieldWorld(midElevRgba, midElevW, midElevH, worldX, worldZ, activeMidSpan, 0.78);
+      const blending = r > innerHalf * 0.88 && !!midElevRgba;
+      const inner = sampleHeightfieldWorld(
+        elevRgba,
+        elevW,
+        elevH,
+        worldX,
+        worldZ,
+        activeInnerSpan,
+        blending ? 1 : 0.88,
+      );
+      if (!blending) return inner;
+      const mid = sampleHeightfieldWorld(midElevRgba!, midElevW, midElevH, worldX, worldZ, activeMidSpan, 0.78);
       const t = (r / innerHalf - 0.88) / 0.12;
       return inner * (1 - t) + mid * t;
     }

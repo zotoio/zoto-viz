@@ -120,6 +120,25 @@ describe("rtl-sdr-airspace terrain helpers", () => {
     geo.dispose();
   });
 
+  it("does not double-taper when blending untapered inner samples (rimStart >= 1)", () => {
+    const spanWorld = 800;
+    const rgba = new Uint8ClampedArray(4 * 4 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      const [r, g, b] = encodeTerrariumRgb(500);
+      rgba[i] = r;
+      rgba[i + 1] = g;
+      rgba[i + 2] = b;
+      rgba[i + 3] = 255;
+    }
+    const full = elevationMetresToWorldRelief(500);
+    // At 94% of half-span with rimStart=1, height stays full (blend applies the only fade).
+    const nearRim = sampleHeightfieldWorld(rgba, 4, 4, spanWorld * 0.47, 0, spanWorld, 1);
+    expect(nearRim).toBeCloseTo(full, 5);
+    // With rimStart=0.88 the same point would already be partially tapered.
+    const tapered = sampleHeightfieldWorld(rgba, 4, 4, spanWorld * 0.47, 0, spanWorld, 0.88);
+    expect(tapered).toBeLessThan(full * 0.9);
+  });
+
   it("configures satellite textures with mipmaps and anisotropy for horizon grazing angles", () => {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 8;

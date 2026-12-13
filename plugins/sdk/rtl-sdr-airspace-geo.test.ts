@@ -85,6 +85,16 @@ describe("rtl-sdr-airspace curved Earth & altitude calibration", () => {
     expect(zOuter).toBeGreaterThanOrEqual(4);
   });
 
+  it("drops below preferred minZoom at high latitudes so the tile budget is never exceeded", () => {
+    // Longyearbyen: metres-per-pixel collapses; z≥11 cannot fit 60 km in 81 tiles.
+    const zPolar = pickEarthZoom(78.2232, 60_000, 81, 11);
+    expect(zPolar).toBeLessThan(11);
+    expect(zPolar).toBeGreaterThanOrEqual(4);
+    const mpp = (156543.03392 * Math.cos((78.2232 * Math.PI) / 180)) / 2 ** zPolar;
+    const tilesAcross = Math.ceil(60_000 / (mpp * 256)) + 1;
+    expect(tilesAcross * tilesAcross).toBeLessThanOrEqual(81);
+  });
+
   it("keeps linear horizontal motion out to 1.12× range with a soft opacity fade (no boundary pile-up)", () => {
     const span = RS_HORIZ_METRES;
     // Inside range: identity

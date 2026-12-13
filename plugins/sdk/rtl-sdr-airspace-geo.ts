@@ -138,15 +138,21 @@ export function metresPerPixel(lat: number, zoom: number): number {
   return (156543.03392 * Math.cos((lat * Math.PI) / 180)) / 2 ** zoom;
 }
 
-/** WebMercator tile grid covering a square span (metres) around origin lat/lon. */
+/**
+ * WebMercator tile zoom covering a square span (metres) around origin lat/lon.
+ * Returns the highest zoom whose tile count fits `maxTiles`. `minZoom` is retained for
+ * call-site documentation / back-compat but is not a hard floor — polar latitudes shrink
+ * metres-per-pixel sharply, so the helper will drop as low as zoom 4 to honour the budget.
+ */
 export function pickEarthZoom(lat: number, spanM: number, maxTiles = 28, minZoom = 8): number {
-  const lo = Math.max(2, Math.min(16, Math.round(minZoom)));
-  for (let z = 16; z >= lo; z--) {
+  void minZoom;
+  const floor = 4;
+  for (let z = 16; z >= floor; z--) {
     const mpp = metresPerPixel(lat, z);
     const tilesAcross = Math.ceil(spanM / (mpp * 256)) + 1;
     if (tilesAcross * tilesAcross <= maxTiles) return z;
   }
-  return lo;
+  return floor;
 }
 
 export function tilesForSpan(

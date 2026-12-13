@@ -160,12 +160,18 @@ type StitchGrid = {
   halfPx: number;
 };
 
-function planStitchGrid(lat: number, lon: number, spanM: number, zoom: number): StitchGrid {
+function planStitchGrid(lat: number, lon: number, spanM: number, zoom: number, maxTiles?: number): StitchGrid {
   const mpp = metresPerPixel(lat, zoom);
   const halfPx = (spanM / mpp) * 0.5;
-  const halfTiles = halfPx / TILE_SIZE;
+  let halfTiles = halfPx / TILE_SIZE;
   const center = latLonToTileFrac(lat, lon, zoom);
   const n = 2 ** zoom;
+  // Hard cap the planned grid so a bad zoom never allocates huge intermediate canvases.
+  if (typeof maxTiles === "number" && maxTiles > 0) {
+    const maxAcross = Math.max(1, Math.floor(Math.sqrt(maxTiles)));
+    const maxHalf = Math.max(0.5, (maxAcross - 1) / 2);
+    halfTiles = Math.min(halfTiles, maxHalf);
+  }
   const minTx = Math.floor(center.x - halfTiles);
   const maxTx = Math.floor(center.x + halfTiles);
   const minTy = Math.max(0, Math.floor(center.y - halfTiles));
@@ -193,10 +199,10 @@ export async function stitchEarthImageryRing(
 ): Promise<HTMLCanvasElement> {
   const outSize = opts?.outSize ?? RING_IMAGERY_OUT_SIZE;
   const kind = opts?.kind ?? "imagery";
-  const requestedZoom =
-    opts?.zoom ?? pickEarthZoom(lat, spanM, opts?.maxTiles ?? 12, opts?.minZoom ?? 4);
+  const maxTiles = opts?.maxTiles ?? 12;
+  const requestedZoom = opts?.zoom ?? pickEarthZoom(lat, spanM, maxTiles, opts?.minZoom ?? 4);
   const zoom = kind === "lights" ? Math.min(8, requestedZoom) : requestedZoom;
-  const grid = planStitchGrid(lat, lon, spanM, zoom);
+  const grid = planStitchGrid(lat, lon, spanM, zoom, maxTiles);
   const n = 2 ** zoom;
 
   const urlFor = opts?.tileUrl ?? defaultEarthTileUrl;
@@ -261,8 +267,9 @@ export async function stitchEarthElevationRing(
   },
 ): Promise<HTMLCanvasElement> {
   const outSize = opts?.outSize ?? MID_ELEVATION_OUT_SIZE;
-  const zoom = opts?.zoom ?? pickEarthZoom(lat, spanM, opts?.maxTiles ?? RS_EARTH_MAX_TILES, opts?.minZoom ?? 8);
-  const grid = planStitchGrid(lat, lon, spanM, zoom);
+  const maxTiles = opts?.maxTiles ?? RS_EARTH_MAX_TILES;
+  const zoom = opts?.zoom ?? pickEarthZoom(lat, spanM, maxTiles, opts?.minZoom ?? 8);
+  const grid = planStitchGrid(lat, lon, spanM, zoom, maxTiles);
   const n = 2 ** zoom;
   const urlFor = opts?.tileUrl ?? defaultEarthTileUrl;
 
@@ -329,7 +336,7 @@ export async function stitchEarthGround(
   opts?: { tileUrl?: EarthTileUrlBuilder; signal?: AbortSignal; zoom?: number; includeOuterRings?: boolean },
 ): Promise<EarthGroundTextures> {
   const zoom = opts?.zoom ?? pickEarthZoom(lat, spanM, RS_EARTH_MAX_TILES_INNER, 11);
-  const grid = planStitchGrid(lat, lon, spanM, zoom);
+  const grid = planStitchGrid(lat, lon, spanM, zoom, RS_EARTH_MAX_TILES_INNER);
   const n = 2 ** zoom;
 
   const urlFor = opts?.tileUrl ?? defaultEarthTileUrl;
