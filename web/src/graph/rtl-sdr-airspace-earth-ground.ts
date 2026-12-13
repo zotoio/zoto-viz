@@ -116,9 +116,19 @@ export type ShadeNightLightsOpts = {
   /** Pixel width of the lights canvas (required for neighbour bloom + airports). */
   width?: number;
   height?: number;
+  /**
+   * Ground-span diameter in metres for this LOD ring. Used so airport runway marks keep a
+   * consistent physical length across near/mid/far canvases (not a canvas-fraction).
+   */
+  spanM?: number;
   /** Optional runway / apron accents near the configured airport. */
   airports?: readonly NightLightAirport[];
 };
+
+/** Nominal half-runway length in metres at `scale === 1` (full strip ≈ 3.6 km). */
+const AIRPORT_RUNWAY_HALF_LEN_M = 1_800;
+/** Nominal half-runway width in metres at `scale === 1`. */
+const AIRPORT_RUNWAY_HALF_WID_M = 28;
 
 /** Stable 0..1 hash from a pixel index — baked once, never time-varying (no flicker). */
 function nightHash01(pixelIndex: number, salt = 0): number {
@@ -290,7 +300,7 @@ export function shadeNightLights(
   }
 
   if (opts?.airports?.length && width * height * 4 >= n) {
-    paintAirportNightLights(out, width, height, opts.airports, aerialWarmth);
+    paintAirportNightLights(out, width, height, opts.airports, aerialWarmth, opts.spanM);
   }
 
   for (let i = 0, p = 0; i < n; i += 4, p += 3) {
@@ -315,26 +325,37 @@ export function shadeNightLights(
   return glowCount > 0 ? Math.min(1, glowSum / glowCount) : 0;
 }
 
-/** Paint cool runway edge lights + warm apron cluster for nearby airports. */
+/**
+ * Paint cool runway edge lights + warm apron cluster for nearby airports.
+ * `headingDeg` is clockwise from north; canvas axes are +U east / +V south, so the
+ * runway direction is `(sin θ, −cos θ)`. Lengths are derived from physical metres via
+ * `spanM / width` so the same airport stays ~3.6 km across every LOD ring.
+ */
 export function paintAirportNightLights(
   outRgb: Float32Array,
   width: number,
   height: number,
   airports: readonly NightLightAirport[],
   aerialWarmth = 0,
+  spanM?: number,
 ): void {
   const fade = 1 - aerialWarmth * 0.35;
+  const span = Math.max(1_000, spanM ?? width * 30);
+  const metresPerPx = span / Math.max(1, width);
   for (const ap of airports) {
     const cx = Math.round(ap.u * (width - 1));
     const cy = Math.round(ap.v * (height - 1));
     if (cx < 2 || cy < 2 || cx >= width - 2 || cy >= height - 2) continue;
     const scale = Math.max(0.45, Math.min(1.8, ap.scale ?? 1));
     const heading = ((ap.headingDeg ?? 70) * Math.PI) / 180;
-    const ca = Math.cos(heading);
-    const sa = Math.sin(heading);
-    // Runway length / width in pixels (relative to canvas — keeps marks tiny on far LODs).
-    const halfLen = Math.max(6, Math.round(Math.min(width, height) * 0.028 * scale));
-    const halfWid = Math.max(1, Math.round(1.2 * scale));
+    // Compass CW-from-north → canvas east/south unit vector.
+    const east = Math.sin(heading);
+    const south = -Math.cos(heading);
+    // Perpendicular (heading + 90°) for edge lights / apron offset.
+    const perpE = Math.cos(heading);
+    const perpS = Math.sin(heading);
+    const halfLen = Math.max(4, Math.round((AIRPORT_RUNWAY_HALF_LEN_M * scale) / metresPerPx));
+    const halfWid = Math.max(1, Math.round((AIRPORT_RUNWAY_HALF_WID_M * scale) / metresPerPx));
 
     const setPx = (x: number, y: number, r: number, g: number, b: number) => {
       if (x < 0 || y < 0 || x >= width || y >= height) return;
@@ -346,18 +367,30 @@ export function paintAirportNightLights(
 
     // Runway centreline + edge LEDs (cool white).
     for (let t = -halfLen; t <= halfLen; t++) {
-      const bx = cx + ca * t;
-      const by = cy + sa * t;
+      const bx = cx + east * t;
+      const by = cy + south * t;
       const onEdge = Math.abs(t) % 3 === 0;
       const bright = onEdge ? 1.15 * fade : 0.55 * fade;
       setPx(Math.round(bx), Math.round(by), 0.85 * bright, 0.9 * bright, 1.0 * bright);
-      setPx(Math.round(bx - sa * halfWid), Math.round(by + ca * halfWid), 0.7 * bright, 0.78 * bright, 0.95 * bright);
-      setPx(Math.round(bx + sa * halfWid), Math.round(by - ca * halfWid), 0.7 * bright, 0.78 * bright, 0.95 * bright);
+      setPx(
+        Math.round(bx - perpE * halfWid),
+        Math.round(by - perpS * halfWid),
+        0.7 * bright,
+        0.78 * bright,
+        0.95 * bright,
+      );
+      setPx(
+        Math.round(bx + perpE * halfWid),
+        Math.round(by + perpS * halfWid),
+        0.7 * bright,
+        0.78 * bright,
+        0.95 * bright,
+      );
     }
     // Warm apron / terminal pad beside the mid-runway.
-    const apronR = Math.max(3, Math.round(4.5 * scale));
-    const ox = Math.round(cx - sa * (halfWid + apronR * 0.8));
-    const oy = Math.round(cy + ca * (halfWid + apronR * 0.8));
+    const apronR = Math.max(2, Math.round((120 * scale) / metresPerPx));
+    const ox = Math.round(cx - perpE * (halfWid + apronR * 0.8));
+    const oy = Math.round(cy - perpS * (halfWid + apronR * 0.8));
     for (let dy = -apronR; dy <= apronR; dy++) {
       for (let dx = -apronR; dx <= apronR; dx++) {
         if (dx * dx + dy * dy > apronR * apronR) continue;
@@ -799,6 +832,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     const glow = shadeNightLights(pixels.data, ground, {
       width: canvas.width,
       height: canvas.height,
+      spanM: span,
       aerialWarmth,
       allowProcedural: true,
       airports,

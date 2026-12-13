@@ -13,6 +13,7 @@ import {
   classifyGroundNightMask,
   createEarthGroundScenery,
   nightLightAirportsForReceiver,
+  paintAirportNightLights,
   shadeNightLights,
 } from "./rtl-sdr-airspace-earth-ground";
 import { buildRtlSdrAirspaceScenery } from "./rtl-sdr-airspace-scenery";
@@ -223,6 +224,39 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
   it("resolves Tan Son Nhat (SGN) inside a Ho Chi Minh City ground span", () => {
     const airports = nightLightAirportsForReceiver(10.8231, 106.6297, 60_000);
     expect(airports.some((a) => a.u > 0.4 && a.u < 0.7 && a.v > 0.3 && a.v < 0.7)).toBe(true);
+  });
+
+  it("paints runway marks with compass heading and consistent physical length across spans", () => {
+    const w = 256;
+    const h = 256;
+    const paint = (spanM: number) => {
+      const out = new Float32Array(w * h * 3);
+      paintAirportNightLights(
+        out,
+        w,
+        h,
+        [{ u: 0.5, v: 0.5, headingDeg: 90, scale: 1 }],
+        0,
+        spanM,
+      );
+      return out;
+    };
+    const near = paint(60_000);
+    const mid = paint(400_000);
+    // heading 90° (east) → lights extend along +U, not +V
+    const c = ((h / 2) | 0) * w + ((w / 2) | 0);
+    const east = near[(c + 8) * 3]! + near[(c + 8) * 3 + 1]! + near[(c + 8) * 3 + 2]!;
+    const south = near[(c + 8 * w) * 3]! + near[(c + 8 * w) * 3 + 1]! + near[(c + 8 * w) * 3 + 2]!;
+    expect(east).toBeGreaterThan(south);
+
+    const litCount = (buf: Float32Array) => {
+      let n = 0;
+      for (let i = 0; i < buf.length; i += 3) if (buf[i]! + buf[i + 1]! + buf[i + 2]! > 0.2) n += 1;
+      return n;
+    };
+    // Mid span (coarser m/px) must paint fewer pixels for the same physical runway.
+    expect(litCount(mid)).toBeLessThan(litCount(near));
+    expect(litCount(mid)).toBeGreaterThan(4);
   });
 
   it("reddens and dims far-ring lights via aerialWarmth without changing near determinism", () => {
