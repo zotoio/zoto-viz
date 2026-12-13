@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 WEATHER_CACHE_SEC = 600
+# Absolute max age before a stale cached entry is discarded (repeated refresh failures).
+WEATHER_MAX_STALE_SEC = 1800.0
 WEATHER_NEG_CACHE_SEC = 45.0
 FETCH_TIMEOUT_S = 3.5
 _MEM_WEATHER: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -131,6 +133,28 @@ def _weather_key(lat: float, lon: float) -> str:
     return f"{lat:.3f},{lon:.3f}"
 
 
+def _with_live_solar(weather: dict[str, Any], lat: float, lon: float, ts: float) -> dict[str, Any]:
+    """Recompute solarElevationDeg / isDay from *now* so a daytime cache never freezes into night."""
+    out = dict(weather)
+    el = solar_elevation_deg(lat, lon, ts)
+    out["solarElevationDeg"] = el
+    out["isDay"] = el > -6.0
+    return out
+
+
+def _return_cached(
+    cached_at: float,
+    weather: dict[str, Any],
+    lat: float,
+    lon: float,
+    ts: float,
+) -> dict[str, Any]:
+    """Serve a cache hit with live solar, or fall back when the entry is too stale."""
+    if ts - cached_at > WEATHER_MAX_STALE_SEC:
+        return fallback_weather(lat, lon, ts)
+    return _with_live_solar(weather, lat, lon, ts)
+
+
 def _fetch_weather_network(lat: float, lon: float, ts: float) -> dict[str, Any]:
     """Blocking Open-Meteo fetch used by the background refresher (never call on the event loop)."""
     params = urllib.parse.urlencode(
@@ -199,25 +223,26 @@ def fetch_weather(lat: float, lon: float, *, now: float | None = None) -> dict[s
     ts = now if now is not None else time.time()
     key = _weather_key(lat, lon)
 
-    # 1. Fresh in-memory hit
+    # 1. Fresh in-memory hit (always refresh solar elevation / isDay)
     with _WEATHER_LOCK:
         mem = _MEM_WEATHER.get(key)
         if mem and ts - mem[0] < WEATHER_CACHE_SEC:
-            return dict(mem[1])
+            return _return_cached(mem[0], mem[1], lat, lon, ts)
         in_neg = key in _MEM_NEG and (ts - _MEM_NEG[key]) < WEATHER_NEG_CACHE_SEC
 
     # 2. Disk cache (also seed memory)
-    disk_weather: dict[str, Any] | None = None
+    disk_hit: tuple[float, dict[str, Any]] | None = None
     cache = _weather_cache_path(lat, lon)
     if cache.is_file():
         try:
             hit = json.loads(cache.read_text(encoding="utf-8"))
-            if isinstance(hit, dict) and ts - float(hit.get("cachedAt") or 0) < WEATHER_CACHE_SEC:
+            cached_at = float(hit.get("cachedAt") or 0) if isinstance(hit, dict) else 0.0
+            if isinstance(hit, dict) and ts - cached_at < WEATHER_CACHE_SEC:
                 w = hit.get("weather")
                 if isinstance(w, dict):
-                    disk_weather = w
+                    disk_hit = (cached_at, w)
                     with _WEATHER_LOCK:
-                        _MEM_WEATHER[key] = (float(hit.get("cachedAt") or ts), w)
+                        _MEM_WEATHER[key] = (cached_at, w)
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             pass
 
@@ -231,12 +256,14 @@ def fetch_weather(lat: float, lon: float, *, now: float | None = None) -> dict[s
     if should_spawn:
         threading.Thread(target=_weather_worker, args=(key, lat, lon), daemon=True).start()
 
-    if disk_weather is not None:
-        return dict(disk_weather)
+    if disk_hit is not None:
+        return _return_cached(disk_hit[0], disk_hit[1], lat, lon, ts)
     with _WEATHER_LOCK:
         mem = _MEM_WEATHER.get(key)
         if mem:
-            return dict(mem[1])
+            # May be older than WEATHER_CACHE_SEC (refresh in flight / failed) — still
+            # recompute solar, and fall back when past WEATHER_MAX_STALE_SEC.
+            return _return_cached(mem[0], mem[1], lat, lon, ts)
     return fallback_weather(lat, lon, ts)
 
 

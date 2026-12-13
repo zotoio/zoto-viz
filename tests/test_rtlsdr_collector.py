@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -322,6 +323,100 @@ def test_weather_fallback_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     w = mod.fetch_weather(-12.3456, 178.9012)
     assert w["source"] == "fallback"
     assert "weatherCode" in w
+
+
+def test_weather_cache_hit_recomputes_solar_elevation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cached Open-Meteo payload must not freeze daytime solarElevationDeg into the night."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    wpath = ROOT / "plugins" / "src" / "rtl-sdr-airspace" / "datasource" / "weather.py"
+    spec = importlib.util.spec_from_file_location("rtl_weather_cache_solar", wpath)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod._MEM_WEATHER.clear()
+    mod._MEM_NEG.clear()
+    mod._WEATHER_INFLIGHT.clear()
+
+    lat, lon = -33.874, 151.206
+    # Sydney summer: 12:00 AEDT (UTC+11) and 20:37 AEDT (past civil twilight)
+    day_ts = datetime(2026, 12, 13, 1, 0, tzinfo=timezone.utc).timestamp()
+    night_ts = datetime(2026, 12, 13, 9, 37, tzinfo=timezone.utc).timestamp()
+    day_el = mod.solar_elevation_deg(lat, lon, day_ts)
+    night_el = mod.solar_elevation_deg(lat, lon, night_ts)
+    assert day_el > 0
+    assert night_el < 0
+
+    cached = {
+        "weatherCode": 0,
+        "cloudCover": 10.0,
+        "isDay": True,
+        "precipMm": 0.0,
+        "visibilityM": 20_000.0,
+        "windSpeedKmh": 12.0,
+        "solarElevationDeg": day_el,
+        "description": "Clear",
+        "source": "open-meteo",
+        "ts": day_ts,
+    }
+    with mod._WEATHER_LOCK:
+        mod._MEM_WEATHER[mod._weather_key(lat, lon)] = (night_ts - 60.0, cached)
+
+    def boom(*_a, **_k):
+        raise OSError("offline")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
+    out = mod.fetch_weather(lat, lon, now=night_ts)
+    assert out["source"] == "open-meteo"
+    assert out["solarElevationDeg"] == pytest.approx(night_el, abs=0.05)
+    assert out["isDay"] is False
+    assert out["solarElevationDeg"] != pytest.approx(day_el, abs=1.0)
+
+
+def test_weather_stale_cache_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    wpath = ROOT / "plugins" / "src" / "rtl-sdr-airspace" / "datasource" / "weather.py"
+    spec = importlib.util.spec_from_file_location("rtl_weather_stale", wpath)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod._MEM_WEATHER.clear()
+    mod._MEM_NEG.clear()
+    mod._WEATHER_INFLIGHT.clear()
+
+    lat, lon = -33.874, 151.206
+    now = 2_000_000_000.0
+    stale_at = now - (mod.WEATHER_MAX_STALE_SEC + 120.0)
+    with mod._WEATHER_LOCK:
+        mod._MEM_WEATHER[mod._weather_key(lat, lon)] = (
+            stale_at,
+            {
+                "weatherCode": 0,
+                "cloudCover": 10.0,
+                "isDay": True,
+                "precipMm": 0.0,
+                "visibilityM": 20_000.0,
+                "windSpeedKmh": 12.0,
+                "solarElevationDeg": 44.0,
+                "description": "Clear",
+                "source": "open-meteo",
+                "ts": stale_at,
+            },
+        )
+
+    def boom(*_a, **_k):
+        raise OSError("offline")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
+    # Also poison negative cache so we don't spawn a pointless worker race in assertions
+    with mod._WEATHER_LOCK:
+        mod._MEM_NEG[mod._weather_key(lat, lon)] = now
+
+    out = mod.fetch_weather(lat, lon, now=now)
+    assert out["source"] == "fallback"
+    expect_el = mod.solar_elevation_deg(lat, lon, now)
+    assert out["solarElevationDeg"] == pytest.approx(expect_el, abs=0.05)
 
 
 def test_procedural_tile_png(core) -> None:

@@ -551,7 +551,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
 
     weatherSky.update(wx, safeDt, reducedMotion, simClock);
     lastSkyBright = weatherSky.skyBrightness();
-    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, wx.solarElevationDeg, weatherSky.horizonColor(), wx.rangeKm);
+    // Lock ground / night-lights / aircraft lights to the sky's live ephemeris (or override).
+    const solarEl = weatherSky.effectiveSolarElevation();
+    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, solarEl, weatherSky.horizonColor(), wx.rangeKm);
     const surfaceRev = earthGround.surfaceRevision;
     if (rangeKey !== lastOverlayRangeKey || surfaceRev !== lastOverlaySurfaceRev) {
       // Rebuild rings/spokes only when rangeKm or elevation surface actually changes.
@@ -819,7 +821,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       updateAircraftLighting(
         mesh,
         nextOp,
-        wx.solarElevationDeg,
+        solarEl,
         simClock,
         (row.hash % 997) / 997,
         reducedMotion,
