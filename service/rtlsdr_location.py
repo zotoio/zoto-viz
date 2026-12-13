@@ -1,0 +1,553 @@
+"""Virtual ADS-B location config, place geocoding, and public web ADS-B feed client.
+
+Supports switching rtl-sdr-airspace between:
+  - ``local``: local RTL-SDR dongle (readsb / rtl_power, falling back to Sydney demo traffic)
+  - ``virtual``: any location on Earth searched by place name or ``lat, lon``, fetching live
+    ADS-B aircraft around the virtual coordinates from public web ADS-B APIs (adsb.lol ->
+    airplanes.live -> OpenSky Network -> localized realistic demo traffic fallback).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Literal
+
+from aiohttp import web
+
+from service import paths, rtlsdr_earth
+
+SourceMode = Literal["local", "virtual"]
+
+DEFAULT_LAT = -33.874
+DEFAULT_LON = 151.206
+DEFAULT_NAME = "Sydney, Australia"
+DEFAULT_RANGE_NM = 35.0
+
+USER_AGENT = "zoto-viz/rtl-sdr-airspace (virtual-adsb-location)"
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+ADSB_LOL_URL = "https://api.adsb.lol/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{nm}"
+AIRPLANES_LIVE_URL = "https://api.airplanes.live/v2/point/{lat:.4f}/{lon:.4f}/{nm}"
+OPENSKY_URL = "https://opensky-network.org/api/states/all?lamin={lamin:.4f}&lomin={lomin:.4f}&lamax={lamax:.4f}&lomax={lomax:.4f}"
+
+GEOCODE_CACHE_TTL_S = 14 * 86400
+VIRTUAL_POLL_MIN_S = 3.5
+VIRTUAL_STALE_S = 25.0
+WEB_TIMEOUT_S = 4.0
+
+PRESET_LOCATIONS: tuple[dict[str, Any], ...] = (
+    {"id": "sydney", "name": "Sydney", "displayName": "Sydney, Australia", "lat": -33.874, "lon": 151.206, "country": "Australia"},
+    {"id": "heathrow", "name": "London Heathrow", "displayName": "London Heathrow Airport (LHR), UK", "lat": 51.4700, "lon": -0.4543, "country": "United Kingdom"},
+    {"id": "jfk", "name": "New York JFK", "displayName": "New York JFK Airport (JFK), USA", "lat": 40.6413, "lon": -73.7781, "country": "United States"},
+    {"id": "haneda", "name": "Tokyo Haneda", "displayName": "Tokyo Haneda Airport (HND), Japan", "lat": 35.5494, "lon": 139.7798, "country": "Japan"},
+    {"id": "lax", "name": "Los Angeles", "displayName": "Los Angeles LAX, USA", "lat": 33.9416, "lon": -118.4085, "country": "United States"},
+    {"id": "paris", "name": "Paris", "displayName": "Paris Charles de Gaulle (CDG), France", "lat": 49.0097, "lon": 2.5479, "country": "France"},
+    {"id": "melbourne", "name": "Melbourne", "displayName": "Melbourne Airport (MEL), Australia", "lat": -37.6690, "lon": 144.8410, "country": "Australia"},
+    {"id": "singapore", "name": "Singapore", "displayName": "Singapore Changi (SIN)", "lat": 1.3644, "lon": 103.9915, "country": "Singapore"},
+    {"id": "dubai", "name": "Dubai", "displayName": "Dubai International (DXB), UAE", "lat": 25.2532, "lon": 55.3657, "country": "UAE"},
+    {"id": "san-francisco", "name": "San Francisco", "displayName": "San Francisco (SFO), USA", "lat": 37.6213, "lon": -122.3790, "country": "United States"},
+    {"id": "frankfurt", "name": "Frankfurt", "displayName": "Frankfurt Airport (FRA), Germany", "lat": 50.0379, "lon": 8.5622, "country": "Germany"},
+    {"id": "auckland", "name": "Auckland", "displayName": "Auckland Airport (AKL), New Zealand", "lat": -37.0082, "lon": 174.7850, "country": "New Zealand"},
+)
+
+_COORD_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$")
+_MEM_GEO_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_LAST_NOMINATIM_TS = 0.0
+_NOMINATIM_LOCK = threading.Lock()
+
+
+def location_config_path() -> Path:
+    return paths.config_dir() / "rtl-sdr-airspace-location.json"
+
+
+def default_location_config() -> dict[str, Any]:
+    return {
+        "source": "local",
+        "lat": DEFAULT_LAT,
+        "lon": DEFAULT_LON,
+        "name": DEFAULT_NAME,
+        "rangeNm": DEFAULT_RANGE_NM,
+    }
+
+
+def read_location_config() -> dict[str, Any]:
+    cfg = default_location_config()
+    p = location_config_path()
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+    src = str(raw.get("source") or "local").strip().lower()
+    cfg["source"] = "virtual" if src == "virtual" else "local"
+    try:
+        lat = float(raw.get("lat", DEFAULT_LAT))
+        lon = float(raw.get("lon", DEFAULT_LON))
+        if -85.0 <= lat <= 85.0 and -180.0 <= lon <= 180.0:
+            cfg["lat"] = round(lat, 5)
+            cfg["lon"] = round(lon, 5)
+    except (TypeError, ValueError):
+        pass
+    name = str(raw.get("name") or "").strip()
+    if name:
+        cfg["name"] = name[:80]
+    try:
+        rnm = float(raw.get("rangeNm", DEFAULT_RANGE_NM))
+        if 10.0 <= rnm <= 150.0:
+            cfg["rangeNm"] = round(rnm, 1)
+    except (TypeError, ValueError):
+        pass
+    return cfg
+
+
+def write_location_config(patch: dict[str, Any]) -> dict[str, Any]:
+    cur = read_location_config()
+    if "source" in patch and patch["source"] is not None:
+        src = str(patch["source"]).strip().lower()
+        if src not in ("local", "virtual"):
+            raise ValueError(f"invalid source mode: {src}")
+        cur["source"] = src
+    if "lat" in patch and patch["lat"] is not None:
+        lat = float(patch["lat"])
+        if not (-85.0 <= lat <= 85.0):
+            raise ValueError("lat out of range (-85..85)")
+        cur["lat"] = round(lat, 5)
+    if "lon" in patch and patch["lon"] is not None:
+        lon = float(patch["lon"])
+        if not (-180.0 <= lon <= 180.0):
+            raise ValueError("lon out of range (-180..180)")
+        cur["lon"] = round(lon, 5)
+    if "name" in patch and patch["name"] is not None:
+        nm = str(patch["name"]).strip()
+        if nm:
+            cur["name"] = nm[:80]
+    if "rangeNm" in patch and patch["rangeNm"] is not None:
+        rnm = float(patch["rangeNm"])
+        cur["rangeNm"] = round(max(10.0, min(150.0, rnm)), 1)
+
+    p = location_config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+    invalidate_virtual_adsb_cache()
+    return cur
+
+
+def _geo_cache_file(norm_q: str) -> Path:
+    root = rtlsdr_earth._cache_root()
+    root.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha256(norm_q.encode("utf-8")).hexdigest()[:16]
+    return root / f"geocode_{h}.json"
+
+
+def _match_presets(query: str) -> list[dict[str, Any]]:
+    ql = query.strip().lower()
+    if not ql:
+        return [dict(p, preset=True) for p in PRESET_LOCATIONS[:6]]
+    tokens = [t for t in re.split(r"[\s,]+", ql) if t]
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for p in PRESET_LOCATIONS:
+        hay = f"{p['id']} {p['name']} {p['displayName']} {p['country']}".lower()
+        if ql == p["id"] or ql == p["name"].lower():
+            scored.append((100, dict(p, preset=True)))
+        elif ql in hay:
+            scored.append((70, dict(p, preset=True)))
+        elif tokens and all(t in hay for t in tokens):
+            scored.append((55, dict(p, preset=True)))
+    scored.sort(key=lambda pair: -pair[0])
+    return [row for _, row in scored]
+
+
+def geocode_place(query: str, *, allow_network: bool = True, limit: int = 6) -> list[dict[str, Any]]:
+    """Resolve a place name or `lat, lon` pair to geocoded candidates with disk & memory caching."""
+    q = (query or "").strip()
+    if not q:
+        return _match_presets("")
+
+    # 1. Direct lat, lon input
+    m = _COORD_RE.match(q)
+    if m:
+        lat = float(m.group(1))
+        lon = float(m.group(2))
+        if -85.0 <= lat <= 85.0 and -180.0 <= lon <= 180.0:
+            label = f"{lat:.4f}°, {lon:.4f}°"
+            return [{"name": label, "displayName": f"Coordinates ({label})", "lat": round(lat, 5), "lon": round(lon, 5), "country": ""}]
+
+    presets = _match_presets(q)
+    norm_q = re.sub(r"\s+", " ", q.lower())
+    now = time.time()
+
+    # Exact preset hit returns immediately without hitting Nominatim
+    if presets and (norm_q == presets[0]["name"].lower() or norm_q == str(presets[0].get("id", "")).lower()):
+        return presets[:limit]
+
+    mem = _MEM_GEO_CACHE.get(norm_q)
+    if mem and (now - mem[0]) < GEOCODE_CACHE_TTL_S:
+        return _combine_geo(presets, mem[1], limit)
+
+    cfile = _geo_cache_file(norm_q)
+    try:
+        if cfile.is_file() and (now - cfile.stat().st_mtime) < GEOCODE_CACHE_TTL_S:
+            disk = json.loads(cfile.read_text(encoding="utf-8"))
+            if isinstance(disk, list):
+                _MEM_GEO_CACHE[norm_q] = (now, disk)
+                return _combine_geo(presets, disk, limit)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    net_results: list[dict[str, Any]] = []
+    if allow_network and not os.environ.get("ZOTO_VIZ_RTLSDR_NO_NET"):
+        global _LAST_NOMINATIM_TS
+        with _NOMINATIM_LOCK:
+            wait = 1.0 - (time.monotonic() - _LAST_NOMINATIM_TS)
+            if 0 < wait <= 1.0:
+                time.sleep(wait)
+            _LAST_NOMINATIM_TS = time.monotonic()
+        params = urllib.parse.urlencode({"format": "jsonv2", "limit": str(limit), "q": q, "addressdetails": "1"})
+        req = urllib.request.Request(
+            f"{NOMINATIM_URL}?{params}",
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "en"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=WEB_TIMEOUT_S) as resp:
+                rows = json.loads(resp.read().decode("utf-8"))
+            if isinstance(rows, list):
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    try:
+                        lat = round(float(r["lat"]), 5)
+                        lon = round(float(r["lon"]), 5)
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    disp = str(r.get("display_name") or "").strip()
+                    short = str(r.get("name") or (disp.split(",")[0] if disp else q)).strip()
+                    addr = r.get("address") if isinstance(r.get("address"), dict) else {}
+                    country = str(addr.get("country") or "").strip()
+                    net_results.append(
+                        {
+                            "name": short[:60],
+                            "displayName": disp[:120] or short,
+                            "lat": lat,
+                            "lon": lon,
+                            "country": country,
+                        }
+                    )
+        except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+            net_results = []
+
+        if net_results:
+            _MEM_GEO_CACHE[norm_q] = (now, net_results)
+            try:
+                cfile.write_text(json.dumps(net_results), encoding="utf-8")
+            except OSError:
+                pass
+
+    return _combine_geo(presets, net_results, limit)
+
+
+def _combine_geo(presets: list[dict[str, Any]], net: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for row in list(presets) + list(net):
+        dup = False
+        for k in out:
+            if abs(float(row["lat"]) - float(k["lat"])) < 0.03 and abs(float(row["lon"]) - float(k["lon"])) < 0.03:
+                dup = True
+                break
+        if not dup:
+            out.append(row)
+        if len(out) >= limit:
+            break
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Live public web ADS-B fetcher (adsb.lol -> airplanes.live -> OpenSky)
+# ---------------------------------------------------------------------------
+
+def _float(v: Any, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_adsbx_v2(doc: dict[str, Any], *, max_aircraft: int = 24) -> list[dict[str, Any]]:
+    rows = doc.get("ac") or doc.get("aircraft")
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        hex_id = str(row.get("hex") or "").strip().lower()
+        lat = row.get("lat")
+        lon = row.get("lon")
+        if not hex_id or lat is None or lon is None:
+            continue
+        try:
+            lat_f = float(lat)
+            lon_f = float(lon)
+        except (TypeError, ValueError):
+            continue
+        alt_raw = row.get("alt_baro")
+        if alt_raw == "ground":
+            alt_ft = 0.0
+        elif alt_raw is not None:
+            alt_ft = _float(alt_raw, _float(row.get("alt_geom"), 0.0))
+        else:
+            alt_ft = _float(row.get("alt_geom"), 0.0)
+        # Skip stationary ground vehicles / parked aircraft with zero speed & altitude
+        gs = _float(row.get("gs"), _float(row.get("tas"), 0.0))
+        if alt_ft <= 50.0 and gs < 35.0:
+            continue
+        callsign = str(row.get("flight") or row.get("r") or "").strip()
+        track = _float(row.get("track"), _float(row.get("true_heading"), 0.0)) % 360.0
+        vr = _float(row.get("baro_rate"), _float(row.get("geom_rate"), 0.0))
+        rssi_db = _float(row.get("rssi"), -18.0)
+        rssi = max(0.35, min(1.0, (rssi_db + 35.0) / 28.0))
+        item: dict[str, Any] = {
+            "icao": hex_id,
+            "callsign": callsign,
+            "lat": lat_f,
+            "lon": lon_f,
+            "altFt": max(0.0, alt_ft),
+            "track": track,
+            "gsKt": max(0.0, gs),
+            "vertRateFpm": vr,
+            "rssiDb": rssi_db,
+            "rssi": rssi,
+        }
+        squawk = str(row.get("squawk") or "").strip()
+        if squawk:
+            item["squawk"] = squawk
+        ac_type = str(row.get("t") or "").strip().upper()
+        if ac_type:
+            item["aircraftType"] = ac_type
+        reg = str(row.get("r") or "").strip().upper()
+        if reg:
+            item["reg"] = reg
+        out.append(item)
+    # Sort airborne traffic with valid callsigns & strong signal first
+    out.sort(key=lambda a: (0 if a["callsign"] else 1, -float(a["rssi"]), -float(a["altFt"])))
+    return out[:max_aircraft]
+
+
+def _parse_opensky(doc: dict[str, Any], *, max_aircraft: int = 24) -> list[dict[str, Any]]:
+    states = doc.get("states")
+    if not isinstance(states, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for st in states:
+        if not isinstance(st, list) or len(st) < 12:
+            continue
+        hex_id = str(st[0] or "").strip().lower()
+        lon = st[5]
+        lat = st[6]
+        if not hex_id or lat is None or lon is None:
+            continue
+        on_ground = bool(st[8])
+        vel_mps = _float(st[9], 0.0)
+        gs_kt = vel_mps * 1.94384
+        alt_m = _float(st[13] if len(st) > 13 and st[13] is not None else st[7], 0.0)
+        alt_ft = max(0.0, alt_m * 3.28084)
+        if on_ground and gs_kt < 35.0:
+            continue
+        callsign = str(st[1] or "").strip()
+        track = _float(st[10], 0.0) % 360.0
+        vr_fpm = _float(st[11], 0.0) * 196.85
+        item: dict[str, Any] = {
+            "icao": hex_id,
+            "callsign": callsign,
+            "lat": float(lat),
+            "lon": float(lon),
+            "altFt": alt_ft,
+            "track": track,
+            "gsKt": gs_kt,
+            "vertRateFpm": vr_fpm,
+            "rssiDb": -16.0,
+            "rssi": 0.78,
+        }
+        if len(st) > 14 and st[14]:
+            item["squawk"] = str(st[14]).strip()
+        out.append(item)
+    out.sort(key=lambda a: (0 if a["callsign"] else 1, -float(a["altFt"])))
+    return out[:max_aircraft]
+
+
+def _http_get_json(url: str, timeout: float = WEB_TIMEOUT_S) -> dict[str, Any] | None:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def fetch_virtual_adsb_sync(lat: float, lon: float, range_nm: float = DEFAULT_RANGE_NM) -> tuple[list[dict[str, Any]], str]:
+    """Fetch live real-world ADS-B aircraft from public web APIs with cascading fallbacks."""
+    if os.environ.get("ZOTO_VIZ_RTLSDR_NO_NET") or os.environ.get("ZOTO_VIZ_RTLSDR_FORCE_SIM", "").lower() in ("1", "true"):
+        return [], "offline"
+    nm = int(max(10, min(150, round(range_nm))))
+
+    # 1. Primary: adsb.lol v2
+    doc = _http_get_json(ADSB_LOL_URL.format(lat=lat, lon=lon, nm=nm))
+    if doc:
+        ac = _parse_adsbx_v2(doc)
+        if ac:
+            return ac, "adsb.lol"
+
+    # 2. Secondary: airplanes.live v2
+    doc = _http_get_json(AIRPLANES_LIVE_URL.format(lat=lat, lon=lon, nm=nm))
+    if doc:
+        ac = _parse_adsbx_v2(doc)
+        if ac:
+            return ac, "airplanes.live"
+
+    # 3. Tertiary: OpenSky Network bounding box
+    deg_lat = (nm * 1.852) / 111.32
+    deg_lon = deg_lat / max(0.2, math.cos(math.radians(lat)))
+    url = OPENSKY_URL.format(
+        lamin=max(-85.0, lat - deg_lat),
+        lomin=max(-180.0, lon - deg_lon),
+        lamax=min(85.0, lat + deg_lat),
+        lomax=min(180.0, lon + deg_lon),
+    )
+    doc = _http_get_json(url)
+    if doc:
+        ac = _parse_opensky(doc)
+        if ac:
+            return ac, "opensky"
+
+    return [], "unavailable"
+
+
+# Non-blocking background cache so the 1 Hz monitor loop never stalls on external HTTP calls.
+_VIRTUAL_LOCK = threading.Lock()
+_VIRTUAL_STATE: dict[str, Any] = {
+    "key": "",
+    "aircraft": [],
+    "provider": "",
+    "fetchedAt": 0.0,
+    "lastAttemptAt": 0.0,
+    "inflight": False,
+}
+
+
+def invalidate_virtual_adsb_cache() -> None:
+    with _VIRTUAL_LOCK:
+        _VIRTUAL_STATE["key"] = ""
+        _VIRTUAL_STATE["aircraft"] = []
+        _VIRTUAL_STATE["provider"] = ""
+        _VIRTUAL_STATE["fetchedAt"] = 0.0
+        _VIRTUAL_STATE["lastAttemptAt"] = 0.0
+
+
+def _refresh_virtual_worker(key: str, lat: float, lon: float, range_nm: float) -> None:
+    try:
+        ac, provider = fetch_virtual_adsb_sync(lat, lon, range_nm)
+        now = time.monotonic()
+        with _VIRTUAL_LOCK:
+            if _VIRTUAL_STATE["key"] == key:
+                if ac:
+                    _VIRTUAL_STATE["aircraft"] = ac
+                    _VIRTUAL_STATE["provider"] = provider
+                    _VIRTUAL_STATE["fetchedAt"] = now
+                elif not _VIRTUAL_STATE["aircraft"]:
+                    _VIRTUAL_STATE["provider"] = provider
+    finally:
+        with _VIRTUAL_LOCK:
+            _VIRTUAL_STATE["inflight"] = False
+
+
+def poll_virtual_adsb(lat: float, lon: float, range_nm: float = DEFAULT_RANGE_NM) -> tuple[list[dict[str, Any]], str]:
+    """Return latest cached virtual ADS-B aircraft immediately and schedule background refresh if stale."""
+    key = f"{lat:.3f},{lon:.3f},{int(round(range_nm))}"
+    now = time.monotonic()
+    should_spawn = False
+    with _VIRTUAL_LOCK:
+        if _VIRTUAL_STATE["key"] != key:
+            _VIRTUAL_STATE["key"] = key
+            _VIRTUAL_STATE["aircraft"] = []
+            _VIRTUAL_STATE["provider"] = ""
+            _VIRTUAL_STATE["fetchedAt"] = 0.0
+            _VIRTUAL_STATE["lastAttemptAt"] = 0.0
+        if not _VIRTUAL_STATE["inflight"] and (now - _VIRTUAL_STATE["lastAttemptAt"]) >= VIRTUAL_POLL_MIN_S:
+            _VIRTUAL_STATE["inflight"] = True
+            _VIRTUAL_STATE["lastAttemptAt"] = now
+            should_spawn = True
+        age = now - _VIRTUAL_STATE["fetchedAt"]
+        ac = list(_VIRTUAL_STATE["aircraft"]) if age <= VIRTUAL_STALE_S else []
+        provider = str(_VIRTUAL_STATE["provider"] or "")
+    if should_spawn:
+        t = threading.Thread(target=_refresh_virtual_worker, args=(key, lat, lon, range_nm), daemon=True)
+        t.start()
+    return ac, provider
+
+
+# ---------------------------------------------------------------------------
+# HTTP Endpoints
+# ---------------------------------------------------------------------------
+
+async def api_geocode_http(request: web.Request) -> web.Response:
+    if request.match_info.get("id") != "rtl-sdr-airspace":
+        return web.json_response({"error": "not found"}, status=404)
+    q = request.rel_url.query.get("q", "").strip()
+    results = await asyncio.to_thread(geocode_place, q)
+    return web.json_response({"ok": True, "query": q, "results": results, "presets": list(PRESET_LOCATIONS[:6])})
+
+
+async def api_location_http(request: web.Request) -> web.Response:
+    if request.match_info.get("id") != "rtl-sdr-airspace":
+        return web.json_response({"error": "not found"}, status=404)
+    if request.method == "GET":
+        cfg = read_location_config()
+        return web.json_response({"ok": True, **cfg, "presets": list(PRESET_LOCATIONS[:6])})
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "JSON body required"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "JSON object required"}, status=400)
+
+    patch: dict[str, Any] = {}
+    if "source" in body:
+        patch["source"] = body["source"]
+    if "rangeNm" in body:
+        patch["rangeNm"] = body["rangeNm"]
+    if "query" in body and str(body["query"]).strip() and ("lat" not in body or "lon" not in body):
+        q = str(body["query"]).strip()
+        hits = await asyncio.to_thread(geocode_place, q)
+        if not hits:
+            return web.json_response({"error": f"location not found: {q}"}, status=404)
+        top = hits[0]
+        patch["lat"] = top["lat"]
+        patch["lon"] = top["lon"]
+        patch["name"] = top["name"]
+        patch.setdefault("source", "virtual")
+    else:
+        if "lat" in body:
+            patch["lat"] = body["lat"]
+        if "lon" in body:
+            patch["lon"] = body["lon"]
+        if "name" in body:
+            patch["name"] = body["name"]
+
+    try:
+        saved = write_location_config(patch)
+    except (TypeError, ValueError) as e:
+        return web.json_response({"error": str(e)}, status=400)
+    # Kick off immediate virtual ADS-B prefetch when switching into virtual mode
+    if saved["source"] == "virtual":
+        poll_virtual_adsb(float(saved["lat"]), float(saved["lon"]), float(saved["rangeNm"]))
+    return web.json_response({"ok": True, **saved, "presets": list(PRESET_LOCATIONS[:6])})
