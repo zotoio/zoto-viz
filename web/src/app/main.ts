@@ -2008,7 +2008,8 @@ function buildApplyModeHost(): ApplyModeHost {
     getLastConsentedModeId,
     getFallbackKeptModeId: () => defaultCatalogMode()?.id ?? "topology",
     markModeConsented: (modeId) => setLastConsentedModeId(modeId),
-    retryDeclinedMode: (modeId) => { applyMode(modeId); },
+    // Return the apply Promise so auto-retry waits for ensureReviewed / load before rearming.
+    retryDeclinedMode: (modeId) => applyMode(modeId),
     showRollbackMessage: (kind, declined, keptModeId) => {
       const keptLabel = modeById(keptModeId).label;
       if (kind === "declined") return flashModeKeptPrevious(keptLabel);
@@ -2109,21 +2110,24 @@ export function applyMode(
   id: string,
   flags: { keepLayout?: boolean } = {},
   source: ModeSwitchSource = { channel: "user" },
-): void {
+): Promise<void> {
   cancelScheduledSandboxConfig();
   if (id === MANIFEST_BLOCKED_VIEW_ID) {
     modeSel.value = id;
     bindThisView(id);
     touch();
-    return;
+    return Promise.resolve();
   }
   const { proceed } = beginCoordinatedModeSwitch(source, id, flags);
-  if (!proceed) return;
+  if (!proceed) return Promise.resolve();
   const signal = beginModeSwitchAttempt();
   const m = modeById(id);
-  if (mosaic?.on && !(m.pluginId && m.standalone)) void applyMosaicModeAsync(m, flags, signal);
-  else applyModeImpl(buildApplyModeHost(), id, flags, signal);
+  const done =
+    mosaic?.on && !(m.pluginId && m.standalone)
+      ? applyMosaicModeAsync(m, flags, signal)
+      : applyModeImpl(buildApplyModeHost(), id, flags, signal);
   if (source.channel === "user") modeSel.focus();
+  return done;
 }
 
 registerAutoSwitchRunner(runAutoSwitch);
