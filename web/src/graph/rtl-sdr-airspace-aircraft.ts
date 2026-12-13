@@ -4,6 +4,7 @@ import {
   getLiverySpec,
   LiveryId,
   liveryIdFromSlot,
+  packLiverySlot,
   type LiverySpec,
 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
 import { disposeAllLiveryTextures, getLiveryTextures } from "./rtl-sdr-airspace-livery-textures";
@@ -233,11 +234,21 @@ function buildAirfoilWingHalf(
 }
 
 /**
- * Swept airfoil vertical tail fin with explicit bilateral planar UVs so airline emblems
- * (Qantas Kangaroo, Virgin script, Jetstar star, ANZ Koru, Emirates UAE flag, SIA Kris)
- * render sharp and facing forward on BOTH port (-Z) and starboard (+Z) flanks.
+ * Planar UV for one vertical-fin flank.
+ * Both sides keep u = chordFrac (0 = trailing, 1 = leading). Starboard text orientation is
+ * corrected with a mirrored texture (`tailSideUsesMirroredTexture`), not flipped UVs —
+ * flipping UVs alone would reverse forward-facing emblems (kangaroo / koru / kris).
  */
-function buildTexturedTailFin(
+export function tailFinUv(side: 1 | -1, chordFrac: number, heightFrac: number): { u: number; v: number } {
+  void side;
+  return { u: chordFrac, v: heightFrac };
+}
+
+/**
+ * Swept airfoil vertical tail fin for a single flank (port = −1 or starboard = +1).
+ * Pair with the matching per-side livery texture; do not share one DoubleSide material.
+ */
+export function buildTexturedTailFinSide(
   rootFrontX: number,
   rootBackX: number,
   tipFrontX: number,
@@ -245,6 +256,7 @@ function buildTexturedTailFin(
   height: number,
   rootThick: number,
   tipThick: number,
+  side: 1 | -1,
 ): THREE.BufferGeometry {
   const positions: number[] = [];
   const uvs: number[] = [];
@@ -253,48 +265,48 @@ function buildTexturedTailFin(
   const vSegs = 6;
   const cSegs = 8;
 
-  const pushSide = (side: 1 | -1) => {
-    const baseVert = positions.length / 3;
-    for (let iv = 0; iv <= vSegs; iv++) {
-      const vf = iv / vSegs; // 0 = root, 1 = tip
-      const y = vf * height;
-      const fx = rootFrontX + (tipFrontX - rootFrontX) * vf;
-      const bx = rootBackX + (tipBackX - rootBackX) * vf;
-      const thick = rootThick + (tipThick - rootThick) * vf;
-      for (let ic = 0; ic <= cSegs; ic++) {
-        const cf = ic / cSegs; // 0 = trailing edge (bx), 1 = leading edge (fx)
-        const x = bx + (fx - bx) * cf;
-        // Symmetric NACA foil profile thickness
-        const leDist = 1 - cf;
-        const zMag = thick * 0.5 * Math.sin(Math.pow(Math.max(0, leDist), 0.7) * Math.PI);
-        const z = side * Math.max(0.004, zMag);
-        positions.push(x, y, z);
-        // u = 0 at trailing edge, u = 1 at leading edge on BOTH sides so emblems face forward cleanly
-        uvs.push(cf, vf);
-      }
+  const baseVert = 0;
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const vf = iv / vSegs; // 0 = root, 1 = tip
+    const y = vf * height;
+    const fx = rootFrontX + (tipFrontX - rootFrontX) * vf;
+    const bx = rootBackX + (tipBackX - rootBackX) * vf;
+    const thick = rootThick + (tipThick - rootThick) * vf;
+    for (let ic = 0; ic <= cSegs; ic++) {
+      const cf = ic / cSegs; // 0 = trailing edge (bx), 1 = leading edge (fx)
+      const x = bx + (fx - bx) * cf;
+      const leDist = 1 - cf;
+      const zMag = thick * 0.5 * Math.sin(Math.pow(Math.max(0, leDist), 0.7) * Math.PI);
+      const z = side * Math.max(0.004, zMag);
+      positions.push(x, y, z);
+      const { u, v } = tailFinUv(side, cf, vf);
+      uvs.push(u, v);
     }
-    const stride = cSegs + 1;
-    for (let iv = 0; iv < vSegs; iv++) {
-      for (let ic = 0; ic < cSegs; ic++) {
-        const a = baseVert + iv * stride + ic;
-        const b = baseVert + (iv + 1) * stride + ic;
-        const c = baseVert + (iv + 1) * stride + (ic + 1);
-        const d = baseVert + iv * stride + (ic + 1);
-        if (side === 1) indices.push(a, d, b, b, d, c);
-        else indices.push(a, b, d, b, c, d);
-      }
+  }
+  const stride = cSegs + 1;
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let ic = 0; ic < cSegs; ic++) {
+      const a = baseVert + iv * stride + ic;
+      const b = baseVert + (iv + 1) * stride + ic;
+      const c = baseVert + (iv + 1) * stride + (ic + 1);
+      const d = baseVert + iv * stride + (ic + 1);
+      if (side === 1) indices.push(a, d, b, b, d, c);
+      else indices.push(a, b, d, b, c, d);
     }
-  };
+  }
 
-  pushSide(1);
-  pushSide(-1);
-
-  // Subtle top cap strip
+  // Tip cap strip for this half-thickness so the fin tip is sealed without a shared DoubleSide mesh
   const topBase = positions.length / 3;
   const tHalf = tipThick * 0.25;
-  positions.push(tipBackX, height, -tHalf, tipFrontX, height, -tHalf, tipFrontX, height, tHalf, tipBackX, height, tHalf);
-  uvs.push(0, 1, 1, 1, 1, 1, 0, 1);
-  indices.push(topBase, topBase + 2, topBase + 1, topBase, topBase + 3, topBase + 2);
+  if (side === 1) {
+    positions.push(tipBackX, height, 0, tipFrontX, height, 0, tipFrontX, height, tHalf, tipBackX, height, tHalf);
+    uvs.push(0, 1, 1, 1, 1, 1, 0, 1);
+    indices.push(topBase, topBase + 2, topBase + 1, topBase, topBase + 3, topBase + 2);
+  } else {
+    positions.push(tipBackX, height, -tHalf, tipFrontX, height, -tHalf, tipFrontX, height, 0, tipBackX, height, 0);
+    uvs.push(0, 1, 1, 1, 1, 1, 0, 1);
+    indices.push(topBase, topBase + 2, topBase + 1, topBase, topBase + 3, topBase + 2);
+  }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
@@ -388,13 +400,16 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     fuselageMat.color.set(spec.fuselage);
   }
 
-  const tailMat = stdMat(tex.tailMap ? "#ffffff" : spec.tail, {
-    map: tex.tailMap,
-    metalness: 0.16,
-    roughness: 0.24,
-    emissive: new THREE.Color(spec.tail),
-    emissiveIntensity: 0.1,
-  });
+  const makeTailMat = (map: THREE.CanvasTexture | null) =>
+    stdMat(map ? "#ffffff" : spec.tail, {
+      map,
+      metalness: 0.16,
+      roughness: 0.24,
+      emissive: new THREE.Color(spec.tail),
+      emissiveIntensity: 0.1,
+    });
+  const tailMatPort = makeTailMat(tex.tailMapPort);
+  const tailMatStarboard = makeTailMat(tex.tailMapStarboard);
 
   const wingMat = stdMat(tex.wingMap ? "#ffffff" : "#d4dce4", {
     map: tex.wingMap,
@@ -482,9 +497,19 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     g.add(stabGroup);
   }
 
-  // 6. Swept airfoil vertical tail fin with high-DPI bilateral airline emblem PBR texture
-  const fin = addPart(g, buildTexturedTailFin(-1.12, -2.28, -1.92, -2.48, 1.24, 0.125, 0.045), tailMat);
-  fin.position.set(0, 0.24, 0);
+  // 6. Swept airfoil vertical tail — separate port/starboard meshes + textures (no mirrored text)
+  const finPort = addPart(
+    g,
+    buildTexturedTailFinSide(-1.12, -2.28, -1.92, -2.48, 1.24, 0.125, 0.045, -1),
+    tailMatPort,
+  );
+  finPort.position.set(0, 0.24, 0);
+  const finStbd = addPart(
+    g,
+    buildTexturedTailFinSide(-1.12, -2.28, -1.92, -2.48, 1.24, 0.125, 0.045, 1),
+    tailMatStarboard,
+  );
+  finStbd.position.set(0, 0.24, 0);
 
   // 7. Twin underwing high-bypass turbofans with sculpted cowling, chrome lip, spinning fan blades & core cone
   const cowlingGeo = buildTurbofanCowling();
@@ -607,13 +632,16 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
   });
   if (!tex.fuselageMap) fuselageMat.color.set(spec.fuselage);
 
-  const tailMat = stdMat(tex.tailMap ? "#ffffff" : spec.tail, {
-    map: tex.tailMap,
-    metalness: 0.16,
-    roughness: 0.24,
-    emissive: new THREE.Color(spec.tail),
-    emissiveIntensity: 0.1,
-  });
+  const makeTailMat = (map: THREE.CanvasTexture | null) =>
+    stdMat(map ? "#ffffff" : spec.tail, {
+      map,
+      metalness: 0.16,
+      roughness: 0.24,
+      emissive: new THREE.Color(spec.tail),
+      emissiveIntensity: 0.1,
+    });
+  const tailMatPort = makeTailMat(tex.tailMapPort);
+  const tailMatStarboard = makeTailMat(tex.tailMapStarboard);
 
   const wingMat = stdMat(tex.wingMap ? "#ffffff" : "#d4dce4", {
     map: tex.wingMap,
@@ -654,9 +682,19 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
     g.add(wingGroup);
   }
 
-  // 3. Tall swept vertical tail fin with high-DPI Rex / regional PBR emblem texture + low-mid horizontal tailplane
-  const fin = addPart(g, buildTexturedTailFin(-0.98, -1.86, -1.56, -2.02, 1.04, 0.1, 0.038), tailMat);
-  fin.position.set(0, 0.18, 0);
+  // 3. Tall swept vertical tail — separate port/starboard meshes + textures (no mirrored text)
+  const finPort = addPart(
+    g,
+    buildTexturedTailFinSide(-0.98, -1.86, -1.56, -2.02, 1.04, 0.1, 0.038, -1),
+    tailMatPort,
+  );
+  finPort.position.set(0, 0.18, 0);
+  const finStbd = addPart(
+    g,
+    buildTexturedTailFinSide(-0.98, -1.86, -1.56, -2.02, 1.04, 0.1, 0.038, 1),
+    tailMatStarboard,
+  );
+  finStbd.position.set(0, 0.18, 0);
 
   for (const side of [-1, 1] as const) {
     const stabGroup = new THREE.Group();
@@ -759,8 +797,8 @@ export function createAircraftPool(count: number): AircraftPool {
   const regionals: THREE.Group[] = [];
   const defaultJetKey = `${LiveryId.Qantas}-0`;
   const defaultRegKey = `${LiveryId.Rex}-1`;
-  const defaultJet = prototypeFor(LiveryId.Qantas / 10, 0);
-  const defaultReg = prototypeFor(LiveryId.Rex / 10, 1);
+  const defaultJet = prototypeFor(packLiverySlot(LiveryId.Qantas), 0);
+  const defaultReg = prototypeFor(packLiverySlot(LiveryId.Rex), 1);
 
   for (let i = 0; i < count; i++) {
     const j = defaultJet.clone(true);
