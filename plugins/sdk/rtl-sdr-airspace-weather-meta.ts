@@ -146,13 +146,14 @@ export function solarElevationFallback(lat: number, lon: number, nowSec?: number
   return solarElevationAccurate(lat, lon, ts * 1000);
 }
 
-export function normaliseWeather(feed: VizRtlSdrFeed | undefined, clock: number): VizRtlSdrWeather {
+export function normaliseWeather(feed: VizRtlSdrFeed | undefined, _clock?: number): VizRtlSdrWeather {
   const recv = feed?.receiver ?? DEFAULT_RECV;
   const w = feed?.weather;
+  // Fallback must use wall-clock epoch seconds — never the scene pluginClock.
   const solar =
     typeof w?.solarElevationDeg === "number" && Number.isFinite(w.solarElevationDeg)
       ? w.solarElevationDeg
-      : solarElevationFallback(recv.lat, recv.lon, clock);
+      : solarElevationFallback(recv.lat, recv.lon, Date.now() / 1000);
   return {
     weatherCode: w?.weatherCode ?? (solar > 5 ? 0 : solar < -6 ? 3 : 2),
     cloudCover: w?.cloudCover ?? (solar > 0 ? 20 : 8),

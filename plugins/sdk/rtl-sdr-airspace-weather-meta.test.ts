@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   normaliseWeather,
   packWeatherMeta,
@@ -8,6 +8,10 @@ import {
 import type { VizRtlSdrFeed } from "./viz-contract";
 
 describe("rtl-sdr-airspace weather meta", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("round-trips packed meta slots", () => {
     const meta = new Array(64).fill(0);
     packWeatherMeta(
@@ -32,7 +36,9 @@ describe("rtl-sdr-airspace weather meta", () => {
     expect(parsed.receiverLat).toBeCloseTo(-33.874, 2);
   });
 
-  it("falls back solar when feed omits weather", () => {
+  it("falls back solar with Date.now()/1000 epoch seconds — never pluginClock", () => {
+    const epochMs = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(epochMs);
     const feed: VizRtlSdrFeed = {
       mode: "adsb",
       live: false,
@@ -41,8 +47,10 @@ describe("rtl-sdr-airspace weather meta", () => {
       aircraft: [],
       spectrum: [],
     };
-    const w = normaliseWeather(feed, 1_700_000_000);
+    // pluginClock-like value (scene elapsed seconds) must be ignored
+    const w = normaliseWeather(feed, 42.5);
     expect(Number.isFinite(w.solarElevationDeg)).toBe(true);
-    expect(solarElevationFallback(-33.87, 151.2, 1_700_000_000)).toBe(w.solarElevationDeg);
+    expect(solarElevationFallback(-33.87, 151.2, epochMs / 1000)).toBe(w.solarElevationDeg);
+    expect(w.solarElevationDeg).not.toBe(solarElevationFallback(-33.87, 151.2, 42.5));
   });
 });

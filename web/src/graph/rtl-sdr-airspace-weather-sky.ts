@@ -11,6 +11,10 @@ import {
   starSizeFromMag,
   starVisibilityFromSolarElevation,
 } from "../../../plugins/sdk/rtl-sdr-airspace-astro";
+import {
+  resolveEffectiveSolarElevation,
+  skyDayNightLook,
+} from "../../../plugins/sdk/rtl-sdr-airspace-sky-look";
 import { BRIGHT_STAR_CATALOG } from "../../../plugins/sdk/rtl-sdr-airspace-stars";
 import {
   isPrecipCode,
@@ -262,6 +266,8 @@ export type WeatherSkyScenery = {
   fog: THREE.FogExp2;
   skyBrightness(): number;
   horizonColor(): THREE.Color;
+  /** Live ephemeris elevation in `live` mode, else the override's pinned elevation. */
+  effectiveSolarElevation(): number;
   update(weather: ParsedWeatherMeta, dt: number, reducedMotion: boolean, packClock: number): void;
   dispose(): void;
 };
@@ -407,6 +413,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   let stormAcc = 0;
   let flash = 0;
   let currentSkyBright = 0.7;
+  let lastEffectiveSolarEl = 0;
   let lastStarUpdateMs = 0;
   let lastStarLat = NaN;
   let lastStarLon = NaN;
@@ -425,11 +432,6 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
 
   // Subtle aerial-perspective fog: crisp over the 50 km basin, gracefully dissolving the 1,000 km horizon
   const fog = new THREE.FogExp2(0x9ab8d0, 0.000055);
-
-  function effectiveSolarElevation(w: ParsedWeatherMeta, trueAlt: number): number {
-    // Weather overrides intentionally pin elevation for QA palettes; keep true azimuth.
-    return w.weatherOverride === "live" ? trueAlt : w.solarElevationDeg;
-  }
 
   function refreshStars(lat: number, lon: number, when: Date, force: boolean): void {
     const now = when.getTime();
@@ -471,9 +473,10 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
   function palette(w: ParsedWeatherMeta, dt: number, when: Date): void {
     const sunTrue = solarPosition(w.receiverLat, w.receiverLon, when);
     const moonTrue = lunarPosition(w.receiverLat, w.receiverLon, when);
-    const el = effectiveSolarElevation(w, sunTrue.altitudeDeg);
+    // Live mode: real-time ephemeris. Overrides pin elevation for QA palettes (azimuth stays true).
+    const el = resolveEffectiveSolarElevation(w.weatherOverride, sunTrue.altitudeDeg, w.solarElevationDeg);
+    lastEffectiveSolarEl = el;
     const az = sunTrue.azimuthDeg;
-    // For overrides, keep true azimuth (E/W correctness) but pin altitude to override.
     const sunDir =
       w.weatherOverride === "live"
         ? sunTrue.dir
@@ -482,40 +485,15 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     const cloud = Math.max(0, Math.min(1, w.cloudCover / 100));
     const storm = isStormCode(w.weatherCode);
     const overcast = cloud > 0.65 || w.weatherCode === 3;
-    const night = el < -8;
-    const twilight = !night && el < 8;
+    const look = skyDayNightLook(el, { overcast, storm });
 
-    if (night) {
-      zenT.setRGB(0.025, 0.045, 0.11);
-      horT.setRGB(0.065, 0.095, 0.17);
-      cloudTintT.setRGB(0.24, 0.3, 0.42);
-      currentSkyBright = 0.12;
-    } else if (twilight) {
-      const tw = (el + 8) / 16;
-      zenT.setRGB(0.14 + tw * 0.12, 0.18 + tw * 0.16, 0.38 + tw * 0.22);
-      // Horizon warmth leans toward the sun azimuth (east at dawn, west at dusk)
-      horT.setRGB(0.94, 0.52 + tw * 0.18, 0.3 + tw * 0.22);
-      cloudTintT.setRGB(0.98, 0.76 + tw * 0.16, 0.62 + tw * 0.26);
-      currentSkyBright = 0.36 + tw * 0.3;
-    } else if (overcast || storm) {
-      zenT.setRGB(0.32, 0.39, 0.49);
-      horT.setRGB(0.56, 0.6, 0.65);
-      cloudTintT.setRGB(0.84, 0.87, 0.91);
-      currentSkyBright = storm ? 0.48 : 0.62;
-    } else {
-      zenT.setRGB(0.06, 0.3, 0.66);
-      horT.setRGB(0.58, 0.8, 0.96);
-      cloudTintT.setRGB(0.96, 0.98, 1.0);
-      currentSkyBright = 0.85;
-    }
-
-    if (storm) {
-      zenT.multiplyScalar(0.75);
-      horT.multiplyScalar(0.82);
-    }
+    zenT.setRGB(look.zenith[0], look.zenith[1], look.zenith[2]);
+    horT.setRGB(look.horizon[0], look.horizon[1], look.horizon[2]);
+    cloudTintT.setRGB(look.cloudTint[0], look.cloudTint[1], look.cloudTint[2]);
+    currentSkyBright = look.skyBright;
 
     skyUni.uSunDir.value.set(sunDir.x, sunDir.y, sunDir.z);
-    skyUni.uSunStrength.value = el > -10 ? Math.min(1.3, 0.32 + Math.max(0, el + 6) / 36) : 0;
+    skyUni.uSunStrength.value = look.sunStrength;
     skyUni.uCloud.value = cloud;
     skyUni.uHaze.value = isPrecipCode(w.weatherCode) ? 0.52 : overcast ? 0.36 : 0.12 + cloud * 0.22;
     cloudUni.uCloud.value = cloud;
@@ -526,8 +504,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     skyUni.uMoonDir.value.copy(moonVec);
     const moonAbove = moonTrue.altitudeDeg > 0;
     const moonVis = moonAbove ? Math.min(1, moonTrue.altitudeDeg / 12) * moonTrue.phaseFraction : 0;
-    const moonNightBoost = night || twilight ? 1 : 0.15;
-    skyUni.uMoonStrength.value = moonVis * moonNightBoost * (1 - cloud * 0.7);
+    skyUni.uMoonStrength.value = moonVis * look.moonNightBoost * (1 - cloud * 0.7);
 
     moon.position.set(moonVec.x * MOON_RADIUS, moonVec.y * MOON_RADIUS, moonVec.z * MOON_RADIUS);
     moonLook.set(0, 0, 0);
@@ -542,7 +519,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
         : 0;
     moonUni.uOpacity.value = damp(moonUni.uOpacity.value, moonOpacity, Math.max(0.016, dt), 1.1);
 
-    // Stars — twilight fade from true solar elevation
+    // Stars — civil/nautical twilight ramp from effective solar elevation
     const starVis = starVisibilityFromSolarElevation(el) * (1 - cloud * 0.78);
     starUni.uOpacity.value = damp(starUni.uOpacity.value, starVis, Math.max(0.016, dt), 1.4);
     refreshStars(w.receiverLat, w.receiverLon, when, false);
@@ -558,41 +535,20 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     }
 
     const stepDt = Math.max(0.016, dt);
-    if (night) {
-      key.color.setRGB(0.76, 0.86, 1.0);
-      key.intensity = damp(key.intensity, 0.22 + moonVis * 0.55, stepDt, 1.2);
-      fill.color.setRGB(0.38, 0.5, 0.72);
-      fill.intensity = damp(fill.intensity, 0.42 + moonVis * 0.18, stepDt, 1.2);
-      rim.color.setRGB(0.62, 0.78, 1.0);
-      rim.intensity = damp(rim.intensity, 0.48, stepDt, 1.2);
-      hemi.color.setRGB(0.36, 0.48, 0.72);
-      hemi.groundColor.setRGB(0.14, 0.18, 0.26);
-      hemi.intensity = damp(hemi.intensity, 0.5 + moonVis * 0.12, stepDt, 1.2);
-      moonLight.color.setRGB(0.72, 0.8, 0.95);
-      moonLight.intensity = damp(moonLight.intensity, moonVis * 0.55, stepDt, 1.2);
-    } else if (twilight) {
-      key.color.setRGB(1.0, 0.78, 0.56);
-      key.intensity = damp(key.intensity, 1.65, stepDt, 1.2);
-      fill.color.setRGB(0.55, 0.64, 0.88);
-      fill.intensity = damp(fill.intensity, 0.68, stepDt, 1.2);
-      rim.color.setRGB(1.0, 0.82, 0.64);
-      rim.intensity = damp(rim.intensity, 0.66, stepDt, 1.2);
-      hemi.color.setRGB(0.78, 0.72, 0.88);
-      hemi.groundColor.setRGB(0.24, 0.22, 0.26);
-      hemi.intensity = damp(hemi.intensity, 0.72, stepDt, 1.2);
-      moonLight.intensity = damp(moonLight.intensity, moonVis * 0.2, stepDt, 1.2);
-    } else {
-      key.color.setRGB(1.0, 0.97, 0.91);
-      key.intensity = damp(key.intensity, overcast ? 1.5 : 2.05, stepDt, 1.2);
-      fill.color.setRGB(0.64, 0.8, 0.98);
-      fill.intensity = damp(fill.intensity, 0.72, stepDt, 1.2);
-      rim.color.setRGB(0.86, 0.94, 1.0);
-      rim.intensity = damp(rim.intensity, 0.56, stepDt, 1.2);
-      hemi.color.setRGB(0.76, 0.88, 1.0);
-      hemi.groundColor.setRGB(0.26, 0.34, 0.38);
-      hemi.intensity = damp(hemi.intensity, 0.76 + cloud * 0.16, stepDt, 1.2);
-      moonLight.intensity = damp(moonLight.intensity, 0, stepDt, 1.2);
-    }
+    const moonKeyBoost = look.isNight ? moonVis * 0.55 : 0;
+    const moonFillBoost = look.isNight ? moonVis * 0.18 : 0;
+    const moonHemiBoost = look.isNight ? moonVis * 0.12 : 0;
+    key.color.setRGB(look.keyColor[0], look.keyColor[1], look.keyColor[2]);
+    key.intensity = damp(key.intensity, look.keyIntensity + moonKeyBoost, stepDt, 1.2);
+    fill.color.setRGB(look.fillColor[0], look.fillColor[1], look.fillColor[2]);
+    fill.intensity = damp(fill.intensity, look.fillIntensity + moonFillBoost, stepDt, 1.2);
+    rim.color.setRGB(look.rimColor[0], look.rimColor[1], look.rimColor[2]);
+    rim.intensity = damp(rim.intensity, look.rimIntensity, stepDt, 1.2);
+    hemi.color.setRGB(look.hemiSky[0], look.hemiSky[1], look.hemiSky[2]);
+    hemi.groundColor.setRGB(look.hemiGround[0], look.hemiGround[1], look.hemiGround[2]);
+    hemi.intensity = damp(hemi.intensity, look.hemiIntensity + moonHemiBoost, stepDt, 1.2);
+    moonLight.color.setRGB(0.72, 0.8, 0.95);
+    moonLight.intensity = damp(moonLight.intensity, moonVis * look.moonLightScale, stepDt, 1.2);
 
     fog.color.copy(skyUni.uHorizon.value);
     const targetFog =
@@ -673,6 +629,7 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     fog,
     skyBrightness: () => currentSkyBright,
     horizonColor: () => skyUni.uHorizon.value,
+    effectiveSolarElevation: () => lastEffectiveSolarEl,
     update,
     dispose,
   };

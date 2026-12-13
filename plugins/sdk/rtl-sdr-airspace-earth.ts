@@ -474,6 +474,11 @@ export function groundDayNightTint(solarElevationDeg: number): { bright: number;
   const el = solarElevationDeg;
   if (el > 15) return { bright: 1.06, warmth: 0.06 };
   if (el > -2) return { bright: 0.86 + el / 42, warmth: 0.36 - el / 58 };
-  if (el > -12) return { bright: 0.5 + (el + 12) / 34, warmth: 0.38 };
+  if (el > -6) {
+    // Civil dusk (−2 → −6): collapse sunset warmth so distant terrain is not orange past civil end.
+    const t = (el + 6) / 4; // 1 at −2°, 0 at −6°
+    return { bright: 0.5 + (el + 12) / 34, warmth: 0.14 + Math.max(0, t) * 0.24 };
+  }
+  if (el > -12) return { bright: 0.5 + (el + 12) / 34, warmth: 0.14 };
   return { bright: 0.42, warmth: 0.14 };
 }

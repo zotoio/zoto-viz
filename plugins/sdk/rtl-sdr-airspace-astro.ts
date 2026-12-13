@@ -371,19 +371,20 @@ export function lunarPosition(
 
 /** Civil / nautical / astronomical twilight helpers from solar elevation (deg). */
 export function starVisibilityFromSolarElevation(solarAltDeg: number): number {
-  // 1 at astronomical night (el <= -18), 0 at civil dusk start (el >= -6) with smooth ramps
-  if (solarAltDeg >= -0.5) return 0;
+  // 0 while sun is above the horizon; ramp through civil (−0 → −6) and nautical (−6 → −12);
+  // full by astronomical night (el ≤ −18). Past civil end (−6°) stars are clearly visible.
+  if (solarAltDeg >= 0) return 0;
   if (solarAltDeg <= -18) return 1;
   if (solarAltDeg > -6) {
-    // civil → nautical fade-in
-    return clamp((-0.5 - solarAltDeg) / 5.5, 0, 1) * 0.15;
+    // Civil twilight: 0 → 0.55
+    return clamp(-solarAltDeg / 6, 0, 1) * 0.55;
   }
   if (solarAltDeg > -12) {
     const t = (-6 - solarAltDeg) / 6;
-    return 0.15 + t * 0.45;
+    return 0.55 + t * 0.25;
   }
   const t = (-12 - solarAltDeg) / 6;
-  return 0.6 + t * 0.4;
+  return 0.8 + t * 0.2;
 }
 
 /** Atmospheric extinction factor near the horizon (1 at zenith, ~0.2 at alt≈0). */
