@@ -2,6 +2,7 @@ import * as THREE from "three";
 import {
   earthGroundReceiverKey,
   groundDayNightTint,
+  RS_EARTH_FAR_SPAN_METRES,
   RS_EARTH_MID_SPAN_METRES,
   RS_EARTH_OUTER_SPAN_METRES,
   RS_EARTH_QUANT_DEG,
@@ -12,19 +13,24 @@ import {
 } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
 import { earthCurvatureDropWorld, RS_HORIZ_METRES, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 import {
+  aerialHazeStrength,
+  attachAerialPerspective,
   capturePlaneBaseXZ,
   configureSatelliteTexture,
+  createAerialPerspectiveUniforms,
   detectMaxAnisotropy,
   displaceTerrainPlane,
   sampleHeightfieldWorld,
 } from "./rtl-sdr-airspace-terrain";
 
-/** Dense inner DEM mesh (~193² verts) for harbour/coast detail. */
+/** Dense near DEM mesh (~193² verts) for harbour/coast detail (z13). */
 const INNER_SEG = 192;
-/** Mid DEM+satellite LOD toward the horizon (~129² verts). */
+/** Mid DEM+satellite LOD (~129² verts, z11). */
 const MID_SEG = 128;
-/** Outer atmospheric imagery skirt. */
-const OUTER_SEG = 96;
+/** Far satellite LOD toward cruise horizon (~97² verts, z9). */
+const FAR_SEG = 96;
+/** Outer atmospheric imagery skirt (z6). */
+const OUTER_SEG = 80;
 const BASE_RETRY_BACKOFF_MS = 4_000;
 const MAX_RETRY_BACKOFF_MS = 30_000;
 
@@ -108,11 +114,15 @@ export function shadeNightLights(lights: Uint8ClampedArray, ground: Uint8Clamped
 }
 
 export type EarthGroundScenery = {
-  /** Inner high-res satellite + Terrarium mesh (retained as primary surface handle). */
+  /** Near high-res satellite + Terrarium mesh (retained as primary surface handle). */
   mesh: THREE.Mesh;
-  /** Group holding all 3 concentric curved Earth layers (inner high-res, mid regional, outer horizon skirt). */
+  /** Group holding concentric curved Earth LOD rings (near / mid / far / skirt / limb). */
   group: THREE.Group;
-  applyDayNight(solarElevationDeg: number, horizonColor?: THREE.Color): void;
+  applyDayNight(
+    solarElevationDeg: number,
+    horizonColor?: THREE.Color,
+    weather?: { cloudCover?: number; precip?: boolean },
+  ): void;
   /** Synchronise satellite ground geometry & elevation lookup scale with the active radar range (km). */
   setRangeKm(rangeKm: number): void;
   updateReceiver(
@@ -121,6 +131,7 @@ export type EarthGroundScenery = {
     solarElevationDeg: number,
     horizonColor?: THREE.Color,
     rangeKm?: number,
+    weather?: { cloudCover?: number; precip?: boolean },
   ): void;
   /** Terrain elevation relief only (`>= 0`, world units) at `(worldX, worldZ)`. */
   sampleElevationAt(worldX: number, worldZ: number): number;
@@ -135,24 +146,29 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   const spanM = opts?.spanM ?? RS_EARTH_SPAN_METRES;
   const spanWorld = (spanM / RS_HORIZ_METRES) * RS_WORLD_SPAN;
   const midSpanWorld = (RS_EARTH_MID_SPAN_METRES / RS_HORIZ_METRES) * RS_WORLD_SPAN;
+  const farSpanWorld = (RS_EARTH_FAR_SPAN_METRES / RS_HORIZ_METRES) * RS_WORLD_SPAN;
   const outerSpanWorld = (RS_EARTH_OUTER_SPAN_METRES / RS_HORIZ_METRES) * RS_WORLD_SPAN;
   const loader: EarthGroundLoader = opts?.loader ?? stitchEarthGround;
   const lightLoader = opts?.lightLoader ?? stitchEarthImageryRing;
   const now = opts?.now ?? (() => Date.now());
   const tilesEnabled = opts?.enabled ?? earthTilesEnabled();
   const maxAniso = opts?.anisotropy ?? detectMaxAnisotropy(16);
+  const aerial = createAerialPerspectiveUniforms(12_000);
 
   let activeHorizScale = 1.0;
+  let lastCloud01 = 0.2;
+  let lastPrecip = false;
 
   const group = new THREE.Group();
   group.name = "curved-earth-group";
 
-  // Smooth circular radial feather masks — zero visible square borders from any camera angle
-  const innerAlpha = buildRadialAlphaMap(0.78, 0.99);
-  const midAlpha = buildRadialAlphaMap(0.7, 0.99);
-  const outerAlpha = buildRadialAlphaMap(0.58, 0.98);
+  // Wide radial cross-fades so LOD rings dissolve without hard seams or popping.
+  const innerAlpha = buildRadialAlphaMap(0.62, 0.98);
+  const midAlpha = buildRadialAlphaMap(0.55, 0.98);
+  const farAlpha = buildRadialAlphaMap(0.5, 0.985);
+  const outerAlpha = buildRadialAlphaMap(0.48, 0.99);
 
-  // Layer 1: Inner high-resolution satellite + Terrarium relief disc
+  // Layer 1: Near high-resolution satellite + Terrarium relief disc (z13)
   const geo = new THREE.PlaneGeometry(spanWorld, spanWorld, INNER_SEG, INNER_SEG);
   geo.rotateX(-Math.PI / 2);
   const innerBaseXZ = capturePlaneBaseXZ(geo);
@@ -169,23 +185,25 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     alphaTest: 0.04,
     depthWrite: true,
     depthTest: true,
-    // Keep the crisp inner disc above the mid LOD without z-fighting at the seam.
+    // Keep the crisp near disc above the mid LOD without z-fighting at the seam.
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
+  attachAerialPerspective(mat, aerial, 0.35);
 
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = true;
-  mesh.renderOrder = 2;
+  mesh.renderOrder = 3;
   mesh.frustumCulled = false;
   mesh.name = "earth-ground";
 
-  // Layer 2: Mid high-res DEM+satellite ring (Blue Mountains / Wollongong / Newcastle scale)
+  // Layer 2: Mid DEM+satellite ring (z11 — Blue Mountains / Wollongong scale)
   const midGeo = new THREE.PlaneGeometry(midSpanWorld, midSpanWorld, MID_SEG, MID_SEG);
   midGeo.rotateX(-Math.PI / 2);
   const midBaseXZ = capturePlaneBaseXZ(midGeo);
-  displaceTerrainPlane(midGeo, { baseXZ: midBaseXZ, horizScale: activeHorizScale, yOffset: -0.8 });
+  // Tiny z-bias only — physical curvature already separates rings; avoid artificial bowls.
+  displaceTerrainPlane(midGeo, { baseXZ: midBaseXZ, horizScale: activeHorizScale, yOffset: -0.35 });
 
   const midMat = new THREE.MeshStandardMaterial({
     color: 0x192a3f,
@@ -196,23 +214,50 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     alphaMap: midAlpha,
     transparent: true,
     alphaTest: 0.04,
-    // Mid feather must not write depth — near-zero alpha corners were punching the outer skirt.
     depthWrite: false,
     depthTest: true,
     polygonOffset: true,
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
   });
+  attachAerialPerspective(midMat, aerial, 0.7);
   const midMesh = new THREE.Mesh(midGeo, midMat);
-  midMesh.renderOrder = 1;
+  midMesh.renderOrder = 2;
   midMesh.frustumCulled = false;
   midMesh.name = "earth-ground-mid";
 
-  // Layer 3: Outer planetary curvature skirt (imagery + atmospheric haze only)
+  // Layer 3: Far satellite ring (z9 — toward cruise geometric horizon)
+  const farGeo = new THREE.PlaneGeometry(farSpanWorld, farSpanWorld, FAR_SEG, FAR_SEG);
+  farGeo.rotateX(-Math.PI / 2);
+  const farBaseXZ = capturePlaneBaseXZ(farGeo);
+  displaceTerrainPlane(farGeo, { baseXZ: farBaseXZ, horizScale: activeHorizScale, yOffset: -0.7 });
+
+  const farMat = new THREE.MeshStandardMaterial({
+    color: 0x172839,
+    metalness: 0.045,
+    roughness: 0.91,
+    emissive: 0x0a1524,
+    emissiveIntensity: 0.14,
+    alphaMap: farAlpha,
+    transparent: true,
+    alphaTest: 0.03,
+    depthWrite: false,
+    depthTest: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
+  });
+  attachAerialPerspective(farMat, aerial, 0.92);
+  const farMesh = new THREE.Mesh(farGeo, farMat);
+  farMesh.renderOrder = 1;
+  farMesh.frustumCulled = false;
+  farMesh.name = "earth-ground-far";
+
+  // Layer 4: Low-detail skirt past the far ring so no terrain edge / void remains
   const outerGeo = new THREE.PlaneGeometry(outerSpanWorld, outerSpanWorld, OUTER_SEG, OUTER_SEG);
   outerGeo.rotateX(-Math.PI / 2);
   const outerBaseXZ = capturePlaneBaseXZ(outerGeo);
-  displaceTerrainPlane(outerGeo, { baseXZ: outerBaseXZ, horizScale: activeHorizScale, yOffset: -4.5 });
+  displaceTerrainPlane(outerGeo, { baseXZ: outerBaseXZ, horizScale: activeHorizScale, yOffset: -1.2 });
 
   const outerMat = new THREE.MeshStandardMaterial({
     color: 0x16273c,
@@ -225,20 +270,21 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     depthWrite: false,
     depthTest: true,
   });
+  attachAerialPerspective(outerMat, aerial, 1.0);
   const outerMesh = new THREE.Mesh(outerGeo, outerMat);
   outerMesh.renderOrder = 0;
   outerMesh.frustumCulled = false;
   outerMesh.name = "earth-ground-outer";
 
-  // Subtle curved planetary atmospheric limb backdrop beneath the outer skirt so no black gap ever appears
-  const limbGeo = new THREE.PlaneGeometry(outerSpanWorld * 1.38, outerSpanWorld * 1.38, 48, 48);
+  // Horizon limb: sky-coloured disc beyond the skirt so steep pitch never shows a void
+  const limbGeo = new THREE.PlaneGeometry(outerSpanWorld * 1.45, outerSpanWorld * 1.45, 48, 48);
   limbGeo.rotateX(-Math.PI / 2);
   const limbBaseXZ = capturePlaneBaseXZ(limbGeo);
-  displaceTerrainPlane(limbGeo, { baseXZ: limbBaseXZ, horizScale: 1.0, yOffset: -14 });
+  displaceTerrainPlane(limbGeo, { baseXZ: limbBaseXZ, horizScale: 1.0, yOffset: -2.5 });
   const limbMat = new THREE.MeshBasicMaterial({
     color: 0x4c78a8,
     transparent: true,
-    opacity: 0.92,
+    opacity: 0.94,
     alphaMap: outerAlpha,
     depthWrite: false,
     depthTest: true,
@@ -261,11 +307,11 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
   });
   const seaMesh = new THREE.Mesh(seaGeo, seaMat);
   seaMesh.position.y = 0.15;
-  seaMesh.renderOrder = 1.5;
+  seaMesh.renderOrder = 2.5;
   seaMesh.frustumCulled = false;
   seaMesh.name = "earth-sea-sheen";
 
-  group.add(limbMesh, outerMesh, midMesh, seaMesh, mesh);
+  group.add(limbMesh, outerMesh, farMesh, midMesh, seaMesh, mesh);
 
   let textures: EarthGroundTextures | null = null;
   let elevRgba: Uint8ClampedArray | null = null;
@@ -336,14 +382,15 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     displaceTerrainPlane(midGeo, {
       baseXZ: midBaseXZ,
       horizScale: activeHorizScale,
-      yOffset: -0.8,
+      yOffset: -0.35,
       elevFn: sampleElevRaw,
     });
-    displaceTerrainPlane(outerGeo, { baseXZ: outerBaseXZ, horizScale: activeHorizScale, yOffset: -4.5 });
+    displaceTerrainPlane(farGeo, { baseXZ: farBaseXZ, horizScale: activeHorizScale, yOffset: -0.7 });
+    displaceTerrainPlane(outerGeo, { baseXZ: outerBaseXZ, horizScale: activeHorizScale, yOffset: -1.2 });
     displaceTerrainPlane(limbGeo, {
       baseXZ: limbBaseXZ,
       horizScale: Math.max(1.0, activeHorizScale),
-      yOffset: -14,
+      yOffset: -2.5,
     });
     seaMesh.scale.setScalar(activeHorizScale);
     surfaceRevision += 1;
@@ -390,7 +437,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     displaceTerrainPlane(midGeo, {
       baseXZ: midBaseXZ,
       horizScale: activeHorizScale,
-      yOffset: -0.8,
+      yOffset: -0.35,
       elevFn: sampleElevRaw,
     });
     surfaceRevision += 1;
@@ -404,10 +451,21 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     targetMat.needsUpdate = true;
   }
 
-  function applyDayNight(solarElevationDeg: number, horizonColor?: THREE.Color): void {
+  function applyDayNight(
+    solarElevationDeg: number,
+    horizonColor?: THREE.Color,
+    weather?: { cloudCover?: number; precip?: boolean },
+  ): void {
     lastSolarEl = solarElevationDeg;
+    if (weather?.cloudCover !== undefined) {
+      lastCloud01 = Math.max(0, Math.min(1, weather.cloudCover / 100));
+    }
+    if (weather?.precip !== undefined) lastPrecip = weather.precip;
     const { bright, warmth } = groundDayNightTint(solarElevationDeg);
     const night = 1 - THREE.MathUtils.smoothstep(solarElevationDeg, -9, 2);
+    const haze = aerialHazeStrength(solarElevationDeg, lastCloud01, lastPrecip);
+    aerial.uHazeStrength.value = haze;
+    if (horizonColor) aerial.uHorizon.value.copy(horizonColor);
 
     const tintSurface = (m: THREE.MeshStandardMaterial, hazeBlend: number) => {
       if (!m.map) {
@@ -423,7 +481,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
         m.emissiveIntensity = night * (1 - hazeBlend) * 2.4;
       } else if (horizonColor && hazeBlend > 0) {
         m.emissive.copy(horizonColor);
-        m.emissiveIntensity = hazeBlend;
+        m.emissiveIntensity = hazeBlend * (0.55 + haze * 0.45);
       } else {
         m.emissive.setRGB(
           solarElevationDeg < -4 ? 0.06 : warmth * 0.1,
@@ -434,14 +492,16 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
       }
     };
 
-    tintSurface(mat, 0);
-    tintSurface(midMat, 0.12);
-    tintSurface(outerMat, 0.34);
+    tintSurface(mat, 0.04);
+    tintSurface(midMat, 0.16);
+    tintSurface(farMat, 0.28);
+    tintSurface(outerMat, 0.4);
     seaMat.opacity = solarElevationDeg < -4 ? 0.08 : 0.18 + night * 0.04;
     seaMat.color.setRGB(0.04 * bright, 0.14 * bright, 0.24 * bright);
 
     if (horizonColor) {
-      limbMat.color.copy(horizonColor).lerp(new THREE.Color(0x162b44), 0.35);
+      limbMat.color.copy(horizonColor).lerp(new THREE.Color(0x162b44), 0.22);
+      limbMat.opacity = 0.9 + (1 - night) * 0.06;
     } else {
       limbMat.color.setRGB(0.16 * bright, 0.28 * bright, 0.44 * bright);
     }
@@ -479,11 +539,12 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     lightsRequested = true;
     // Independent of the base tile load: an offline lights layer must not
     // delay or discard terrain. Changing receiver aborts all three requests.
-    const { imagery, midImagery, outerImagery } = textures;
+    const { imagery, midImagery, farImagery, outerImagery } = textures;
     const { signal } = abort;
     void Promise.allSettled([
       loadLights(mat, imagery, spanM, signal),
       midImagery && loadLights(midMat, midImagery, RS_EARTH_MID_SPAN_METRES, signal),
+      farImagery && loadLights(farMat, farImagery, RS_EARTH_FAR_SPAN_METRES, signal),
       outerImagery && loadLights(outerMat, outerImagery, RS_EARTH_OUTER_SPAN_METRES, signal),
     ]);
   }
@@ -499,11 +560,15 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
       midMat.map.dispose();
       midMat.map = null;
     }
+    if (farMat.map) {
+      farMat.map.dispose();
+      farMat.map = null;
+    }
     if (outerMat.map) {
       outerMat.map.dispose();
       outerMat.map = null;
     }
-    for (const m of [mat, midMat, outerMat]) {
+    for (const m of [mat, midMat, farMat, outerMat]) {
       m.emissiveMap?.dispose();
       m.emissiveMap = null;
     }
@@ -517,10 +582,11 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     textures = null;
     loadedKey = null;
     displaceTerrainPlane(geo, { baseXZ: innerBaseXZ, horizScale: activeHorizScale, yOffset: 0 });
-    displaceTerrainPlane(midGeo, { baseXZ: midBaseXZ, horizScale: activeHorizScale, yOffset: -0.8 });
+    displaceTerrainPlane(midGeo, { baseXZ: midBaseXZ, horizScale: activeHorizScale, yOffset: -0.35 });
     surfaceRevision += 1;
     mat.needsUpdate = true;
     midMat.needsUpdate = true;
+    farMat.needsUpdate = true;
     outerMat.needsUpdate = true;
   }
 
@@ -541,8 +607,9 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
       if (disposed || gen !== loadGen || ctrl.signal.aborted) return;
       textures = stitched;
       applyImageryTo(mat, stitched.imagery, maxAniso);
-      if (stitched.midImagery) applyImageryTo(midMat, stitched.midImagery, Math.min(maxAniso, 12));
-      if (stitched.outerImagery) applyImageryTo(outerMat, stitched.outerImagery, Math.min(maxAniso, 8));
+      if (stitched.midImagery) applyImageryTo(midMat, stitched.midImagery, maxAniso);
+      if (stitched.farImagery) applyImageryTo(farMat, stitched.farImagery, maxAniso);
+      if (stitched.outerImagery) applyImageryTo(outerMat, stitched.outerImagery, Math.max(4, Math.min(maxAniso, 12)));
       applyHeights(stitched.elevation, stitched.midElevation);
       loadedKey = key;
       loadedLat = lat;
@@ -573,9 +640,10 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     solarElevationDeg: number,
     horizonColor?: THREE.Color,
     rangeKm?: number,
+    weather?: { cloudCover?: number; precip?: boolean },
   ): void {
     if (rangeKm !== undefined) setRangeKm(rangeKm);
-    applyDayNight(solarElevationDeg, horizonColor);
+    applyDayNight(solarElevationDeg, horizonColor, weather);
     if (!tilesEnabled || disposed) return;
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
 
@@ -612,13 +680,16 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     disposed = true;
     abort?.abort();
     abort = null;
-    for (const m of [mat, midMat, outerMat]) m.emissiveMap?.dispose();
+    for (const m of [mat, midMat, farMat, outerMat]) m.emissiveMap?.dispose();
     geo.dispose();
     mat.map?.dispose();
     mat.dispose();
     midGeo.dispose();
     midMat.map?.dispose();
     midMat.dispose();
+    farGeo.dispose();
+    farMat.map?.dispose();
+    farMat.dispose();
     outerGeo.dispose();
     outerMat.map?.dispose();
     outerMat.dispose();
@@ -628,6 +699,7 @@ export function createEarthGroundScenery(opts?: EarthGroundOptions): EarthGround
     seaMat.dispose();
     innerAlpha?.dispose();
     midAlpha?.dispose();
+    farAlpha?.dispose();
     outerAlpha?.dispose();
   }
 

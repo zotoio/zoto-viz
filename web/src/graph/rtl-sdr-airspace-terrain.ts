@@ -7,6 +7,7 @@
 import * as THREE from "three";
 import {
   earthCurvatureDropWorld,
+  geometricHorizonWorld,
   llToLocal,
   localToLatLon,
   RS_HORIZ_METRES,
@@ -14,9 +15,117 @@ import {
   terrariumHeightM,
 } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 
-/** Soft vertical exaggeration so headlands/Blue Mountains read clearly without clipping low aircraft. */
+/**
+ * Soft vertical scale shared with aircraft altitude once PR #387 lands (`RS_VERTICAL_SCALE`).
+ * Keep at 0.85 — not a curvature exaggeration.
+ */
 export const TERRAIN_HEIGHT_SCALE = 0.85;
 export const MAX_TERRAIN_DISP_M = 1100;
+
+/** Shared uniforms for distance → sky-horizon aerial perspective on terrain materials. */
+export type AerialPerspectiveUniforms = {
+  uHorizon: { value: THREE.Color };
+  uHazeStrength: { value: number };
+  uHazeStart: { value: number };
+  uHazeEnd: { value: number };
+};
+
+/** Build aerial-perspective uniforms sized to a typical cruise / overview eye height. */
+export function createAerialPerspectiveUniforms(eyeHeightM = 12_000): AerialPerspectiveUniforms {
+  const horizonWu = geometricHorizonWorld(eyeHeightM);
+  return {
+    uHorizon: { value: new THREE.Color(0x9ab8d0) },
+    uHazeStrength: { value: 0.55 },
+    uHazeStart: { value: horizonWu * 0.18 },
+    uHazeEnd: { value: horizonWu * 0.98 },
+  };
+}
+
+/**
+ * Physically plausible exponential fog density (FogExp2) from met visibility, cloud cover,
+ * sun elevation and precipitation. Tuned so the 50 km radar basin stays readable while the
+ * far LOD / horizon skirt dissolves into the sky colour.
+ */
+export function aerialFogDensity(opts: {
+  visibilityM: number;
+  cloudCover: number;
+  solarElevationDeg: number;
+  precip?: boolean;
+}): number {
+  const visM = Math.max(2_500, Math.min(40_000, Number.isFinite(opts.visibilityM) ? opts.visibilityM : 20_000));
+  const cloud = Math.max(0, Math.min(1, (Number.isFinite(opts.cloudCover) ? opts.cloudCover : 0) / 100));
+  const el = Number.isFinite(opts.solarElevationDeg) ? opts.solarElevationDeg : 20;
+  // Reference: clear 20 km vis → modest density; scale inversely with visibility.
+  let dens = 0.000055 * (20_000 / visM);
+  dens *= 1 + cloud * 0.55;
+  if (opts.precip) dens *= 1.35;
+  // Daytime Rayleigh scatter is stronger; night haze is cooler / thinner.
+  if (el < -6) dens *= 0.7;
+  else if (el < 2) dens *= 0.88 + Math.max(0, (el + 6) / 8) * 0.12;
+  else if (el > 25) dens *= 1.05;
+  // Keep absolute range safe for ultrawide / high-alt cameras (no milky smear over the basin).
+  return Math.max(0.000028, Math.min(0.00022, dens));
+}
+
+/**
+ * Patch a MeshStandardMaterial so distant fragments gently lerp into the sky horizon colour.
+ * Uses world-XZ distance from the receiver origin (terrain is centred there).
+ */
+export function attachAerialPerspective(
+  mat: THREE.MeshStandardMaterial,
+  uniforms: AerialPerspectiveUniforms,
+  strengthScale = 1,
+): void {
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uHorizon = uniforms.uHorizon;
+    shader.uniforms.uHazeStrength = uniforms.uHazeStrength;
+    shader.uniforms.uHazeStart = uniforms.uHazeStart;
+    shader.uniforms.uHazeEnd = uniforms.uHazeEnd;
+    shader.uniforms.uHazeRingScale = { value: strengthScale };
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+varying vec3 vAerialWorldPos;`,
+      )
+      .replace(
+        "#include <worldpos_vertex>",
+        `#include <worldpos_vertex>
+vAerialWorldPos = (modelMatrix * vec4( transformed, 1.0 )).xyz;`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+uniform vec3 uHorizon;
+uniform float uHazeStrength;
+uniform float uHazeStart;
+uniform float uHazeEnd;
+uniform float uHazeRingScale;
+varying vec3 vAerialWorldPos;`,
+      )
+      .replace(
+        "#include <output_fragment>",
+        `float aerialDist = length( vAerialWorldPos.xz );
+float aerialT = smoothstep( uHazeStart, uHazeEnd, aerialDist ) * uHazeStrength * uHazeRingScale;
+outgoingLight = mix( outgoingLight, uHorizon, clamp( aerialT, 0.0, 0.92 ) );
+#include <output_fragment>`,
+      );
+  };
+  mat.customProgramCacheKey = () => `rs-aerial-${strengthScale.toFixed(2)}`;
+  mat.needsUpdate = true;
+}
+
+/** Haze strength multiplier from sun elevation + cloud cover (0..1 weather cloud). */
+export function aerialHazeStrength(solarElevationDeg: number, cloudCover01: number, precip = false): number {
+  const cloud = Math.max(0, Math.min(1, cloudCover01));
+  const el = Number.isFinite(solarElevationDeg) ? solarElevationDeg : 20;
+  let s = 0.42 + cloud * 0.28;
+  if (precip) s += 0.12;
+  if (el < -6) s *= 0.78;
+  else if (el < 4) s *= 0.9 + Math.max(0, (el + 6) / 10) * 0.1;
+  return Math.max(0.28, Math.min(0.85, s));
+}
 
 /** Decode Mapzen Terrarium RGB → metres (land clamped ≥ 0, ocean → 0). */
 export function decodeTerrariumElevationM(r: number, g: number, b: number): number {

@@ -1,36 +1,42 @@
 import {
+  EARTH_LOD_RINGS,
   latLonToTileFrac,
   metresPerPixel,
   pickEarthZoom,
   RS_HORIZ_METRES,
   RS_WORLD_SPAN,
+  selectEarthLodZoom,
   terrariumHeightM,
 } from "./rtl-sdr-airspace-geo";
 
 const TILE_SIZE = 256;
 /** Crisp inner composite (Sydney Harbour / Botany Bay scale detail). */
 const IMAGERY_OUT_SIZE = 2048;
-/** Mid regional ring stays sharp toward the Blue Mountains / Wollongong coast. */
+/** Mid / far regional rings stay sharp toward the Blue Mountains / Wollongong coast. */
 const RING_IMAGERY_OUT_SIZE = 1536;
+const FAR_IMAGERY_OUT_SIZE = 1280;
 const ELEVATION_OUT_SIZE = 1024;
 const MID_ELEVATION_OUT_SIZE = 768;
 /**
- * Tile budgets per LOD ring. Inner uses up to 9×9 so Sydney Harbour stays at zoom ~12;
- * mid uses up to 8×8 so the Blue Mountains / Wollongong ring holds zoom ~9.
+ * Tile budgets per LOD ring. Near uses up to 11×11 so harbour detail holds zoom 13;
+ * mid uses up to 11×11 for zoom 11; far uses up to 9×9 for zoom 9.
  */
-export const RS_EARTH_MAX_TILES_INNER = 81;
-export const RS_EARTH_MAX_TILES = 64;
+export const RS_EARTH_MAX_TILES_INNER = EARTH_LOD_RINGS.near.maxTiles;
+export const RS_EARTH_MAX_TILES = EARTH_LOD_RINGS.mid.maxTiles;
+export const RS_EARTH_MAX_TILES_FAR = EARTH_LOD_RINGS.far.maxTiles;
 
 /**
- * Inner high-res DEM+satellite disc (~±30 km at zoom 12). The mid LOD ring continues the
- * radar basin and horizon with its own DEM so range rings past the inner rim stay sharp.
+ * Near high-res DEM+satellite disc (~±20 km at zoom 13). Mid (z11) and far (z9) LOD rings
+ * continue the basin toward the geometric horizon; the skirt fills any remaining void.
  */
-export const RS_EARTH_SPAN_FACTOR = 1.2;
-export const RS_EARTH_SPAN_METRES = RS_HORIZ_METRES * RS_EARTH_SPAN_FACTOR;
-/** Mid high-res DEM+satellite ring diameter (~400 km = ±200 km — Blue Mountains / Newcastle). */
-export const RS_EARTH_MID_SPAN_METRES = RS_HORIZ_METRES * 8;
-/** Outer planetary curvature skirt diameter (~1,900 km = ±950 km around receiver). */
-export const RS_EARTH_OUTER_SPAN_METRES = RS_HORIZ_METRES * 38;
+export const RS_EARTH_SPAN_FACTOR = EARTH_LOD_RINGS.near.spanM / RS_HORIZ_METRES;
+export const RS_EARTH_SPAN_METRES = EARTH_LOD_RINGS.near.spanM;
+/** Mid high-res DEM+satellite ring diameter (~160 km = ±80 km — Blue Mountains / Wollongong). */
+export const RS_EARTH_MID_SPAN_METRES = EARTH_LOD_RINGS.mid.spanM;
+/** Far satellite ring diameter (~500 km = ±250 km — toward cruise horizon). */
+export const RS_EARTH_FAR_SPAN_METRES = EARTH_LOD_RINGS.far.spanM;
+/** Outer planetary horizon skirt diameter (~1,200 km = ±600 km around receiver). */
+export const RS_EARTH_OUTER_SPAN_METRES = EARTH_LOD_RINGS.skirt.spanM;
 export const RS_EARTH_QUANT_DEG = 0.002;
 
 /** Quantized receiver cache key so identical/sub-threshold updates never re-trigger tile loads. */
@@ -42,7 +48,7 @@ export function earthGroundReceiverKey(
 ): string {
   const qLat = Math.round(lat / quantDeg);
   const qLon = Math.round(lon / quantDeg);
-  const zoom = pickEarthZoom(lat, spanM, RS_EARTH_MAX_TILES_INNER, 11);
+  const zoom = selectEarthLodZoom(lat, "near");
   return `${qLat}:${qLon}:z${zoom}:s${Math.round(spanM)}`;
 }
 
@@ -139,13 +145,18 @@ async function loadTileImage(
 export type EarthGroundTextures = {
   imagery: HTMLCanvasElement;
   elevation: HTMLCanvasElement;
-  /** Optional mid-regional satellite ring (~500 km diameter, zoom 9–10). */
+  /** Optional mid-regional satellite ring (~160 km diameter, zoom ~11). */
   midImagery?: HTMLCanvasElement;
-  /** Optional mid-regional Terrarium elevation for far-horizon 3D relief. */
+  /** Optional mid-regional Terrarium elevation for regional 3D relief. */
   midElevation?: HTMLCanvasElement;
-  /** Optional outer planetary curvature skirt (~1,900 km diameter, zoom 4–5). */
+  /** Optional far satellite ring (~500 km diameter, zoom ~9). */
+  farImagery?: HTMLCanvasElement;
+  /** Optional outer planetary curvature skirt (~1,200 km diameter, zoom ~6). */
   outerImagery?: HTMLCanvasElement;
   zoom: number;
+  midZoom?: number;
+  farZoom?: number;
+  skirtZoom?: number;
   lat: number;
   lon: number;
 };
@@ -325,18 +336,22 @@ export async function stitchEarthElevationRing(
 }
 
 /**
- * Stitch and receiver-center inner high-res satellite imagery + Terrarium elevation, plus
- * mid-regional DEM+satellite and outer planetary horizon satellite rings so the curved Earth
- * extends seamlessly to the horizon with zero floating slab edges.
+ * Stitch and receiver-center near high-res satellite imagery + Terrarium elevation, plus
+ * mid (z11) DEM+satellite, far (z9) satellite, and outer skirt rings so the curved Earth
+ * extends seamlessly to the geometric horizon with zero floating slab edges.
  */
 export async function stitchEarthGround(
   lat: number,
   lon: number,
-  spanM: number = RS_HORIZ_METRES * 2,
+  spanM: number = RS_EARTH_SPAN_METRES,
   opts?: { tileUrl?: EarthTileUrlBuilder; signal?: AbortSignal; zoom?: number; includeOuterRings?: boolean },
 ): Promise<EarthGroundTextures> {
-  const zoom = opts?.zoom ?? pickEarthZoom(lat, spanM, RS_EARTH_MAX_TILES_INNER, 11);
-  const grid = planStitchGrid(lat, lon, spanM, zoom, RS_EARTH_MAX_TILES_INNER);
+  const near = EARTH_LOD_RINGS.near;
+  const mid = EARTH_LOD_RINGS.mid;
+  const far = EARTH_LOD_RINGS.far;
+  const skirt = EARTH_LOD_RINGS.skirt;
+  const zoom = opts?.zoom ?? selectEarthLodZoom(lat, near);
+  const grid = planStitchGrid(lat, lon, spanM, zoom, near.maxTiles);
   const n = 2 ** zoom;
 
   const urlFor = opts?.tileUrl ?? defaultEarthTileUrl;
@@ -392,41 +407,55 @@ export async function stitchEarthGround(
   }
 
   const includeOuter = opts?.includeOuterRings !== false;
-  const midZoom = pickEarthZoom(lat, RS_EARTH_MID_SPAN_METRES, RS_EARTH_MAX_TILES, 8);
+  const midZoom = selectEarthLodZoom(lat, mid);
+  const farZoom = selectEarthLodZoom(lat, far);
+  const skirtZoom = selectEarthLodZoom(lat, skirt);
   const midPromise = includeOuter
-    ? stitchEarthImageryRing(lat, lon, RS_EARTH_MID_SPAN_METRES, {
+    ? stitchEarthImageryRing(lat, lon, mid.spanM, {
         tileUrl: urlFor,
         signal: opts?.signal,
         zoom: midZoom,
-        maxTiles: RS_EARTH_MAX_TILES,
-        minZoom: 8,
+        maxTiles: mid.maxTiles,
+        minZoom: mid.minZoom,
         outSize: RING_IMAGERY_OUT_SIZE,
       })
     : Promise.resolve(undefined);
   const midElevPromise = includeOuter
-    ? stitchEarthElevationRing(lat, lon, RS_EARTH_MID_SPAN_METRES, {
+    ? stitchEarthElevationRing(lat, lon, mid.spanM, {
         tileUrl: urlFor,
         signal: opts?.signal,
         zoom: midZoom,
-        maxTiles: RS_EARTH_MAX_TILES,
-        minZoom: 8,
+        maxTiles: mid.maxTiles,
+        minZoom: mid.minZoom,
         outSize: MID_ELEVATION_OUT_SIZE,
       })
     : Promise.resolve(undefined);
-  const outerPromise = includeOuter
-    ? stitchEarthImageryRing(lat, lon, RS_EARTH_OUTER_SPAN_METRES, {
+  const farPromise = includeOuter
+    ? stitchEarthImageryRing(lat, lon, far.spanM, {
         tileUrl: urlFor,
         signal: opts?.signal,
-        maxTiles: 16,
-        minZoom: 4,
+        zoom: farZoom,
+        maxTiles: far.maxTiles,
+        minZoom: far.minZoom,
+        outSize: FAR_IMAGERY_OUT_SIZE,
+      })
+    : Promise.resolve(undefined);
+  const outerPromise = includeOuter
+    ? stitchEarthImageryRing(lat, lon, skirt.spanM, {
+        tileUrl: urlFor,
+        signal: opts?.signal,
+        zoom: skirtZoom,
+        maxTiles: skirt.maxTiles,
+        minZoom: skirt.minZoom,
         outSize: 768,
       })
     : Promise.resolve(undefined);
 
-  const [, midImagery, midElevation, outerImagery] = await Promise.all([
+  const [, midImagery, midElevation, farImagery, outerImagery] = await Promise.all([
     Promise.all(jobs),
     midPromise,
     midElevPromise,
+    farPromise,
     outerPromise,
   ]);
 
@@ -445,7 +474,20 @@ export async function stitchEarthGround(
   ectx.imageSmoothingEnabled = false;
   ectx.drawImage(rawElevation, sx, sy, sw, sh, 0, 0, ELEVATION_OUT_SIZE, ELEVATION_OUT_SIZE);
 
-  return { imagery, elevation, midImagery, midElevation, outerImagery, zoom, lat, lon };
+  return {
+    imagery,
+    elevation,
+    midImagery,
+    midElevation,
+    farImagery,
+    outerImagery,
+    zoom,
+    midZoom,
+    farZoom,
+    skirtZoom,
+    lat,
+    lon,
+  };
 }
 
 /** Sample height (scene metres) at local x/z metres from receiver. */

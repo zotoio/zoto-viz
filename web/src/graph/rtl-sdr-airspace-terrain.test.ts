@@ -2,6 +2,8 @@ import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { RS_HORIZ_METRES, RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 import {
+  aerialFogDensity,
+  aerialHazeStrength,
   capturePlaneBaseXZ,
   configureSatelliteTexture,
   decodeTerrariumElevationM,
@@ -152,5 +154,23 @@ describe("rtl-sdr-airspace terrain helpers", () => {
     // World span scale stays consistent with shared geo constants.
     expect(RS_WORLD_SPAN / RS_HORIZ_METRES).toBeCloseTo(0.016, 5);
     tex.dispose();
+  });
+
+  it("raises aerial fog density when visibility drops or clouds thicken", () => {
+    const clear = aerialFogDensity({
+      visibilityM: 25_000,
+      cloudCover: 10,
+      solarElevationDeg: 40,
+    });
+    const hazy = aerialFogDensity({
+      visibilityM: 6_000,
+      cloudCover: 85,
+      solarElevationDeg: 40,
+      precip: true,
+    });
+    expect(hazy).toBeGreaterThan(clear);
+    expect(clear).toBeGreaterThan(0.00002);
+    expect(hazy).toBeLessThan(0.00025);
+    expect(aerialHazeStrength(-20, 0.1)).toBeLessThan(aerialHazeStrength(30, 0.8, true));
   });
 });

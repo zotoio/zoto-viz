@@ -553,7 +553,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     lastSkyBright = weatherSky.skyBrightness();
     // Lock ground / night-lights / aircraft lights to the sky's live ephemeris (or override).
     const solarEl = weatherSky.effectiveSolarElevation();
-    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, solarEl, weatherSky.horizonColor(), wx.rangeKm);
+    earthGround.updateReceiver(wx.receiverLat, wx.receiverLon, solarEl, weatherSky.horizonColor(), wx.rangeKm, {
+      cloudCover: wx.cloudCover,
+      precip: wx.precipMm > 0.02,
+    });
     const surfaceRev = earthGround.surfaceRevision;
     if (rangeKey !== lastOverlayRangeKey || surfaceRev !== lastOverlaySurfaceRev) {
       // Rebuild rings/spokes only when rangeKm or elevation surface actually changes.
