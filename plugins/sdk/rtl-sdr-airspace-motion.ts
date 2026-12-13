@@ -1570,26 +1570,35 @@ export function stepContinuousTrack(
 
   // On any mode transition (e.g., warmup -> interpolating, or dead-reckoning -> interpolating
   // when a late packet arrives), compare against the constant-velocity predicted continuation
-  // (`prevRendered + prevV * dt`) so true discontinuities blend smoothly without canceling `v * dt`.
-  // Absorb predicted→base discontinuities into a residual that decays over ~one poll interval
-  // (dead-reckon between reports; never spring-yank toward the raw fix).
+  // so true discontinuities blend smoothly without canceling `v * dt`.
+  // Detect NEW trajectory discontinuities from the base path alone (exclude the residual already
+  // being blended). Restarting the blend timer every frame while residual is large would turn
+  // linear poll-interval decay into exponential lag (Codex P2).
   if (tr.hasLastBase) {
-    const predX = tr.lastBaseX + tr.residualX + tr.vx * safeDt;
-    const predY = tr.lastBaseY + tr.residualY + tr.vy * safeDt;
-    const predZ = tr.lastBaseZ + tr.residualZ + tr.vz * safeDt;
-    const jumpX = predX - base.x;
-    const jumpY = predY - base.y;
-    const jumpZ = predZ - base.z;
-    const jump = Math.hypot(jumpX, jumpY, jumpZ);
-    const shouldBlend = prevMode !== tr.playoutMode || jump > 2.5;
-    if (shouldBlend && jump < 280) {
-      const scale = jump > 160 ? 160 / jump : 1;
-      tr.residualX = jumpX * scale;
-      tr.residualY = jumpY * scale;
-      tr.residualZ = jumpZ * scale;
-      const blendS = correctionBlendDurationS(tr.ewmaIntervalS);
-      tr.correctionBlendDurationS = blendS;
-      tr.correctionBlendRemainingS = blendS;
+    const predBaseX = tr.lastBaseX + tr.vx * safeDt;
+    const predBaseY = tr.lastBaseY + tr.vy * safeDt;
+    const predBaseZ = tr.lastBaseZ + tr.vz * safeDt;
+    const baseJumpX = predBaseX - base.x;
+    const baseJumpY = predBaseY - base.y;
+    const baseJumpZ = predBaseZ - base.z;
+    const baseJump = Math.hypot(baseJumpX, baseJumpY, baseJumpZ);
+    const modeChanged = prevMode !== tr.playoutMode;
+    const newDiscontinuity = modeChanged || baseJump > 2.5;
+    if (newDiscontinuity) {
+      // Continuity residual: keep the previously rendered pose when base jumps.
+      const jumpX = predBaseX + tr.residualX - base.x;
+      const jumpY = predBaseY + tr.residualY - base.y;
+      const jumpZ = predBaseZ + tr.residualZ - base.z;
+      const jump = Math.hypot(jumpX, jumpY, jumpZ);
+      if (jump < 280) {
+        const scale = jump > 160 ? 160 / jump : 1;
+        tr.residualX = jumpX * scale;
+        tr.residualY = jumpY * scale;
+        tr.residualZ = jumpZ * scale;
+        const blendS = correctionBlendDurationS(tr.ewmaIntervalS);
+        tr.correctionBlendDurationS = blendS;
+        tr.correctionBlendRemainingS = blendS;
+      }
     }
   }
   tr.lastBaseX = base.x;

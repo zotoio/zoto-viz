@@ -1482,6 +1482,35 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(track.correctionBlendRemainingS).toBeLessThan(0.05);
   });
 
+  it("preserves the correction blend deadline across frames (no exponential residual restart)", () => {
+    // Stationary single-sample track → base path is fixed, so only residual decay runs.
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 80, z: 0, heading: 90, gsKt: 0, vertRateFpm: 0, lifecycle: 1 },
+      50_000,
+      { targetDelayS: 12 },
+    );
+    const dt = 1 / 60;
+    stepContinuousTrack(track, 0, dt, false, { targetDelayS: 12 });
+    track.residualX = 100;
+    track.residualY = 0;
+    track.residualZ = 0;
+    track.correctionBlendDurationS = 4;
+    track.correctionBlendRemainingS = 4;
+    track.ewmaIntervalS = 4;
+    track.vx = 0;
+    track.vy = 0;
+    track.vz = 0;
+    // Advance ~1s without new base jumps — timer and residual must decay linearly.
+    for (let f = 0; f < 60; f++) {
+      stepContinuousTrack(track, (f + 1) * dt, dt, false, { targetDelayS: 12 });
+    }
+    expect(track.correctionBlendRemainingS).toBeGreaterThan(2.8);
+    expect(track.correctionBlendRemainingS).toBeLessThan(3.2);
+    // Linear keep ≈ remaining/4 → residual ≈ 100 * 3/4 = 75 (not ~36 from exponential restart).
+    expect(Math.abs(track.residualX)).toBeGreaterThan(65);
+    expect(Math.abs(track.residualX)).toBeLessThan(85);
+  });
+
   it("vertRateFpmToWorldVy matches shared altitude vertical scale", () => {
     const fpm = 1800;
     const metresPerSec = (fpm * RS_FT_TO_METRES) / 60;
