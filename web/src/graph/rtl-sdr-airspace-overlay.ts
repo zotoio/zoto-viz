@@ -6,6 +6,7 @@ import {
 } from "../../../plugins/sdk/rtl-sdr-airspace-location";
 import { apiFetch } from "../core/http";
 import { writePluginConfig } from "../plugins/plugin";
+import { setAirspaceLocationIntent } from "./rtl-sdr-airspace-location-intent";
 import { createAirspaceRadio } from "./rtl-sdr-airspace-radio";
 
 export type GroundPlace = {
@@ -54,6 +55,11 @@ export type AirspaceHudStatus = {
   locationIata?: string;
   locationCity?: string;
   locationCountry?: string;
+  /**
+   * True until GET /location (or a seeded Settings location / live feed) resolves.
+   * HUD must not show Sydney defaults or LOCAL·DEMO during this window.
+   */
+  locationPending?: boolean;
   lat: number;
   lon: number;
   aircraftCount: number;
@@ -267,30 +273,36 @@ function ensureOverlayStyles(): void {
 }
 .rs-location-title {
   position: absolute;
-  top: 48px;
+  /* Sit below the measured header (--bar-h), never under #bar chrome. */
+  top: calc(var(--bar-h, 76px) + 12px);
   left: 50%;
   transform: translateX(-50%);
-  max-width: min(720px, calc(100% - 48px));
-  padding: 6px 14px;
-  border-radius: 8px;
-  background: rgba(8, 14, 26, 0.42);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border: 1px solid rgba(170, 210, 245, 0.22);
+  max-width: min(960px, calc(100% - 64px));
+  padding: 8px 20px;
+  border-radius: 10px;
+  background: rgba(8, 14, 26, 0.48);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(170, 210, 245, 0.28);
   color: #f4f8ff;
-  font-size: 13px;
+  font-size: clamp(15px, 0.55vw, 22px);
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.025em;
   line-height: 1.35;
   text-align: center;
   text-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.55),
-    0 0 18px rgba(0, 0, 0, 0.35);
+    0 1px 2px rgba(0, 0, 0, 0.85),
+    0 2px 10px rgba(0, 0, 0, 0.55),
+    0 0 1px rgba(0, 0, 0, 0.95);
   pointer-events: none;
   z-index: 5;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* Mosaic panes already start under the header — do not double-offset. */
+body.mosaic .rs-location-title {
+  top: 12px;
 }
 .rs-location-title[hidden] {
   display: none;
@@ -660,7 +672,25 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
           lat?: number;
           lon?: number;
           name?: string;
+          title?: string;
+          airport?: string;
+          iata?: string;
+          city?: string;
+          country?: string;
         };
+        if (typeof doc.lat === "number" && typeof doc.lon === "number") {
+          setAirspaceLocationIntent({
+            lat: doc.lat,
+            lon: doc.lon,
+            name: doc.name || "",
+            title: doc.title,
+            airport: doc.airport,
+            iata: doc.iata,
+            city: doc.city,
+            country: doc.country,
+            source: String(doc.source || "").toLowerCase() === "virtual" ? "virtual" : "local",
+          });
+        }
         try {
           writePluginConfig("rtl-sdr-airspace", pluginConfigFromLocationDoc(doc));
         } catch {
@@ -851,18 +881,34 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
 
   function updateHud(hud: AirspaceHudStatus): void {
     if (!hudPillEl) return;
-    radio?.update(hud.mode === "adsb" ? `${hud.source}:${hud.lat.toFixed(3)}:${hud.lon.toFixed(3)}` : "");
-    const title = resolveLocationTitle(hud);
+    const pending = hud.locationPending === true;
+    const coordsReady = Number.isFinite(hud.lat) && Number.isFinite(hud.lon);
+    radio?.update(
+      !pending && hud.mode === "adsb" && coordsReady
+        ? `${hud.source}:${hud.lat.toFixed(3)}:${hud.lon.toFixed(3)}`
+        : "",
+    );
+    const title = pending ? "" : resolveLocationTitle(hud);
     const bufBucket = hud.bufferDelayMs ? Math.round(hud.bufferDelayMs / 100) : 0;
-    const sig = `${hud.source}|${hud.live}|${hud.simulated}|${hud.locationName}|${title}|${hud.lat.toFixed(3)}|${hud.lon.toFixed(3)}|${hud.aircraftCount}|${hud.cameraPhase}|${hud.followedCallsign ?? ""}|${hud.followedRoute ?? ""}|${hud.mode}|${hud.rangeKm}|${bufBucket}`;
+    const sig = `${hud.source}|${hud.live}|${hud.simulated}|${pending}|${hud.locationName}|${title}|${coordsReady ? hud.lat.toFixed(3) : "—"}|${coordsReady ? hud.lon.toFixed(3) : "—"}|${hud.aircraftCount}|${hud.cameraPhase}|${hud.followedCallsign ?? ""}|${hud.followedRoute ?? ""}|${hud.mode}|${hud.rangeKm}|${bufBucket}`;
     if (sig === lastHudSig) return;
     lastHudSig = sig;
 
     if (locationTitleEl) {
-      const showTitle = hud.mode === "adsb" && Boolean(title);
+      const showTitle = !pending && hud.mode === "adsb" && Boolean(title);
       locationTitleEl.hidden = !showTitle;
       locationTitleEl.textContent = showTitle ? title : "";
       locationTitleEl.title = showTitle ? title : "";
+    }
+
+    if (pending) {
+      hudPillEl.title = "Resolving airspace location…";
+      hudPillEl.innerHTML =
+        `<span class="rs-hud-dot" style="background:#8aa4c0;box-shadow:0 0 8px #8aa4c0"></span>` +
+        `<span class="rs-hud-badge" style="background:rgba(120,150,180,0.22);color:#c5d6ea">LOCATING</span>` +
+        `<span class="rs-hud-loc">Resolving location…</span>` +
+        `<span class="rs-hud-meta">waiting for /location</span>`;
+      return;
     }
 
     const isVirtual = hud.source === "virtual";
@@ -902,11 +948,12 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
           `, jitter ±${hud.bufferJitterMs ?? 0} ms, ${hud.interpolatingCount ?? 0}/${hud.aircraftCount} spline-buffered)`
         : "");
 
+    const coordTag = coordsReady ? `${hud.lat.toFixed(3)}°, ${hud.lon.toFixed(3)}° · ` : "";
     hudPillEl.innerHTML =
       `<span class="rs-hud-dot" style="background:${dotColor};box-shadow:0 0 8px ${dotColor}"></span>` +
       `<span class="rs-hud-badge" style="background:${badgeBg};color:${dotColor}">${badgeLabel}</span>` +
       `<span class="rs-hud-loc">${escapeHtml(hud.locationName)}</span>` +
-      `<span class="rs-hud-meta">${hud.lat.toFixed(3)}°, ${hud.lon.toFixed(3)}° · ${hud.aircraftCount} ac · ${escapeHtml(camTag)}${bufTag}</span>`;
+      `<span class="rs-hud-meta">${coordTag}${hud.aircraftCount} ac · ${escapeHtml(camTag)}${bufTag}</span>`;
 
     if (hudPopEl && !popOpen) {
       renderPopoverContent(hud);
@@ -941,11 +988,16 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
 
     updateHud(params.hud);
 
+    const barH =
+      typeof getComputedStyle === "function"
+        ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--bar-h")) || 76
+        : 76;
+    const titleTop = document.body?.classList.contains("mosaic") ? 12 : barH + 12;
     const occupied: Rect2D[] = [
-      // Reserve bottom-left for HUD pill, top edge for zoto-viz header, and top-centre title
+      // Reserve bottom-left for HUD pill, header band, and top-centre title under --bar-h
       { x: 0, y: h - 56, w: 480, h: 56 },
-      { x: 0, y: 0, w, h: 42 },
-      { x: Math.max(0, w * 0.5 - 360), y: 42, w: Math.min(720, w), h: 40 },
+      { x: 0, y: 0, w, h: Math.max(42, barH) },
+      { x: Math.max(0, w * 0.5 - 480), y: titleTop, w: Math.min(960, w), h: 44 },
     ];
     const svgParts: string[] = [];
     const seenAc = new Set<number>();

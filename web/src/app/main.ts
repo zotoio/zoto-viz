@@ -1,7 +1,9 @@
 import {
   airspaceLocationSyncKey,
+  formatAirspaceLocationTitle,
   locationPatchFromPluginConfig,
 } from "../../../plugins/sdk/rtl-sdr-airspace-location";
+import { setAirspaceLocationIntent } from "../graph/rtl-sdr-airspace-location-intent";
 import { AUDIO_DRIVES, NetScene, escapeHtml, type DreamAnim, type Filters } from "../graph/scene";
 import { Panel } from "../ui/panel";
 import { allModes, arcadeSlotFor, defaultCatalogMode, defaultOpts, hostEngine, modeById, type ViewMode } from "../core/modes";
@@ -1045,6 +1047,24 @@ function syncAirspaceLocation(config: Record<string, string>): void {
       body: JSON.stringify(patch),
     });
     if (!res.ok) throw new Error(`Airspace location: ${res.status}`);
+    // Move scenery terrain / HUD on this switch — do not wait for the next collector tick.
+    setAirspaceLocationIntent({
+      lat: patch.lat,
+      lon: patch.lon,
+      name: patch.name,
+      title: formatAirspaceLocationTitle({
+        airport: patch.airport,
+        iata: patch.iata,
+        city: patch.city,
+        country: patch.country,
+        name: patch.name,
+      }),
+      airport: patch.airport,
+      iata: patch.iata,
+      city: patch.city,
+      country: patch.country,
+      source: patch.source,
+    });
   }).catch(() => {
     if (airspaceLocationKey === key) airspaceLocationKey = "";
   });
