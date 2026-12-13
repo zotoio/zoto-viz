@@ -1,10 +1,10 @@
 import type { VizDataFrame, VizRtlSdrFeed } from "../../../sdk/viz-contract";
 import {
   altFtToSceneMetres,
+  altFtToWorldHeight,
   clampHorizRange,
   llToLocal,
   RS_HORIZ_METRES,
-  RS_VERT_SCENE_METRES,
   RS_WORLD_SPAN,
 } from "plugins/sdk/rtl-sdr-airspace-geo";
 import {
@@ -329,7 +329,8 @@ export function packAirspaceSlots(
     const fadeIn = Math.min(1, 0.35 + st.seenFor * 1.3);
     const fadeOut = st.age > 20 ? Math.max(0, 1 - (st.age - 20) / 8) : 1;
     row[base] = st.x / RS_HORIZ_METRES;
-    row[base + 1] = st.y / RS_VERT_SCENE_METRES;
+    // World-Y fraction above terrain (same metres×RS_VERTICAL_SCALE mapping as DEM).
+    row[base + 1] = altFtToWorldHeight(st.altFt) / RS_WORLD_SPAN;
     row[base + 2] = st.z / RS_HORIZ_METRES;
     row[base + 3] = displayRssi;
     // Pack −1 when track is not confident so scenery never falls back to 0° North.
