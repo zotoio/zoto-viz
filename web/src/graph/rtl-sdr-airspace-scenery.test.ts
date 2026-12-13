@@ -325,10 +325,12 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
 
     const dropLines = sc.root.getObjectByName("adsb-drop-lines") as THREE.LineSegments;
     const posAttr = dropLines.geometry.getAttribute("position") as THREE.BufferAttribute;
-    // Aircraft 0 (highest RSSI = low 3,200 ft) vs Aircraft 1 (36,000 ft): dramatic vertical separation
+    // Aircraft 0 (highest RSSI = low 3,200 ft) vs Aircraft 1 (36,000 ft): true-scale vertical separation
+    // (~136 wu at RS_VERTICAL_SCALE=0.85 — same metres-per-world-unit as DEM).
     const lowTopY = posAttr.getY(0);
     const highTopY = posAttr.getY(2);
-    expect(highTopY - lowTopY).toBeGreaterThan(200);
+    expect(highTopY - lowTopY).toBeGreaterThan(120);
+    expect(highTopY - lowTopY).toBeLessThan(160);
     // Drop-line bottoms seat on curved ground at each aircraft's own (x, z). Seeded demo
     // playout may place different airspeeds at different lagged offsets, so feet need not share Y.
     expect(posAttr.getY(1)).toBeLessThan(posAttr.getY(0));

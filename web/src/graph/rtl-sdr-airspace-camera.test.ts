@@ -8,20 +8,25 @@ import {
   DEFAULT_DIRECTOR_CONFIG,
   distanceAwareAircraftScale,
   encodeCameraMode,
+  FOLLOW_CHASE_DIST_MAX_MUL,
+  FOLLOW_CHASE_DIST_MIN_MUL,
+  FOLLOW_CHASE_TARGET_FILL,
   FOLLOW_SHOTS,
+  followCharacteristicSizeWu,
+  followChaseDistanceWu,
   smootherstep,
   type CameraDirectorInput,
   type TrackedAircraft,
 } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
+import { MODEL_JET_LENGTH } from "../../../plugins/sdk/rtl-sdr-airspace-scale";
 import {
-  altFtToSceneMetres,
+  altFtToWorldHeight,
   clampHorizRange,
   llToLocal,
-  RS_ALT_BASE_Y,
   RS_HORIZ_METRES,
-  RS_VERT_SCENE_METRES,
   RS_WORLD_SPAN,
 } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
+import { trueScaleForAircraft } from "../../../plugins/sdk/rtl-sdr-airspace-scale";
 
 function makeDemoAircraft(t = 0): TrackedAircraft[] {
   const origin = { lat: -33.874, lon: 151.206 };
@@ -31,6 +36,7 @@ function makeDemoAircraft(t = 0): TrackedAircraft[] {
     { hash: 303, p0: 3.3, drift: 0.04, alt: 22000, rssi: 0.71 },
     { hash: 404, p0: 4.8, drift: -0.04, alt: 4500, rssi: 0.64 },
   ];
+  const visualScale = trueScaleForAircraft("A320");
   return specs.map((s) => {
     const ang = s.p0 + t * 0.05;
     const lat = origin.lat + Math.sin(ang) * 0.35 + s.drift * Math.sin(t * 0.11);
@@ -41,18 +47,17 @@ function makeDemoAircraft(t = 0): TrackedAircraft[] {
       ((Math.atan2(dlon * Math.cos((origin.lat * Math.PI) / 180), dlat) * 180) / Math.PI + 360) % 360;
     const [rawX, , rawZ] = llToLocal(lat, lon, origin);
     const [xM, zM] = clampHorizRange(rawX, rawZ);
-    const yM = altFtToSceneMetres(s.alt);
     return {
       hash: s.hash,
       x: (xM / RS_HORIZ_METRES) * RS_WORLD_SPAN,
-      y: (yM / RS_VERT_SCENE_METRES) * RS_WORLD_SPAN + RS_ALT_BASE_Y,
+      y: altFtToWorldHeight(s.alt),
       z: (zM / RS_HORIZ_METRES) * RS_WORLD_SPAN,
       heading,
       pitch: 1.5,
       roll: 6,
       rssi: s.rssi,
       lifecycle: 1,
-      visualScale: 14,
+      visualScale,
     };
   });
 }
@@ -465,10 +470,70 @@ describe("rtl-sdr-airspace camera director", () => {
       roll: -12,
       rssi: 0.8,
       lifecycle: 1,
-      visualScale: 12,
+      visualScale: trueScaleForAircraft("A320"),
     };
     const pose = computeFollowPose(lowAc, "low-flank", 2, false, 16 / 9, DEFAULT_DIRECTOR_CONFIG.minCamAltY);
     expect(pose.position[1]).toBeGreaterThanOrEqual(DEFAULT_DIRECTOR_CONFIG.minCamAltY);
+    // Chase cam stays close: within max chase mul of characteristic size.
+    const size = followCharacteristicSizeWu(lowAc.visualScale);
+    const dist = Math.hypot(
+      pose.position[0] - lowAc.x,
+      pose.position[1] - lowAc.y,
+      pose.position[2] - lowAc.z,
+    );
+    expect(dist).toBeLessThan(size * FOLLOW_CHASE_DIST_MAX_MUL * 1.35);
+    expect(dist).toBeGreaterThan(size * FOLLOW_CHASE_DIST_MIN_MUL * 0.55);
+  });
+
+  it("followChaseDistanceWu clamps to 2.5–4× size and targets ~25–40% viewport fill", () => {
+    const scale = trueScaleForAircraft("A320");
+    const size = followCharacteristicSizeWu(scale);
+    expect(size).toBeCloseTo(scale * MODEL_JET_LENGTH, 6);
+
+    const d = followChaseDistanceWu(size, 42, 16 / 9);
+    expect(d).toBeGreaterThanOrEqual(size * FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
+    expect(d).toBeLessThanOrEqual(size * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
+
+    // Viewport width fill ≈ size / (2 * d * tan(vFov/2) * aspect)
+    const vHalf = Math.tan((42 * Math.PI) / 180 / 2);
+    const hHalf = vHalf * (16 / 9);
+    const fill = size / (2 * d * hHalf);
+    expect(fill).toBeGreaterThanOrEqual(0.25);
+    expect(fill).toBeLessThanOrEqual(0.4);
+    expect(FOLLOW_CHASE_TARGET_FILL).toBeGreaterThanOrEqual(0.25);
+    expect(FOLLOW_CHASE_TARGET_FILL).toBeLessThanOrEqual(0.4);
+
+    // Larger airframes → proportionally larger chase distance.
+    const heavySize = followCharacteristicSizeWu(trueScaleForAircraft("A388"));
+    const dHeavy = followChaseDistanceWu(heavySize, 42, 16 / 9);
+    expect(dHeavy).toBeGreaterThan(d);
+
+    // Tiny / huge sizes still clamp to the mul band.
+    expect(followChaseDistanceWu(0.01)).toBeCloseTo(0.01 * FOLLOW_CHASE_DIST_MIN_MUL, 5);
+    const huge = followChaseDistanceWu(100, 20, 1);
+    expect(huge).toBeLessThanOrEqual(100 * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
+  });
+
+  it("computeFollowPose places the chase cam behind & above looking ahead of the nose", () => {
+    const ac: TrackedAircraft = {
+      hash: 1,
+      x: 0,
+      y: 80,
+      z: 0,
+      heading: 90, // East → +X
+      pitch: 0,
+      roll: 0,
+      rssi: 0.8,
+      lifecycle: 1,
+      visualScale: trueScaleForAircraft("A320"),
+    };
+    const pose = computeFollowPose(ac, "rear-quarter", 0, false, 16 / 9, 0.4);
+    // Behind an eastbound aircraft → camera has smaller x than the aircraft.
+    expect(pose.position[0]).toBeLessThan(ac.x);
+    // Above
+    expect(pose.position[1]).toBeGreaterThan(ac.y);
+    // Aim is ahead of the nose (east of aircraft)
+    expect(pose.target[0]).toBeGreaterThan(ac.x);
   });
 
   it("frames all 4 Sydney demo aircraft cleanly inside the overview frustum across aspect ratios", () => {
@@ -502,14 +567,18 @@ describe("rtl-sdr-airspace camera director", () => {
     }
   });
 
-  it("scales aircraft smoothly with camera distance (crisp up close, readable in overview)", () => {
-    const nearJet = distanceAwareAircraftScale(95, 0.8, 0);
-    const midJet = distanceAwareAircraftScale(650, 0.8, 0);
-    const farJet = distanceAwareAircraftScale(1800, 0.8, 0);
-    expect(nearJet).toBeLessThan(midJet);
-    expect(midJet).toBeLessThan(farJet);
-    expect(nearJet).toBeGreaterThan(10);
-    expect(farJet).toBeLessThan(28);
+  it("scales aircraft smoothly with camera distance (true scale up close, min pixels far away)", () => {
+    const nearJet = distanceAwareAircraftScale(2, 0.8, 0, { aircraftType: "A320" });
+    const midJet = distanceAwareAircraftScale(200, 0.8, 0, { aircraftType: "A320" });
+    const farJet = distanceAwareAircraftScale(1800, 0.8, 0, { aircraftType: "A320" });
+    expect(nearJet).toBeLessThanOrEqual(midJet + 1e-9);
+    expect(midJet).toBeLessThanOrEqual(farJet + 1e-9);
+    // Near: true physical scale (≪ old arbitrary 11–22).
+    expect(nearJet).toBeGreaterThan(0.05);
+    expect(nearJet).toBeLessThan(0.25);
+    // Far: boosted but clamped (never balloons).
+    expect(farJet).toBeGreaterThan(nearJet);
+    expect(farJet).toBeLessThan(nearJet * 12.5);
     expect(smootherstep(0)).toBe(0);
     expect(smootherstep(0.5)).toBe(0.5);
     expect(smootherstep(1)).toBe(1);

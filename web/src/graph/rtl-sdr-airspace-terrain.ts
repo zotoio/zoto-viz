@@ -10,12 +10,16 @@ import {
   llToLocal,
   localToLatLon,
   RS_HORIZ_METRES,
+  RS_VERTICAL_SCALE,
   RS_WORLD_SPAN,
   terrariumHeightM,
 } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 
-/** Soft vertical exaggeration so headlands/Blue Mountains read clearly without clipping low aircraft. */
-export const TERRAIN_HEIGHT_SCALE = 0.85;
+/**
+ * Soft vertical scale so headlands/Blue Mountains read clearly without clipping low aircraft.
+ * Must stay identical to {@link RS_VERTICAL_SCALE} so aircraft altitude and DEM share one factor.
+ */
+export const TERRAIN_HEIGHT_SCALE = RS_VERTICAL_SCALE;
 export const MAX_TERRAIN_DISP_M = 1100;
 
 /** Decode Mapzen Terrarium RGB → metres (land clamped ≥ 0, ocean → 0). */
