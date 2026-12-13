@@ -1,6 +1,7 @@
 /** @vitest-environment happy-dom */
 import * as THREE from "three";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { mockPartial } from "../../test-support/mock-partial";
 import {
   LiveryId,
   getLiverySpec,
@@ -19,124 +20,127 @@ import {
   tailSideUsesMirroredTexture,
 } from "./rtl-sdr-airspace-livery-textures";
 
+/** Pixel buffers keyed by canvas — avoids attaching private fields via casts. */
+const liveryBufs = new WeakMap<HTMLCanvasElement, Uint8ClampedArray>();
+
+type Stub2d = CanvasRenderingContext2D & { __sx: number };
+
 /** Minimal 2d context so procedural livery canvases can paint under happy-dom. */
 function installCanvas2dStub(): () => void {
-  const proto = HTMLCanvasElement.prototype;
-  const original = proto.getContext;
-  // Cast through unknown — happy-dom's overloaded getContext signature is stricter than our stub.
-  (proto as unknown as { getContext: typeof proto.getContext }).getContext = function getContext(
+  const original = HTMLCanvasElement.prototype.getContext;
+  const spy = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (
     this: HTMLCanvasElement,
     type: string,
-    ..._rest: unknown[]
+    ...rest: unknown[]
   ) {
-    if (type === "2d") {
-      const w = () => this.width || 512;
-      const h = () => this.height || 512;
-      const key = "__liveryBuf";
-      const store = this as unknown as Record<string, Uint8ClampedArray>;
-      if (!store[key] || store[key]!.length !== w() * h() * 4) {
-        store[key] = new Uint8ClampedArray(w() * h() * 4);
-      }
-      const buf = store[key]!;
-      const idx = (x: number, y: number) => (Math.floor(y) * w() + Math.floor(x)) * 4;
-      const ctx = {
-        canvas: this,
-        fillStyle: "#000000" as string | CanvasGradient,
-        strokeStyle: "#000000",
-        lineWidth: 1,
-        font: "10px sans-serif",
-        textAlign: "left" as CanvasTextAlign,
-        textBaseline: "alphabetic" as CanvasTextBaseline,
-        globalAlpha: 1,
-        __sx: 1 as number,
-        save() {},
-        restore() {},
-        beginPath() {},
-        closePath() {},
-        moveTo() {},
-        lineTo() {},
-        quadraticCurveTo() {},
-        bezierCurveTo() {},
-        arc() {},
-        ellipse() {},
-        fill() {
-          const i = idx(160, Math.floor(h() / 2));
-          buf[i] = 200;
-          buf[i + 1] = 40;
-          buf[i + 2] = 40;
-          buf[i + 3] = 255;
-        },
-        stroke() {},
-        fillRect(x: number, y: number, rw: number, rh: number) {
-          const color = String(this.fillStyle);
-          let r = 20;
-          let g = 20;
-          let b = 20;
-          if (color.startsWith("#") && color.length >= 7) {
-            r = parseInt(color.slice(1, 3), 16);
-            g = parseInt(color.slice(3, 5), 16);
-            b = parseInt(color.slice(5, 7), 16);
-          }
-          for (let yy = Math.max(0, y); yy < Math.min(h(), y + rh); yy++) {
-            for (let xx = Math.max(0, x); xx < Math.min(w(), x + rw); xx++) {
-              const i = idx(xx, yy);
-              buf[i] = r;
-              buf[i + 1] = g;
-              buf[i + 2] = b;
-              buf[i + 3] = 255;
-            }
-          }
-        },
-        strokeRect() {},
-        clearRect() {},
-        translate() {},
-        scale(sx: number) {
-          this.__sx = sx;
-        },
-        rotate() {},
-        createLinearGradient() {
-          return { addColorStop() {} };
-        },
-        createRadialGradient() {
-          return { addColorStop() {} };
-        },
-        fillText(text: string, x: number, y: number) {
-          const i = idx(Math.max(0, x - 10), Math.max(0, y));
-          buf[i] = 255;
-          buf[i + 1] = text.charCodeAt(0) % 200;
-          buf[i + 2] = 80;
-          buf[i + 3] = 255;
-        },
-        drawImage(img: HTMLCanvasElement, dx: number, dy: number) {
-          const src = (img as unknown as Record<string, Uint8ClampedArray>).__liveryBuf;
-          if (!src) return;
-          const sx = this.__sx ?? 1;
-          if (sx === -1) {
-            const sw = img.width || w();
-            const sh = img.height || h();
-            for (let yy = 0; yy < sh; yy++) {
-              for (let xx = 0; xx < sw; xx++) {
-                const si = (yy * sw + xx) * 4;
-                const di = idx(sw - 1 - xx + dx, yy + dy);
-                buf[di] = src[si]!;
-                buf[di + 1] = src[si + 1]!;
-                buf[di + 2] = src[si + 2]!;
-                buf[di + 3] = src[si + 3]!;
-              }
-            }
-          }
-        },
-        getImageData(x: number, y: number) {
-          const i = idx(x, y);
-          return { data: buf.slice(i, i + 4), width: 1, height: 1 };
-        },
-      };
-      return ctx as unknown as CanvasRenderingContext2D;
+    if (type !== "2d") {
+      return original.apply(this, [type, ...rest] as Parameters<typeof original>);
     }
-    return original.call(this, type as "2d");
-  } as typeof proto.getContext;
+    const w = () => this.width || 512;
+    const h = () => this.height || 512;
+    let buf = liveryBufs.get(this);
+    if (!buf || buf.length !== w() * h() * 4) {
+      buf = new Uint8ClampedArray(w() * h() * 4);
+      liveryBufs.set(this, buf);
+    }
+    const idx = (x: number, y: number) => (Math.floor(y) * w() + Math.floor(x)) * 4;
+    const ctx = mockPartial<Stub2d>({
+      canvas: this,
+      fillStyle: "#000000",
+      strokeStyle: "#000000",
+      lineWidth: 1,
+      font: "10px sans-serif",
+      textAlign: "left",
+      textBaseline: "alphabetic",
+      globalAlpha: 1,
+      __sx: 1,
+      save() {},
+      restore() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      quadraticCurveTo() {},
+      bezierCurveTo() {},
+      arc() {},
+      ellipse() {},
+      fill() {
+        const i = idx(160, Math.floor(h() / 2));
+        buf![i] = 200;
+        buf![i + 1] = 40;
+        buf![i + 2] = 40;
+        buf![i + 3] = 255;
+      },
+      stroke() {},
+      fillRect(x: number, y: number, rw: number, rh: number) {
+        const color = String(this.fillStyle);
+        let r = 20;
+        let g = 20;
+        let b = 20;
+        if (color.startsWith("#") && color.length >= 7) {
+          r = parseInt(color.slice(1, 3), 16);
+          g = parseInt(color.slice(3, 5), 16);
+          b = parseInt(color.slice(5, 7), 16);
+        }
+        for (let yy = Math.max(0, y); yy < Math.min(h(), y + rh); yy++) {
+          for (let xx = Math.max(0, x); xx < Math.min(w(), x + rw); xx++) {
+            const i = idx(xx, yy);
+            buf![i] = r;
+            buf![i + 1] = g;
+            buf![i + 2] = b;
+            buf![i + 3] = 255;
+          }
+        }
+      },
+      strokeRect() {},
+      clearRect() {},
+      translate() {},
+      scale(sx: number) {
+        this.__sx = sx;
+      },
+      rotate() {},
+      createLinearGradient() {
+        return mockPartial<CanvasGradient>({ addColorStop() {} });
+      },
+      createRadialGradient() {
+        return mockPartial<CanvasGradient>({ addColorStop() {} });
+      },
+      fillText(text: string, x: number, y: number) {
+        const i = idx(Math.max(0, x - 10), Math.max(0, y));
+        buf![i] = 255;
+        buf![i + 1] = text.charCodeAt(0) % 200;
+        buf![i + 2] = 80;
+        buf![i + 3] = 255;
+      },
+      drawImage(img: CanvasImageSource, dx: number, dy: number) {
+        if (!(img instanceof HTMLCanvasElement)) return;
+        const src = liveryBufs.get(img);
+        if (!src) return;
+        const sx = this.__sx ?? 1;
+        if (sx === -1) {
+          const sw = img.width || w();
+          const sh = img.height || h();
+          for (let yy = 0; yy < sh; yy++) {
+            for (let xx = 0; xx < sw; xx++) {
+              const si = (yy * sw + xx) * 4;
+              const di = idx(sw - 1 - xx + dx, yy + dy);
+              buf![di] = src[si]!;
+              buf![di + 1] = src[si + 1]!;
+              buf![di + 2] = src[si + 2]!;
+              buf![di + 3] = src[si + 3]!;
+            }
+          }
+        }
+      },
+      getImageData(x: number, y: number) {
+        const i = idx(x, y);
+        return mockPartial<ImageData>({ data: buf!.slice(i, i + 4), width: 1, height: 1 });
+      },
+    });
+    return ctx;
+  });
   return () => {
-    proto.getContext = original;
+    spy.mockRestore();
   };
 }
 
