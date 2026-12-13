@@ -160,11 +160,19 @@ export interface VizRtlSdrAircraft {
   lat: number;
   lon: number;
   altFt: number;
-  track: number;
+  /**
+   * True track / heading in degrees. May be omitted or null when ADS-B has no
+   * track — consumers must NOT treat missing as 0° (North).
+   */
+  track?: number | null;
   gsKt: number;
   vertRateFpm: number;
   /** Normalised signal strength 0..1. */
   rssi: number;
+  /** True when alt_baro == "ground" or the provider marks the aircraft on the ground. */
+  onGround?: boolean;
+  /** Seconds since the last position fix (`seen_pos` from readsb / ADS-B). */
+  seenPos?: number | null;
   /** Optional 4-digit transponder squawk code. */
   squawk?: string;
   /** Optional ICAO aircraft type designator (e.g. B738, A320, SF34). */

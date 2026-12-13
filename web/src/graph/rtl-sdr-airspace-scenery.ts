@@ -584,7 +584,15 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         seenHashes.add(trackKey);
 
         const liveAc = liveByHash.get(trackKey);
-        const headingDeg = read(slot, base + 4) * 360;
+        const slotHeadingDeg = read(slot, base + 4) * 360;
+        // Prefer live track; null/undefined must stay missing (never coerce to 0° North).
+        const liveTrack = liveAc?.track;
+        const headingDeg =
+          liveTrack != null && Number.isFinite(liveTrack) ? Number(liveTrack) : slotHeadingDeg;
+        const headingForIngest: number | null =
+          liveAc && (liveTrack == null || !Number.isFinite(liveTrack))
+            ? null
+            : headingDeg;
         const vertFpm = liveAc ? liveAc.vertRateFpm : vertRateFromNorm(read(slot, base + 7));
         const lifecycle = read(slot, base + 9);
         const gsSlot = read(slot, base + 14);
@@ -594,6 +602,9 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         const altFt = liveAc ? liveAc.altFt : altFtSlot > 0 ? altFtSlot * 50_000 : rawAltSlot * 25_000;
         // True calibrated height above the local curved terrain surface!
         const altHeightWorld = altFtSlot > 0 || liveAc ? altFtToWorldHeight(altFt) : Math.max(12, rawAltSlot * WORLD_SPAN);
+        const onGround = Boolean(liveAc?.onGround) || altFt <= 0;
+        const seenPos =
+          liveAc?.seenPos != null && Number.isFinite(liveAc.seenPos) ? Number(liveAc.seenPos) : null;
 
         rows.push({
           hash: trackKey,
@@ -625,10 +636,12 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
               x,
               y: altHeightWorld,
               z,
-              heading: headingDeg,
+              heading: headingForIngest,
               gsKt,
               vertRateFpm: vertFpm,
               lifecycle,
+              onGround,
+              seenPos,
             },
             horizMetres,
             { targetDelayS: lastPlayoutBufferS, seedHistoryS },
@@ -642,10 +655,12 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
               x,
               y: altHeightWorld,
               z,
-              heading: headingDeg,
+              heading: headingForIngest,
               gsKt,
               vertRateFpm: vertFpm,
               lifecycle,
+              onGround,
+              seenPos,
             },
             horizMetres,
           );

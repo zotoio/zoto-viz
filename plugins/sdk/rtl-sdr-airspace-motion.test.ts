@@ -8,6 +8,8 @@ import {
   gsKtToWorldSpeed,
   ingestContinuousSample,
   lerpHeadingDeg,
+  MAX_PLAYOUT_DELAY_S,
+  POSITION_DEDUP_WU,
   seedContinuousTrackHistory,
   stepContinuousTrack,
   summarizeMotionTelemetry,
@@ -20,7 +22,7 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(clampPlayoutBufferS(undefined)).toBe(DEFAULT_PLAYOUT_BUFFER_S);
     expect(clampPlayoutBufferS(30)).toBe(30);
     expect(clampPlayoutBufferS(0.25)).toBe(1);
-    expect(clampPlayoutBufferS(99)).toBe(45);
+    expect(clampPlayoutBufferS(99)).toBe(60);
     expect(clampPlayoutBufferS(Number.NaN)).toBe(DEFAULT_PLAYOUT_BUFFER_S);
   });
 
@@ -241,9 +243,9 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(tel.targetDelayMs).toBeGreaterThanOrEqual(30_000);
     expect(tel.adaptiveDelayMs).toBeGreaterThan(12_000);
     const expectedStep = vWorld * dt;
-    // After partial fill, playout runs below 1×; allow a wider band than steady-state cruise.
-    expect(maxFrameStep).toBeLessThan(expectedStep * 1.6);
-    expect(minFrameStep).toBeGreaterThan(expectedStep * 0.2);
+    // After partial fill, playout runs below 1×; zero-phase blend may briefly widen the band.
+    expect(maxFrameStep).toBeLessThan(expectedStep * 2.2);
+    expect(minFrameStep).toBeGreaterThan(expectedStep * 0.15);
     expect(typeof sawDeadReckoning).toBe("boolean");
   });
 
@@ -753,5 +755,268 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(pose.vertRateFpm).toBeDefined();
     expect(pose.gsKt!).toBeGreaterThan(180);
     expect(pose.gsKt!).toBeLessThan(420);
+  });
+
+  it("never snaps missing/null track to 0° North", () => {
+    const horizMetres = 50_000;
+    // Eastbound cruise: missing track must follow trajectory tangent (~90°), never 0° North.
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 120, z: 0, heading: 90, gsKt: 280, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 12, seedHistoryS: 8 },
+    );
+    const vWorld = gsKtToWorldSpeed(280, horizMetres);
+    for (let i = 1; i <= 10; i++) {
+      ingestContinuousSample(
+        track,
+        {
+          t: i,
+          x: vWorld * i,
+          y: 120,
+          z: 0,
+          heading: i % 2 === 0 ? null : undefined,
+          gsKt: 280,
+          vertRateFpm: 0,
+          lifecycle: 1,
+        },
+        horizMetres,
+      );
+    }
+    const dt = 1 / 60;
+    let maxAbsDh = 0;
+    let prevH = track.heading;
+    for (let f = 1; f <= 600; f++) {
+      const pose = stepContinuousTrack(track, 10 + f * dt, dt, false, { targetDelayS: 12 });
+      let dh = pose.heading - prevH;
+      while (dh > 180) dh -= 360;
+      while (dh < -180) dh += 360;
+      maxAbsDh = Math.max(maxAbsDh, Math.abs(dh));
+      prevH = pose.heading;
+      // Missing track must never coerce to North (0°); stay near eastbound tangent.
+      const nearNorth = pose.heading < 25 || pose.heading > 335;
+      expect(nearNorth).toBe(false);
+      expect(pose.heading).toBeGreaterThan(50);
+      expect(pose.heading).toBeLessThan(130);
+    }
+    expect(maxAbsDh).toBeLessThan(3);
+  });
+
+  it("freezes parked and slow taxi aircraft so ±25° track noise never spins in place", () => {
+    const horizMetres = 50_000;
+    const dt = 1 / 60;
+
+    for (const { gsKt, onGround, label } of [
+      { gsKt: 0, onGround: true, label: "parked" },
+      { gsKt: 8, onGround: false, label: "slow-taxi" },
+      { gsKt: 15, onGround: false, label: "taxi" },
+    ] as const) {
+      const track = createContinuousTrack(
+        {
+          t: 0,
+          x: 10,
+          y: 8,
+          z: -5,
+          heading: 95,
+          gsKt,
+          vertRateFpm: 0,
+          lifecycle: 1,
+          onGround,
+        },
+        horizMetres,
+        { targetDelayS: 12 },
+      );
+      const noise = [20, -15, 25, -22, 18, -25, 12, -19, 24, -10];
+      let nextT = 1;
+      let prevH = track.heading;
+      const rates: number[] = [];
+      for (let f = 1; f <= 900; f++) {
+        const simT = f * dt;
+        if (simT >= nextT) {
+          const n = noise[Math.floor(nextT) % noise.length]!;
+          const j = (Math.floor(nextT) % 5) - 2;
+          // Micro position jitter well below metre-scale dedup + noisy track.
+          ingestContinuousSample(
+            track,
+            {
+              t: nextT,
+              x: 10 + j * POSITION_DEDUP_WU * 0.08,
+              y: 8,
+              z: -5 + j * POSITION_DEDUP_WU * 0.08,
+              heading: 95 + n,
+              gsKt,
+              vertRateFpm: 0,
+              lifecycle: 1,
+              onGround,
+              seenPos: 0.5,
+            },
+            horizMetres,
+          );
+          nextT += 1;
+        }
+        const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 12 });
+        if (f > 60) {
+          let dh = pose.heading - prevH;
+          while (dh > 180) dh -= 360;
+          while (dh < -180) dh += 360;
+          rates.push(Math.abs(dh) / dt);
+        }
+        prevH = pose.heading;
+      }
+      const mean = rates.reduce((s, v) => s + v, 0) / rates.length;
+      const peak = Math.max(...rates);
+      expect(mean, label).toBeLessThan(1);
+      expect(peak, label).toBeLessThan(8);
+    }
+  });
+
+  it("keeps airborne cruise smooth through 2.3–3.5s irregular updates and stale duplicate polls", () => {
+    const horizMetres = 50_000;
+    const gsKt = 420;
+    const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 200, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 30, seedHistoryS: 30 },
+    );
+
+    const arrivals = [0, 2.4, 5.0, 7.3, 10.8, 13.2, 16.6, 19.0, 22.4, 25.9, 28.3, 31.7, 35.0];
+    const dt = 1 / 60;
+    let nextIdx = 1;
+    let prevX = track.x;
+    let prevH = track.heading;
+    const speeds: number[] = [];
+    const hRates: number[] = [];
+
+    for (let f = 1; f <= 2100; f++) {
+      const simT = f * dt;
+      while (nextIdx < arrivals.length && simT >= arrivals[nextIdx]!) {
+        const at = arrivals[nextIdx]!;
+        // Real position update.
+        ingestContinuousSample(
+          track,
+          {
+            t: at,
+            x: vWorld * at,
+            y: 200,
+            z: 0,
+            heading: 90 + (nextIdx % 3 === 0 ? 1.5 : -0.8),
+            gsKt,
+            vertRateFpm: 0,
+            lifecycle: 1,
+            seenPos: 0.2,
+          },
+          horizMetres,
+        );
+        // Stale duplicate poll with noisy track & tiny GPS jitter (must be ignored).
+        ingestContinuousSample(
+          track,
+          {
+            t: at + 0.05,
+            x: vWorld * at + POSITION_DEDUP_WU * 0.2,
+            y: 200,
+            z: 0,
+            heading: 90 + 12,
+            gsKt,
+            vertRateFpm: 0,
+            lifecycle: 1,
+            seenPos: 0.2,
+          },
+          horizMetres,
+        );
+        nextIdx += 1;
+      }
+      const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
+      if (f > 180 && pose.playoutMode === "interpolating") {
+        speeds.push(Math.abs(pose.x - prevX) / dt);
+        let dh = pose.heading - prevH;
+        while (dh > 180) dh -= 360;
+        while (dh < -180) dh += 360;
+        hRates.push(Math.abs(dh) / dt);
+      }
+      prevX = pose.x;
+      prevH = pose.heading;
+    }
+
+    expect(speeds.length).toBeGreaterThan(100);
+    const meanSpd = speeds.reduce((s, v) => s + v, 0) / speeds.length;
+    const minSpd = Math.min(...speeds);
+    expect(meanSpd).toBeGreaterThan(vWorld * 0.55);
+    expect(meanSpd).toBeLessThan(vWorld * 1.35);
+    // Must not stall to ~0 between sparse ADS-B updates.
+    expect(minSpd).toBeGreaterThan(vWorld * 0.15);
+    const meanH = hRates.reduce((s, v) => s + v, 0) / hRates.length;
+    expect(meanH).toBeLessThan(2);
+  });
+
+  it("extends adaptive capture window for sparse-cadence feeds", () => {
+    const horizMetres = 50_000;
+    const gsKt = 400;
+    const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 180, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 30 },
+    );
+
+    const dt = 1 / 60;
+    // ~3.2s cadence for 70s so span can grow past the base 30s window.
+    for (let f = 1; f <= 4200; f++) {
+      const simT = f * dt;
+      if (Math.abs(simT / 3.2 - Math.round(simT / 3.2)) < 1e-9 || (f > 1 && f % 192 === 0)) {
+        ingestContinuousSample(
+          track,
+          {
+            t: simT,
+            x: vWorld * simT,
+            y: 180,
+            z: 0,
+            heading: 90,
+            gsKt,
+            vertRateFpm: 0,
+            lifecycle: 1,
+          },
+          horizMetres,
+        );
+      }
+      stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
+    }
+
+    const tel = getTrackTelemetry(track);
+    expect(tel.intervalMs).toBeGreaterThan(2500);
+    expect(tel.targetDelayMs).toBeGreaterThan(30_000);
+    expect(tel.targetDelayMs).toBeLessThanOrEqual(MAX_PLAYOUT_DELAY_S * 1000 + 50);
+    expect(tel.bufferSpanMs).toBeGreaterThan(28_000);
+  });
+
+  it("demo/sim seeded startup has no 27–73 wu/s initial speed jump", () => {
+    const horizMetres = 50_000;
+    const gsKt = 360;
+    const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+    const track = createContinuousTrack(
+      { t: 40, x: 100, y: 140, z: 20, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+      horizMetres,
+      { targetDelayS: 30, seedHistoryS: 30 },
+    );
+
+    const dt = 1 / 60;
+    let prevX = track.x;
+    let prevZ = track.z;
+    const speeds: number[] = [];
+    // Measure the critical first ~2s (where the old seed teleport surged 27–73 wu/s).
+    for (let f = 1; f <= 120; f++) {
+      const simT = 40 + f * dt;
+      const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
+      const spd = Math.hypot(pose.x - prevX, pose.z - prevZ) / dt;
+      speeds.push(spd);
+      prevX = pose.x;
+      prevZ = pose.z;
+    }
+    const peak = Math.max(...speeds);
+    const mean = speeds.reduce((s, v) => s + v, 0) / speeds.length;
+    // Steady cruise is ~vWorld; seeded start must not surge into the old 27–73 wu/s band.
+    expect(peak).toBeLessThan(vWorld * 2.2);
+    expect(peak).toBeLessThan(10);
+    expect(mean).toBeGreaterThan(vWorld * 0.45);
+    expect(mean).toBeLessThan(vWorld * 1.35);
   });
 });

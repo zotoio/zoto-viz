@@ -55,6 +55,82 @@ def test_parse_aircraft_json(core) -> None:
     assert rows[0]["icao"] == "7c6db2"
     assert rows[0]["callsign"] == "QFA547"
     assert rows[0]["altFt"] == 8300.0
+    assert rows[0]["track"] == 170.4
+    assert rows[0]["onGround"] is False
+
+
+def test_parse_aircraft_json_preserves_missing_track_and_ground(core) -> None:
+    payload = {
+        "now": 123.0,
+        "aircraft": [
+            {
+                "hex": "7cabc1",
+                "flight": "TAXI1",
+                "lat": -33.95,
+                "lon": 151.18,
+                "alt_baro": "ground",
+                "gs": 0,
+                "rssi": -18.0,
+                "seen_pos": 1.2,
+            },
+            {
+                "hex": "7cabc2",
+                "flight": "AIR1",
+                "lat": -33.7,
+                "lon": 151.1,
+                "alt_baro": 12000,
+                "gs": 310,
+                "rssi": -20.0,
+                "seen_pos": 0.4,
+                # track intentionally omitted
+            },
+        ],
+    }
+    rows = core.parse_aircraft_json(json.dumps(payload))
+    by_icao = {r["icao"]: r for r in rows}
+    assert by_icao["7cabc1"]["onGround"] is True
+    assert by_icao["7cabc1"]["altFt"] == 0.0
+    assert by_icao["7cabc1"]["seenPos"] == 1.2
+    assert "track" not in by_icao["7cabc1"]
+    assert "track" not in by_icao["7cabc2"]
+    assert by_icao["7cabc2"]["onGround"] is False
+
+    serialised = core._serialise_aircraft(rows)
+    s_by = {r["icao"]: r for r in serialised}
+    assert "track" not in s_by["7cabc1"]
+    assert "track" not in s_by["7cabc2"]
+    assert s_by["7cabc1"]["onGround"] is True
+    assert s_by["7cabc1"]["seenPos"] == 1.2
+
+
+def test_filter_stale_aircraft_positions(core) -> None:
+    last: dict = {}
+    first = [
+        {"icao": "aa11", "lat": -33.87, "lon": 151.20, "seenPos": 0.5, "altFt": 8000, "gsKt": 300},
+    ]
+    out1 = core.filter_stale_aircraft_positions(first, last)
+    assert len(out1) == 1
+    assert "aa11" in last
+
+    # Unchanged seenPos / near-identical latlon must not advance.
+    dup = [
+        {"icao": "aa11", "lat": -33.87 + 1e-7, "lon": 151.20, "seenPos": 0.5, "altFt": 8000, "gsKt": 300},
+    ]
+    out2 = core.filter_stale_aircraft_positions(dup, last)
+    assert abs(out2[0]["lat"] - (-33.87)) < 1e-9
+
+    stale = [
+        {"icao": "aa11", "lat": -33.88, "lon": 151.21, "seenPos": 22.0, "altFt": 8000, "gsKt": 300},
+    ]
+    out3 = core.filter_stale_aircraft_positions(stale, last)
+    assert abs(out3[0]["lat"] - (-33.87)) < 1e-9
+
+    moved = [
+        {"icao": "aa11", "lat": -33.90, "lon": 151.25, "seenPos": 0.3, "altFt": 8100, "gsKt": 305},
+    ]
+    out4 = core.filter_stale_aircraft_positions(moved, last)
+    assert abs(out4[0]["lat"] - (-33.90)) < 1e-9
+    assert last["aa11"][0] == -33.90
 
 
 def test_parse_rtl_power_csv(core) -> None:
