@@ -91,7 +91,8 @@ export function gmstDeg(jd: number): number {
   const T0 = julianCentury(jd0);
   const gmst0 =
     100.46061837 + 36000.770053608 * T0 + 0.000387933 * T0 * T0 - (T0 * T0 * T0) / 38710000;
-  return mod360(gmst0 + 360.98564736629 * (H / 24) * 24 + 0.000387933 * T * T);
+  // 360.98564736629 °/day × fraction of day (H/24) — do not multiply by H alone
+  return mod360(gmst0 + 360.98564736629 * (H / 24) + 0.000387933 * T * T);
 }
 
 /** Local sidereal time in degrees. Longitude east-positive. */

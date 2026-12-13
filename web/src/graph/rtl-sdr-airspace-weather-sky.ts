@@ -232,13 +232,11 @@ void main() {
   float ca = cos(uLimbAngle);
   float sa = sin(uLimbAngle);
   vec2 q = vec2(ca * p.x - sa * p.y, sa * p.x + ca * p.y);
-  // Phase terminator: uPhase 0=new, 0.5=quarter, 1=full
-  // lit when q.x is on the sunward side past the terminator offset
-  float term = (uPhase * 2.0 - 1.0); // -1..+1
-  float litMask = smoothstep(-0.04, 0.04, q.x * sign(term + 1e-5) + abs(term) - (1.0 - abs(term)) * 0.0);
-  // For waxing/waning use circular terminator approximation
-  float terminator = q.x - term * sqrt(max(0.0, 1.0 - q.y * q.y));
-  litMask = smoothstep(-0.035, 0.035, terminator);
+  // Phase terminator: uPhase 0=new, 0.5=quarter, 1=full (light from +X after limb rotate).
+  // Orthographic sphere: x + (2p-1)·√(1-y²) ≥ 0 is lit — full is entirely ≥0, new entirely ≤0.
+  float term = uPhase * 2.0 - 1.0; // -1..+1
+  float terminator = q.x + term * sqrt(max(0.0, 1.0 - q.y * q.y));
+  float litMask = smoothstep(-0.035, 0.035, terminator);
   float shade = mix(0.08, 1.0, litMask);
   vec3 col = mix(uEarthshine, uLit, shade);
   // Subtle limb brightening

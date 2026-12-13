@@ -3,6 +3,8 @@ import {
   altAzToEnu,
   enuToAltAz,
   equatorialToAltAz,
+  gmstDeg,
+  julianDate,
   lunarPosition,
   solarPosition,
 } from "./rtl-sdr-airspace-astro";
@@ -75,6 +77,16 @@ describe("rtl-sdr-airspace ENU coordinate frame", () => {
     const back = enuToAltAz(altAzToEnu(35, 120));
     expect(back.altitudeDeg).toBeCloseTo(35, 4);
     expect(back.azimuthDeg).toBeCloseTo(120, 4);
+  });
+});
+
+describe("sidereal time", () => {
+  it("advances ~7.5° of GMST over 30 minutes (not ~180°)", () => {
+    const t0 = utc(2024, 3, 25, 0, 0);
+    const t1 = utc(2024, 3, 25, 0, 30);
+    const d = ((gmstDeg(julianDate(t1)) - gmstDeg(julianDate(t0))) + 360) % 360;
+    expect(d).toBeGreaterThan(7.0);
+    expect(d).toBeLessThan(8.0);
   });
 });
 
