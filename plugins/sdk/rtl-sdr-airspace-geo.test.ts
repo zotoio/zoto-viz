@@ -1,15 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
+  altFtToMetres,
   altFtToSceneMetres,
   altFtToWorldHeight,
   clampHorizRange,
   earthCurvatureDropWorld,
   earthCurvatureNormal,
+  gearClearanceWu,
   horizRangeOpacity,
   llToLocal,
   localToLatLon,
+  metresToWorldUnits,
+  metresToWorldY,
   pickEarthZoom,
+  RS_FT_TO_METRES,
   RS_HORIZ_METRES,
+  RS_METRES_PER_WORLD_UNIT,
+  RS_VERTICAL_SCALE,
+  RS_WORLD_SPAN,
 } from "./rtl-sdr-airspace-geo";
 
 describe("rtl-sdr-airspace curved Earth & altitude calibration", () => {
@@ -53,24 +61,35 @@ describe("rtl-sdr-airspace curved Earth & altitude calibration", () => {
     }
   });
 
-  it("clearly separates aircraft flight levels from low approach to high cruise", () => {
+  it("maps altitude with true feet→metres and the shared terrain vertical scale", () => {
+    expect(RS_FT_TO_METRES).toBeCloseTo(0.3048, 6);
+    expect(RS_VERTICAL_SCALE).toBeCloseTo(0.85, 5);
+
+    expect(altFtToMetres(0)).toBe(0);
+    expect(altFtToMetres(36000)).toBeCloseTo(36000 * 0.3048, 6);
+
     const h3200 = altFtToWorldHeight(3200);
     const h11500 = altFtToWorldHeight(11500);
-    const h18500 = altFtToWorldHeight(18500);
     const h24000 = altFtToWorldHeight(24000);
     const h36000 = altFtToWorldHeight(36000);
     const h41000 = altFtToWorldHeight(41000);
 
     expect(h3200).toBeLessThan(h11500);
-    expect(h11500).toBeLessThan(h18500);
-    expect(h18500).toBeLessThan(h24000);
+    expect(h11500).toBeLessThan(h24000);
     expect(h24000).toBeLessThan(h36000);
     expect(h36000).toBeLessThan(h41000);
-    // Pronounced visual height separation between approach (3,200 ft) and cruise (36,000 ft)
-    expect(h36000 - h3200).toBeGreaterThan(200);
-    // High cruise still stays cleanly framed inside overview
-    expect(h41000).toBeLessThan(350);
-    expect(altFtToSceneMetres(36000)).toBeGreaterThan(altFtToSceneMetres(3200) * 5);
+
+    // Exact shared mapping: metres × (span/horiz) × vertical scale.
+    const expected360 = (36000 * RS_FT_TO_METRES * RS_WORLD_SPAN) / RS_HORIZ_METRES * RS_VERTICAL_SCALE;
+    expect(h36000).toBeCloseTo(expected360, 6);
+    expect(h36000).toBeCloseTo(metresToWorldY(36000 * RS_FT_TO_METRES), 6);
+
+    // Scene metres helper is geometric × vertical scale (for packers).
+    expect(altFtToSceneMetres(36000)).toBeCloseTo(36000 * RS_FT_TO_METRES * RS_VERTICAL_SCALE, 6);
+
+    // Gear clearance is unscaled physical metres in world units.
+    expect(gearClearanceWu()).toBeCloseTo(metresToWorldUnits(1.8), 6);
+    expect(gearClearanceWu()).toBeCloseTo(1.8 / RS_METRES_PER_WORLD_UNIT, 6);
   });
 
   it("picks lower zoom levels cleanly for wide regional and horizon satellite rings", () => {
