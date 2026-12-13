@@ -1170,6 +1170,45 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1
+        },
+        "onGround": {
+          "type": "boolean"
+        },
+        "seenPos": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "squawk": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "aircraftType": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "reg": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "originCity": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "destinationCity": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "originIata": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3
+        },
+        "destinationIata": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3
         }
       }
     },

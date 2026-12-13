@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from service import paths, rtlsdr_location
+from service import paths, rtlsdr_location, rtlsdr_routes
 from service.rtlsdr_feed import FEEDS, FeedMode
 
 _WEATHER: Any = None
@@ -564,6 +564,10 @@ def _serialise_aircraft(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             item["aircraftType"] = str(row["aircraftType"])
         if row.get("reg"):
             item["reg"] = str(row["reg"])
+        for key in ("originCity", "destinationCity", "originIata", "destinationIata"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                item[key] = val.strip()
         out.append(item)
     return out
 
@@ -584,7 +588,8 @@ def build_payload(
     location_name: str | None = None,
     range_nm: float | None = None,
 ) -> dict[str, Any]:
-    ac = _serialise_aircraft(aircraft or [])
+    enriched = rtlsdr_routes.enrich_aircraft_routes(aircraft or [], simulated=simulated)
+    ac = _serialise_aircraft(enriched)
     spec = list(spectrum or [])
     wmod = _weather_mod()
     if weather is None and mode in (

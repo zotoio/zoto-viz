@@ -179,6 +179,14 @@ export interface VizRtlSdrAircraft {
   aircraftType?: string;
   /** Optional registration tail number (e.g. VH-VXM). */
   reg?: string;
+  /** Optional published route origin city (from callsign lookup; never fabricated for live traffic). */
+  originCity?: string;
+  /** Optional published route destination city. */
+  destinationCity?: string;
+  /** Optional origin IATA airport code. */
+  originIata?: string;
+  /** Optional destination IATA airport code. */
+  destinationIata?: string;
 }
 
 export interface VizRtlSdrWeather {

@@ -30,6 +30,10 @@ export type AircraftLabelInput = {
   lat: number;
   lon: number;
   squawk?: string;
+  /** Published route origin city when known (omit when absent — never empty/`undefined` text). */
+  originCity?: string;
+  /** Published route destination city when known. */
+  destinationCity?: string;
   isFollowed: boolean;
   opacity: number;
 };
@@ -44,6 +48,8 @@ export type AirspaceHudStatus = {
   aircraftCount: number;
   cameraPhase: string;
   followedCallsign?: string;
+  /** Optional `From → To` for the followed aircraft (shown in the follow cam tag). */
+  followedRoute?: string;
   mode: "adsb" | "spectrum";
   rangeKm: number;
   bufferDelayMs?: number;
@@ -191,6 +197,16 @@ function ensureOverlayStyles(): void {
   border-radius: 3px;
   background: rgba(255, 255, 255, 0.12);
   color: #cde6ff;
+}
+.rs-ac-route {
+  margin-top: 1px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #9fd4ff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .rs-ac-l2 {
   margin-top: 2px;
@@ -423,6 +439,16 @@ function formatCoordLine(lat: number, lon: number, vertRateFpm: number, squawk?:
   const vr = Math.abs(vertRateFpm) >= 120 ? ` · ${vertRateFpm > 0 ? "+" : ""}${Math.round(vertRateFpm)} fpm` : "";
   const sq = squawk ? ` · SQ ${squawk}` : "";
   return `${lat.toFixed(3)}°, ${lon.toFixed(3)}°${vr}${sq}`;
+}
+
+/** Format `From → To` for aircraft labels. Empty when neither city is known (no lone `→`). */
+export function formatRouteLine(originCity?: string, destinationCity?: string): string {
+  const from = typeof originCity === "string" ? originCity.trim() : "";
+  const to = typeof destinationCity === "string" ? destinationCity.trim() : "";
+  if (from && to) return `${from} → ${to}`;
+  if (from) return `${from} →`;
+  if (to) return `→ ${to}`;
+  return "";
 }
 
 function stalkHeightForKind(kind: GroundPlace["kind"], importance: number): number {
@@ -755,7 +781,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     if (!hudPillEl) return;
     radio?.update(hud.mode === "adsb" ? `${hud.source}:${hud.lat.toFixed(3)}:${hud.lon.toFixed(3)}` : "");
     const bufBucket = hud.bufferDelayMs ? Math.round(hud.bufferDelayMs / 100) : 0;
-    const sig = `${hud.source}|${hud.live}|${hud.simulated}|${hud.locationName}|${hud.lat.toFixed(3)}|${hud.lon.toFixed(3)}|${hud.aircraftCount}|${hud.cameraPhase}|${hud.followedCallsign ?? ""}|${hud.mode}|${hud.rangeKm}|${bufBucket}`;
+    const sig = `${hud.source}|${hud.live}|${hud.simulated}|${hud.locationName}|${hud.lat.toFixed(3)}|${hud.lon.toFixed(3)}|${hud.aircraftCount}|${hud.cameraPhase}|${hud.followedCallsign ?? ""}|${hud.followedRoute ?? ""}|${hud.mode}|${hud.rangeKm}|${bufBucket}`;
     if (sig === lastHudSig) return;
     lastHudSig = sig;
 
@@ -772,7 +798,9 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         : "LOCAL · DEMO";
     const camTag =
       hud.cameraPhase === "follow" && hud.followedCallsign
-        ? `FOLLOW ${hud.followedCallsign}`
+        ? hud.followedRoute
+          ? `FOLLOW ${hud.followedCallsign} · ${hud.followedRoute}`
+          : `FOLLOW ${hud.followedCallsign}`
         : hud.cameraPhase.toUpperCase();
     const targetS =
       hud.bufferTargetMs && hud.bufferTargetMs > 0 ? (hud.bufferTargetMs / 1000).toFixed(1) : "30.0";
@@ -865,10 +893,12 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         el.style.borderLeftColor = ac.hudAccent;
 
         const title = ac.callsign || `ICAO-${ac.hash.toString(16).slice(0, 6).toUpperCase()}`;
+        const route = formatRouteLine(ac.originCity, ac.destinationCity);
         const l2 = formatAltitudeLine(ac.altFt, ac.vertRateFpm, ac.gsKt, ac.heading);
         const l3 = formatCoordLine(ac.lat, ac.lon, ac.vertRateFpm, ac.squawk);
         const html =
           `<div class="rs-ac-l1"><span>${escapeHtml(title)}</span><span class="rs-ac-type">${escapeHtml(ac.aircraftType)}</span></div>` +
+          (route ? `<div class="rs-ac-route">${escapeHtml(route)}</div>` : "") +
           `<div class="rs-ac-l2">${escapeHtml(l2)}</div>` +
           `<div class="rs-ac-l3">${escapeHtml(l3)}</div>`;
         if (el.dataset.sig !== html) {
@@ -877,7 +907,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         }
 
         const tagW = 198;
-        const tagH = 54;
+        const tagH = route ? 66 : 54;
         // Candidate offset vectors around the aircraft so callouts never obscure the 3D airframe
         const baseDx = ac.isFollowed ? 84 : 34;
         const baseDy = ac.isFollowed ? -86 : -44;
