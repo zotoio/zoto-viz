@@ -7,7 +7,7 @@ import {
   enrichLocationPlaceMeta,
   formatAirspaceLocationTitle,
   type LocationPlaceMeta,
-} from "./rtl-sdr-airspace-airports.ts";
+} from "./rtl-sdr-airspace-airports";
 
 export {
   enrichLocationPlaceMeta,
@@ -16,7 +16,7 @@ export {
   MAJOR_AIRPORTS,
   type LocationPlaceMeta,
   type MajorAirport,
-} from "./rtl-sdr-airspace-airports.ts";
+} from "./rtl-sdr-airspace-airports";
 
 export type AirspaceLocationSource = "local" | "virtual";
 
