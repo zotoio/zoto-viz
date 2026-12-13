@@ -12,6 +12,13 @@ import { aircraftColour, harmonyHues } from "./munsell";
 import type { VizDataFrame } from "../../../sdk/viz-contract";
 
 describe("rtl-sdr-airspace pack", () => {
+  it("parses playoutBufferSec with a 30s default", () => {
+    expect(parseAirspaceOptions({}).playoutBufferSec).toBe(30);
+    expect(parseAirspaceOptions({ playoutBufferSec: "30" }).playoutBufferSec).toBe(30);
+    expect(parseAirspaceOptions({ playoutBufferSec: "12" }).playoutBufferSec).toBe(12);
+    expect(parseAirspaceOptions({ playoutBufferSec: "99" }).playoutBufferSec).toBe(45);
+  });
+
   it("eases aircraft tracks without popping", () => {
     resetAirspaceTracks();
     const opts = parseAirspaceOptions({ harmony: "Y", reducedMotion: "true", feed: "adsb" });

@@ -1,15 +1,17 @@
 /**
- * Per-aircraft timestamped telemetry jitter buffer with adaptive playout delay
- * and airspeed-matched cubic Hermite spline interpolation + dead-reckoning tail.
+ * Per-aircraft ~30s playout buffer with normalised timeline, overshoot-safe Hermite tweening,
+ * and airspeed-matched dead-reckoning tail.
  *
- * Works like a real-time WebRTC / NetEQ playout buffer:
- *  - Buffers distinct incoming ADS-B / virtual web ADS-B fixes per aircraft with timestamps
- *    and true airspeed/groundspeed + heading + vertical-rate velocity vectors.
- *  - Dynamically estimates each feed's sample interval and jitter via EWMA and slews
- *    `adaptiveDelayS` smoothly (`playoutTime = now - adaptiveDelayS`) with zero rubber-banding.
- *  - Evaluates velocity-matched cubic Hermite splines across buffered intervals using reported
- *    airspeed (knots -> world units/sec), falling back seamlessly to constant-airspeed circular-arc
- *    dead-reckoning when a packet arrives slightly late, with residual-offset blending on recovery.
+ * Works like a delayed media playout / NetEQ-style jitter buffer:
+ *  - Keeps a rolling ~30s (configurable) sample history per aircraft from live ADS-B / virtual /
+ *    demo feeds, with kinematic re-timing so irregular arrivals, duplicates, and micro-bursts do
+ *    not stretch chord speed.
+ *  - Fast-start ramp-in: `adaptiveDelayS` tracks available buffer span up to the configured target
+ *    so newly seen aircraft appear immediately instead of waiting for a full 30s fill. Demo / sim
+ *    tracks can seed synthetic history for an instantly silky sky.
+ *  - Evaluates velocity-matched cubic Hermite splines (shortest-arc heading, gated tangent blend)
+ *    across buffered keyframes for position, speed, climb, yaw, pitch, and bank; circular-arc
+ *    dead-reckoning covers late packets with residual-offset blending on recovery.
  */
 
 import { RS_HORIZ_METRES, RS_VERT_SCENE_METRES, RS_WORLD_SPAN } from "./rtl-sdr-airspace-geo";
@@ -46,9 +48,12 @@ export type PlayoutMode = "warmup" | "interpolating" | "dead-reckoning";
 export type TrackTelemetry = {
   adaptiveDelayMs: number;
   targetDelayMs: number;
+  configuredTargetDelayMs: number;
   intervalMs: number;
   jitterMs: number;
   bufferedSamples: number;
+  /** Milliseconds of buffered media span (newest − oldest). */
+  bufferSpanMs: number;
   /** Milliseconds of buffered future ahead of current playoutTime (negative when dead-reckoning). */
   bufferHeadroomMs: number;
   playoutMode: PlayoutMode;
@@ -62,8 +67,10 @@ export type MotionTelemetrySummary = {
   warmupCount: number;
   avgDelayMs: number;
   maxDelayMs: number;
+  avgTargetDelayMs: number;
   avgIntervalMs: number;
   avgJitterMs: number;
+  avgBufferSpanMs: number;
   minHeadroomMs: number;
 };
 
@@ -78,8 +85,31 @@ export type SmoothedPose = {
   vx: number;
   vy: number;
   vz: number;
+  /** Groundspeed (knots) at the current playout sample — same timeline as pose. */
+  gsKt?: number;
+  /** Vertical rate (ft/min) at the current playout sample. */
+  vertRateFpm?: number;
   playoutMode?: PlayoutMode;
   adaptiveDelayMs?: number;
+  /** Configured playout target (ms). */
+  targetDelayMs?: number;
+  /** Buffered media span newest−oldest (ms). */
+  bufferSpanMs?: number;
+};
+
+export type ContinuousTrackOptions = {
+  /** Target playout delay in seconds (default {@link DEFAULT_PLAYOUT_BUFFER_S}). */
+  targetDelayS?: number;
+  /**
+   * When > 0, seed synthetic history behind the first fix (demo / virtual fast-start) so the
+   * track can begin interpolating at up to `min(targetDelayS, seedHistoryS)` immediately.
+   */
+  seedHistoryS?: number;
+};
+
+export type ContinuousTrackStepOptions = {
+  /** Live override for configured playout target (seconds). */
+  targetDelayS?: number;
 };
 
 export type ContinuousTrackState = {
@@ -89,9 +119,11 @@ export type ContinuousTrackState = {
   ewmaIntervalS: number;
   /** EWMA estimate of inter-arrival jitter |dt - interval| (seconds). */
   ewmaJitterS: number;
-  /** Target adaptive playout delay derived from interval + jitter margin (seconds). */
+  /** Operator-configured playout window (seconds), default {@link DEFAULT_PLAYOUT_BUFFER_S}. */
+  configuredTargetDelayS: number;
+  /** Active target delay = configured window + tiny jitter cushion (seconds). */
   targetDelayS: number;
-  /** Slowly-slewing active playout delay (seconds). */
+  /** Slewing active playout delay (seconds); ramps with available span up to target. */
   adaptiveDelayS: number;
   /** Monotonic playout clock (`now - adaptiveDelayS`, guaranteed non-decreasing). */
   playoutT: number;
@@ -127,20 +159,35 @@ export type ContinuousTrackState = {
   lastUpdateT: number;
 };
 
+/** Legacy helper default for {@link sampleDelayedPose}. */
 export const DEFAULT_RENDER_DELAY_S = 1.4;
-export const MIN_PLAYOUT_DELAY_S = 0.65;
-export const MAX_PLAYOUT_DELAY_S = 8.0;
+/** Default normalised playout window — Andrew's 30s tween buffer. */
+export const DEFAULT_PLAYOUT_BUFFER_S = 30.0;
+/** Hard floor while interpolating once ≥2 samples exist (warmup may sit at 0). */
+export const MIN_PLAYOUT_DELAY_S = 0.35;
+/** Absolute max configurable playout delay. */
+export const MAX_PLAYOUT_DELAY_S = 45.0;
 export const MAX_EXTRAPOLATION_S = 6.0;
 export const MAX_BANK_DEG = 22;
 
-const BUFFER_CAPACITY = 32;
+/** Sample count ceiling (~1 Hz × 45s + micro-burst headroom). */
+const BUFFER_CAPACITY = 128;
+/** Retain a few seconds past the target window for bracket stability. */
+const BUFFER_HISTORY_MARGIN_S = 6.0;
 const TWO_PI = Math.PI * 2;
 const KNOTS_TO_MPS = 0.514444;
 const MAX_TURN_RATE_DEG_S = 3.6;
 const INTERVAL_EWMA_ALPHA = 0.22;
 const JITTER_EWMA_ALPHA = 0.2;
-const DELAY_EXPAND_SLEW_PER_S = 0.14;
-const DELAY_SHRINK_SLEW_PER_S = 0.06;
+/** Steady-state fine expand once near the configured 30s target (must be ≤1 so clock stays synced). */
+const DELAY_EXPAND_SLEW_PER_S = 0.2;
+/**
+ * Ramp-in delay growth rate (≤1). Capped well below realtime so playout still advances
+ * (~0.5×) while the 30s window fills — and so advertised adaptiveDelayS stays equal to
+ * actual `nowT - playoutT` (expand must never outrun the monotonic clock).
+ */
+const DELAY_RAMP_EXPAND_SLEW_PER_S = 0.5;
+const DELAY_SHRINK_SLEW_PER_S = 0.08;
 const RESIDUAL_DECAY_TAU_S = 0.85;
 
 export function wrapRadians(r: number): number {
@@ -209,11 +256,26 @@ function normalizeHeadingDeg(h: number): number {
   return ((h % 360) + 360) % 360;
 }
 
-function computeTargetPlayoutDelay(intervalS: number, jitterS: number): number {
-  // Hold slightly over one full sample interval + 2.5× jitter margin + small processing cushion
-  // so normal rendering continuously interpolates inside the buffer instead of chasing packets.
-  const raw = intervalS * 1.18 + jitterS * 2.5 + 0.14;
-  return Math.max(MIN_PLAYOUT_DELAY_S, Math.min(MAX_PLAYOUT_DELAY_S, raw));
+/** Clamp a user/config playout buffer length into the supported range. */
+export function clampPlayoutBufferS(raw: number | undefined, fallback = DEFAULT_PLAYOUT_BUFFER_S): number {
+  const v = Number.isFinite(raw) ? Number(raw) : fallback;
+  return Math.max(1, Math.min(MAX_PLAYOUT_DELAY_S, v));
+}
+
+/**
+ * Target delay is the configured playout window (default 30s). Interval/jitter EWMA still drive
+ * diagnostics and a tiny safety margin so chronic late packets widen slightly without undoing
+ * the long normalised timeline.
+ */
+function computeTargetPlayoutDelay(
+  configuredTargetS: number,
+  intervalS: number,
+  jitterS: number,
+): number {
+  const base = clampPlayoutBufferS(configuredTargetS);
+  // Tiny jitter cushion (capped) — never the primary delay driver at 30s scale.
+  const cushion = Math.min(2.5, Math.max(0, jitterS * 1.5 + Math.max(0, intervalS - 2) * 0.15));
+  return Math.max(MIN_PLAYOUT_DELAY_S, Math.min(MAX_PLAYOUT_DELAY_S, base + cushion));
 }
 
 function buildBufferedSample(
@@ -251,7 +313,7 @@ function buildBufferedSample(
   };
 }
 
-/** Create a per-aircraft timestamped telemetry jitter buffer initialized with the first fix. */
+/** Create a per-aircraft timestamped telemetry playout buffer initialized with the first fix. */
 export function createContinuousTrack(
   sample: {
     t: number;
@@ -264,18 +326,21 @@ export function createContinuousTrack(
     lifecycle: number;
   },
   horizMetres: number = RS_HORIZ_METRES,
+  opts?: ContinuousTrackOptions,
 ): ContinuousTrackState {
   const first = buildBufferedSample(sample, horizMetres);
   const initInterval = 1.0;
   const initJitter = 0.04;
-  const targetDelayS = computeTargetPlayoutDelay(initInterval, initJitter);
-  return {
+  const configured = clampPlayoutBufferS(opts?.targetDelayS);
+  const targetDelayS = computeTargetPlayoutDelay(configured, initInterval, initJitter);
+  const tr: ContinuousTrackState = {
     buffer: [first],
     ewmaIntervalS: initInterval,
     ewmaJitterS: initJitter,
+    configuredTargetDelayS: configured,
     targetDelayS,
-    // Start at zero effective lag on sample #1 and slew smoothly upward as samples #2+ arrive
-    // so new aircraft glide smoothly immediately without freezing during initial buffer fill.
+    // Start at zero effective lag on sample #1 and ramp toward the ~30s window as span grows
+    // so new aircraft glide immediately instead of sitting invisible for a full buffer fill.
     adaptiveDelayS: 0,
     playoutT: sample.t,
     intervalCount: 0,
@@ -303,6 +368,57 @@ export function createContinuousTrack(
     vertRateFpm: first.vertRateFpm,
     lastUpdateT: sample.t,
   };
+  const seedS = Math.max(0, Number.isFinite(opts?.seedHistoryS) ? Number(opts!.seedHistoryS) : 0);
+  if (seedS > 0.5) {
+    seedContinuousTrackHistory(tr, seedS, horizMetres);
+  }
+  return tr;
+}
+
+/**
+ * Backfill synthetic history behind the newest fix along constant heading / airspeed / climb.
+ * Used for demo & virtual fast-start so the sky is populated and Hermite-smooth immediately.
+ */
+export function seedContinuousTrackHistory(
+  tr: ContinuousTrackState,
+  historyS: number,
+  horizMetres: number = RS_HORIZ_METRES,
+  stepS = 1.0,
+): void {
+  const newest = tr.buffer[tr.buffer.length - 1];
+  if (!newest) return;
+  const span = Math.max(0, Math.min(tr.targetDelayS + BUFFER_HISTORY_MARGIN_S, historyS));
+  if (span < 0.5) return;
+  const step = Math.max(0.5, Math.min(2.5, stepS));
+  const steps = Math.max(1, Math.min(Math.floor(span / step), BUFFER_CAPACITY - 1));
+  const seeded: BufferedTelemetrySample[] = [];
+  for (let i = steps; i >= 1; i--) {
+    const dtBack = i * step;
+    const t = newest.t - dtBack;
+    const [ux, uz] = headingToUnitXZ(newest.heading);
+    seeded.push(
+      buildBufferedSample(
+        {
+          t,
+          x: newest.x - ux * newest.speedWorld * dtBack,
+          y: Math.max(6, newest.y - newest.vy * dtBack),
+          z: newest.z - uz * newest.speedWorld * dtBack,
+          heading: newest.heading,
+          gsKt: newest.gsKt,
+          vertRateFpm: newest.vertRateFpm,
+          lifecycle: newest.lifecycle,
+        },
+        horizMetres,
+      ),
+    );
+  }
+  tr.buffer = [...seeded, newest];
+  tr.intervalCount = Math.max(tr.intervalCount, steps);
+  const avail = Math.max(0, newest.t - tr.buffer[0]!.t);
+  tr.adaptiveDelayS = Math.min(tr.targetDelayS, avail * 0.95);
+  tr.playoutT = newest.t - tr.adaptiveDelayS;
+  tr.playoutMode = tr.buffer.length >= 2 ? "interpolating" : "warmup";
+  tr.ewmaIntervalS = step;
 }
 
 /**
@@ -388,7 +504,11 @@ export function ingestContinuousSample(
     tr.ewmaIntervalS = (1 - INTERVAL_EWMA_ALPHA) * tr.ewmaIntervalS + INTERVAL_EWMA_ALPHA * dtStat;
   }
   tr.intervalCount += 1;
-  tr.targetDelayS = computeTargetPlayoutDelay(tr.ewmaIntervalS, tr.ewmaJitterS);
+  tr.targetDelayS = computeTargetPlayoutDelay(
+    tr.configuredTargetDelayS,
+    tr.ewmaIntervalS,
+    tr.ewmaJitterS,
+  );
 
   // Update smoothed turn rate for bank visualization & bounded dead-reckoning tail.
   const hUnwrapped = unwrapHeadingDeg(prev.heading, next.heading);
@@ -397,12 +517,36 @@ export function ingestContinuousSample(
   tr.turnRateDegPerS =
     tr.intervalCount > 1 ? tr.turnRateDegPerS * 0.45 + clampedTurn * 0.55 : clampedTurn;
 
+  // Keep last-ingested kinematics as fallback; playout step overwrites with tweened values.
   tr.gsKt = next.gsKt;
   tr.vertRateFpm = next.vertRateFpm;
 
   tr.buffer.push(next);
+  // Retain enough history for BOTH the configured target and the still-active playout clock.
+  // When the operator lowers playoutBufferSec, adaptiveDelayS / playoutT slew down slowly —
+  // pruning only to the new smaller target would delete the active Hermite bracket.
+  const activeDelayS = Math.max(
+    tr.configuredTargetDelayS,
+    tr.targetDelayS,
+    tr.adaptiveDelayS,
+    Math.max(0, next.t - tr.playoutT),
+  );
+  const retainSpan = activeDelayS + BUFFER_HISTORY_MARGIN_S;
+  while (
+    tr.buffer.length > 4 &&
+    next.t - tr.buffer[0]!.t > retainSpan &&
+    tr.buffer[0]!.t < tr.playoutT - 1.0
+  ) {
+    tr.buffer.shift();
+  }
   if (tr.buffer.length > BUFFER_CAPACITY) {
-    tr.buffer.splice(0, tr.buffer.length - BUFFER_CAPACITY);
+    // Capacity clamp still refuses to drop the active playout bracket.
+    while (tr.buffer.length > BUFFER_CAPACITY && tr.buffer[0]!.t < tr.playoutT - 1.0) {
+      tr.buffer.shift();
+    }
+    if (tr.buffer.length > BUFFER_CAPACITY) {
+      tr.buffer.splice(0, tr.buffer.length - BUFFER_CAPACITY);
+    }
   }
   return true;
 }
@@ -456,6 +600,8 @@ function evalHermiteInterval(
   heading: number;
   turnRateDegS: number;
   lifecycle: number;
+  gsKt: number;
+  vertRateFpm: number;
 } {
   const h = Math.max(1e-3, s1.t - s0.t);
   const u = Math.max(0, Math.min(1, (playoutT - s0.t) / h));
@@ -507,7 +653,9 @@ function evalHermiteInterval(
   const heading = blendTrackAndTangentHeading(interpHdg, tangentHdg, horizSpeed);
 
   const lifecycle = s0.lifecycle + (s1.lifecycle - s0.lifecycle) * u;
-  return { x, y, z, vx, vy, vz, heading, turnRateDegS, lifecycle };
+  const gsKt = s0.gsKt + (s1.gsKt - s0.gsKt) * u;
+  const vertRateFpm = s0.vertRateFpm + (s1.vertRateFpm - s0.vertRateFpm) * u;
+  return { x, y, z, vx, vy, vz, heading, turnRateDegS, lifecycle, gsKt, vertRateFpm };
 }
 
 function evalCircularDeadReckon(
@@ -524,6 +672,8 @@ function evalCircularDeadReckon(
   heading: number;
   turnRateDegS: number;
   lifecycle: number;
+  gsKt: number;
+  vertRateFpm: number;
 } {
   const dt = Math.max(0, Math.min(MAX_EXTRAPOLATION_S, leadS));
   const v = anchor.speedWorld;
@@ -555,12 +705,14 @@ function evalCircularDeadReckon(
     heading,
     turnRateDegS: turnRateDegPerS,
     lifecycle: anchor.lifecycle,
+    gsKt: anchor.gsKt,
+    vertRateFpm: anchor.vertRateFpm,
   };
 }
 
 /**
- * Advance the per-aircraft adaptive-delay jitter buffer by one animation frame (`dt`).
- * Slews playout delay gently so `playoutT` stays strictly monotonic with zero rubber-banding,
+ * Advance the per-aircraft playout buffer by one animation frame (`dt`).
+ * Ramps delay with available span toward the configured ~30s window (monotonic `playoutT`),
  * interpolates Hermite splines when buffered, and dead-reckons cleanly on late packets.
  */
 export function stepContinuousTrack(
@@ -568,8 +720,17 @@ export function stepContinuousTrack(
   nowT: number,
   dt: number,
   reducedMotion: boolean,
+  opts?: ContinuousTrackStepOptions,
 ): SmoothedPose {
   const safeDt = Math.max(0, Math.min(0.2, Number.isFinite(dt) ? dt : 1 / 60));
+  if (opts?.targetDelayS != null) {
+    tr.configuredTargetDelayS = clampPlayoutBufferS(opts.targetDelayS);
+    tr.targetDelayS = computeTargetPlayoutDelay(
+      tr.configuredTargetDelayS,
+      tr.ewmaIntervalS,
+      tr.ewmaJitterS,
+    );
+  }
   const buf = tr.buffer;
   if (buf.length === 0) {
     return {
@@ -583,41 +744,42 @@ export function stepContinuousTrack(
       vx: tr.vx,
       vy: tr.vy,
       vz: tr.vz,
+      gsKt: tr.gsKt,
+      vertRateFpm: tr.vertRateFpm,
       playoutMode: "warmup",
       adaptiveDelayMs: Math.round(tr.adaptiveDelayS * 1000),
+      targetDelayMs: Math.round(tr.targetDelayS * 1000),
+      bufferSpanMs: 0,
     };
   }
 
   const newest = buf[buf.length - 1]!;
   const oldest = buf[0]!;
+  const spanAvailable = Math.max(0, newest.t - oldest.t);
 
-  // Smoothly slew adaptiveDelayS toward targetDelayS ONLY once we have >= 2 buffered samples
-  // (or gently ramp up during warmup so we transition into full buffered playout without freezing).
-  if (buf.length >= 2) {
-    const spanAvailable = Math.max(0, newest.t - oldest.t);
-    // Cap delay by buffer span so a collapsing buffer can shrink delay (avoids chronic DR).
-    const desiredDelay = Math.min(
-      tr.targetDelayS,
-      Math.max(MIN_PLAYOUT_DELAY_S, spanAvailable * 0.95),
+  // Grow/shrink delay in lockstep with the playout clock (Codex P2):
+  //   playoutAdvance = dt − delayDelta  ⇒  adaptiveDelayS === nowT − playoutT always.
+  // Expand rate ≤ 1 so playout never runs backwards; during ramp-in aircraft still
+  // crawl (~0.5×) instead of freezing while the 30s window fills.
+  const spanCap = spanAvailable * 0.95;
+  const desiredDelay = buf.length >= 2 ? Math.min(tr.targetDelayS, spanCap) : 0;
+  const actualDelay = Math.max(0, nowT - tr.playoutT);
+  let delayDelta = 0;
+  if (desiredDelay > actualDelay) {
+    // "Filling" means still chasing the *current* span-capped desired — not the eventual
+    // 30s target. Seeded tracks already at spanCap must cruise at full rate (not 0.5×).
+    const filling = actualDelay < desiredDelay * 0.92;
+    const expandRate = Math.min(
+      1,
+      filling ? DELAY_RAMP_EXPAND_SLEW_PER_S : DELAY_EXPAND_SLEW_PER_S,
     );
-    const delta = desiredDelay - tr.adaptiveDelayS;
-    if (delta > 0) {
-      tr.adaptiveDelayS = Math.min(desiredDelay, tr.adaptiveDelayS + DELAY_EXPAND_SLEW_PER_S * safeDt);
-    } else if (delta < 0) {
-      tr.adaptiveDelayS = Math.max(desiredDelay, tr.adaptiveDelayS - DELAY_SHRINK_SLEW_PER_S * safeDt);
-    }
-  } else {
-    tr.adaptiveDelayS = 0;
+    delayDelta = Math.min(desiredDelay - actualDelay, expandRate * safeDt);
+  } else if (desiredDelay < actualDelay) {
+    delayDelta = -Math.min(actualDelay - desiredDelay, DELAY_SHRINK_SLEW_PER_S * safeDt);
   }
-
-  // Advance playout clock monotonically (never runs backwards even while adaptiveDelayS expands)
-  const targetPlayoutT = nowT - tr.adaptiveDelayS;
-  if (targetPlayoutT >= tr.playoutT) {
-    tr.playoutT = targetPlayoutT;
-  } else {
-    // Clamp minimum playout clock progress gently to 0.85× real time if delay is growing
-    tr.playoutT = Math.max(tr.playoutT + safeDt * 0.85, targetPlayoutT);
-  }
+  const playoutAdvance = Math.max(0, safeDt - delayDelta);
+  tr.playoutT += playoutAdvance;
+  tr.adaptiveDelayS = Math.max(0, nowT - tr.playoutT);
 
   const prevMode = tr.playoutMode;
   let base: {
@@ -630,6 +792,8 @@ export function stepContinuousTrack(
     heading: number;
     turnRateDegS: number;
     lifecycle: number;
+    gsKt: number;
+    vertRateFpm: number;
   };
 
   if (buf.length === 1) {
@@ -695,6 +859,9 @@ export function stepContinuousTrack(
   tr.vx = base.vx;
   tr.vy = base.vy;
   tr.vz = base.vz;
+  // Same playout timeline for telemetry labels / HUD as airframe + camera consume.
+  tr.gsKt = base.gsKt;
+  tr.vertRateFpm = base.vertRateFpm;
 
   // Smooth attitude (heading, pitch, realistic turn bank) with longer taus so
   // discrete ADS-B heading/vert-rate steps never twitch the airframe or follow-cam.
@@ -713,8 +880,15 @@ export function stepContinuousTrack(
   tr.lifecycle = dampEase(tr.lifecycle, tr.targetLifecycle, safeDt, 0.45);
   tr.lastUpdateT = nowT;
 
-  // Trim old samples strictly behind playoutT (keeping 2 trailing knots for stability)
-  while (buf.length > 4 && buf[2]!.t < tr.playoutT - 1.0) {
+  // Retain the configured ~30s (+margin) window. Only drop samples that are both
+  // behind playout and outside the target span — otherwise ramp-in trim collapses
+  // available span and caps adaptiveDelay far below the 30s target.
+  const oldestAllowed = newest.t - (tr.configuredTargetDelayS + BUFFER_HISTORY_MARGIN_S);
+  while (
+    buf.length > 4 &&
+    buf[0]!.t < oldestAllowed &&
+    buf[2]!.t < tr.playoutT - 1.0
+  ) {
     buf.shift();
   }
 
@@ -729,21 +903,29 @@ export function stepContinuousTrack(
     vx: tr.vx,
     vy: tr.vy,
     vz: tr.vz,
+    gsKt: tr.gsKt,
+    vertRateFpm: tr.vertRateFpm,
     playoutMode: tr.playoutMode,
     adaptiveDelayMs: Math.round(tr.adaptiveDelayS * 1000),
+    targetDelayMs: Math.round(tr.targetDelayS * 1000),
+    bufferSpanMs: Math.round(spanAvailable * 1000),
   };
 }
 
-/** Read diagnostic jitter-buffer telemetry for one tracked aircraft. */
+/** Read diagnostic playout-buffer telemetry for one tracked aircraft. */
 export function getTrackTelemetry(tr: ContinuousTrackState): TrackTelemetry {
   const newest = tr.buffer[tr.buffer.length - 1];
+  const oldest = tr.buffer[0];
   const headroomS = newest ? newest.t - tr.playoutT : 0;
+  const spanS = newest && oldest ? Math.max(0, newest.t - oldest.t) : 0;
   return {
     adaptiveDelayMs: Math.round(tr.adaptiveDelayS * 1000),
     targetDelayMs: Math.round(tr.targetDelayS * 1000),
+    configuredTargetDelayMs: Math.round(tr.configuredTargetDelayS * 1000),
     intervalMs: Math.round(tr.ewmaIntervalS * 1000),
     jitterMs: Math.round(tr.ewmaJitterS * 1000),
     bufferedSamples: tr.buffer.length,
+    bufferSpanMs: Math.round(spanS * 1000),
     bufferHeadroomMs: Math.round(headroomS * 1000),
     playoutMode: tr.playoutMode,
     airspeedKt: Math.round(tr.gsKt),
@@ -758,8 +940,10 @@ export function summarizeMotionTelemetry(tracks: Iterable<ContinuousTrackState>)
   let warmupCount = 0;
   let sumDelay = 0;
   let maxDelay = 0;
+  let sumTarget = 0;
   let sumInterval = 0;
   let sumJitter = 0;
+  let sumSpan = 0;
   let minHeadroom = Infinity;
 
   for (const tr of tracks) {
@@ -770,8 +954,10 @@ export function summarizeMotionTelemetry(tracks: Iterable<ContinuousTrackState>)
     else warmupCount += 1;
     sumDelay += t.adaptiveDelayMs;
     if (t.adaptiveDelayMs > maxDelay) maxDelay = t.adaptiveDelayMs;
+    sumTarget += t.targetDelayMs;
     sumInterval += t.intervalMs;
     sumJitter += t.jitterMs;
+    sumSpan += t.bufferSpanMs;
     if (t.bufferHeadroomMs < minHeadroom) minHeadroom = t.bufferHeadroomMs;
   }
 
@@ -783,8 +969,10 @@ export function summarizeMotionTelemetry(tracks: Iterable<ContinuousTrackState>)
       warmupCount: 0,
       avgDelayMs: 0,
       maxDelayMs: 0,
+      avgTargetDelayMs: 0,
       avgIntervalMs: 0,
       avgJitterMs: 0,
+      avgBufferSpanMs: 0,
       minHeadroomMs: 0,
     };
   }
@@ -795,8 +983,10 @@ export function summarizeMotionTelemetry(tracks: Iterable<ContinuousTrackState>)
     warmupCount,
     avgDelayMs: Math.round(sumDelay / trackedCount),
     maxDelayMs: maxDelay,
+    avgTargetDelayMs: Math.round(sumTarget / trackedCount),
     avgIntervalMs: Math.round(sumInterval / trackedCount),
     avgJitterMs: Math.round(sumJitter / trackedCount),
+    avgBufferSpanMs: Math.round(sumSpan / trackedCount),
     minHeadroomMs: Number.isFinite(minHeadroom) ? minHeadroom : 0,
   };
 }

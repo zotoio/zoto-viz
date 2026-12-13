@@ -138,6 +138,17 @@ config:
       - [storm, Thunderstorm]
       - [night, Clear night]
     hint: Drive sky lighting and clouds from live Open-Meteo weather at the active location, or preview a preset.
+  - key: playoutBufferSec
+    label: playout buffer (sec)
+    type: number
+    default: 30
+    min: 5
+    max: 45
+    step: 1
+    hint: >-
+      Normalised aircraft animation delay window (default 30s). Telemetry is tweened/eased
+      across this rolling buffer so irregular ADS-B arrivals never jerk the airframe, camera,
+      or labels. Newly seen aircraft ramp in from available samples (demo feeds seed history).
   - key: reducedMotion
     label: reduced motion
     type: boolean
