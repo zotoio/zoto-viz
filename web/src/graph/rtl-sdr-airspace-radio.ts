@@ -102,8 +102,9 @@ export function createAirspaceRadio() {
       (active ? play : url).focus();
     }
   }
-  button.addEventListener("click", () => expand(panel.hidden));
-  for (const el of [panel, button]) {
+  button.addEventListener("click", () => expand(!!panel.hidden));
+  const controls: HTMLElement[] = [panel, button];
+  for (const el of controls) {
     el.addEventListener("pointerdown", e => e.stopPropagation());
     el.addEventListener("click", e => e.stopPropagation());
     el.addEventListener("keydown", e => {
