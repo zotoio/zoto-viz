@@ -14,6 +14,7 @@ import {
   FOLLOW_SHOTS,
   followCharacteristicSizeWu,
   followChaseDistanceWu,
+  followChaseFillFractions,
   smootherstep,
   type CameraDirectorInput,
   type TrackedAircraft,
@@ -485,33 +486,68 @@ describe("rtl-sdr-airspace camera director", () => {
     expect(dist).toBeGreaterThan(size * FOLLOW_CHASE_DIST_MIN_MUL * 0.55);
   });
 
-  it("followChaseDistanceWu clamps to 2.5–4× size and targets ~25–40% viewport fill", () => {
+  it("followChaseDistanceWu clamps to ~1.2–3× size and targets ~25–40% of the smaller axis", () => {
     const scale = trueScaleForAircraft("A320");
     const size = followCharacteristicSizeWu(scale);
     expect(size).toBeCloseTo(scale * MODEL_JET_LENGTH, 6);
+
+    expect(FOLLOW_CHASE_DIST_MIN_MUL).toBeGreaterThanOrEqual(1.1);
+    expect(FOLLOW_CHASE_DIST_MIN_MUL).toBeLessThanOrEqual(1.3);
+    expect(FOLLOW_CHASE_DIST_MAX_MUL).toBeGreaterThan(FOLLOW_CHASE_DIST_MIN_MUL);
+    expect(FOLLOW_CHASE_TARGET_FILL).toBeGreaterThanOrEqual(0.25);
+    expect(FOLLOW_CHASE_TARGET_FILL).toBeLessThanOrEqual(0.4);
 
     const d = followChaseDistanceWu(size, 42, 16 / 9);
     expect(d).toBeGreaterThanOrEqual(size * FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
     expect(d).toBeLessThanOrEqual(size * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
 
-    // Viewport width fill ≈ size / (2 * d * tan(vFov/2) * aspect)
-    const vHalf = Math.tan((42 * Math.PI) / 180 / 2);
-    const hHalf = vHalf * (16 / 9);
-    const fill = size / (2 * d * hHalf);
-    expect(fill).toBeGreaterThanOrEqual(0.25);
-    expect(fill).toBeLessThanOrEqual(0.4);
-    expect(FOLLOW_CHASE_TARGET_FILL).toBeGreaterThanOrEqual(0.25);
-    expect(FOLLOW_CHASE_TARGET_FILL).toBeLessThanOrEqual(0.4);
+    const fill16 = followChaseFillFractions(size, d, 42, 16 / 9);
+    expect(fill16.min).toBeGreaterThanOrEqual(0.25);
+    expect(fill16.min).toBeLessThanOrEqual(0.4);
+    // On landscape the smaller fill axis is width.
+    expect(fill16.min).toBeCloseTo(fill16.width, 6);
 
     // Larger airframes → proportionally larger chase distance.
     const heavySize = followCharacteristicSizeWu(trueScaleForAircraft("A388"));
     const dHeavy = followChaseDistanceWu(heavySize, 42, 16 / 9);
     expect(dHeavy).toBeGreaterThan(d);
 
-    // Tiny / huge sizes still clamp to the mul band.
-    expect(followChaseDistanceWu(0.01)).toBeCloseTo(0.01 * FOLLOW_CHASE_DIST_MIN_MUL, 5);
+    // Tiny / huge sizes still clamp to the mul band (with near-plane clearance).
+    const tiny = followChaseDistanceWu(0.01);
+    expect(tiny).toBeGreaterThanOrEqual(0.01 * FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
     const huge = followChaseDistanceWu(100, 20, 1);
     expect(huge).toBeLessThanOrEqual(100 * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
+  });
+
+  it("followChaseDistanceWu keeps ~25–40% min-axis fill across 16:9, 21:9 and 32:9", () => {
+    const size = followCharacteristicSizeWu(trueScaleForAircraft("A320"));
+    const aspects = [16 / 9, 21 / 9, 32 / 9];
+    const fov = 42;
+
+    for (const aspect of aspects) {
+      const d = followChaseDistanceWu(size, fov, aspect);
+      const fills = followChaseFillFractions(size, d, fov, aspect);
+      expect(fills.min).toBeGreaterThanOrEqual(0.25);
+      expect(fills.min).toBeLessThanOrEqual(0.4);
+      // Ultrawide must get close enough that width fill is not crushed by an old 2.5× floor.
+      if (aspect >= 32 / 9 - 1e-6) {
+        expect(d / size).toBeLessThan(1.5);
+        expect(fills.width).toBeGreaterThan(0.25);
+      }
+      // Wider aspects need a closer stand-off for the same min-axis fill.
+      const dNarrower = followChaseDistanceWu(size, fov, 16 / 9);
+      if (aspect > 16 / 9 + 1e-6) {
+        expect(d).toBeLessThan(dNarrower);
+      }
+    }
+
+    // Portrait: ref axis is height (vHalf); max-mul may raise fill slightly above target.
+    const dPortrait = followChaseDistanceWu(size, fov, 9 / 16);
+    const fillP = followChaseFillFractions(size, dPortrait, fov, 9 / 16);
+    expect(dPortrait).toBeLessThanOrEqual(size * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
+    expect(fillP.min).toBeGreaterThanOrEqual(0.25);
+    expect(fillP.min).toBeLessThanOrEqual(0.5);
+    expect(fillP.min).toBeCloseTo(fillP.height, 5);
   });
 
   it("computeFollowPose places the chase cam behind & above looking ahead of the nose", () => {
@@ -534,6 +570,66 @@ describe("rtl-sdr-airspace camera director", () => {
     expect(pose.position[1]).toBeGreaterThan(ac.y);
     // Aim is ahead of the nose (east of aircraft)
     expect(pose.target[0]).toBeGreaterThan(ac.x);
+  });
+
+  it("keeps every follow shot close, centred in the middle third, and unclipped", () => {
+    const ac: TrackedAircraft = {
+      hash: 7,
+      x: 0,
+      y: 90,
+      z: 0,
+      heading: 90,
+      pitch: 0,
+      roll: 0,
+      rssi: 0.85,
+      lifecycle: 1,
+      visualScale: trueScaleForAircraft("A320"),
+    };
+    const size = followCharacteristicSizeWu(ac.visualScale);
+    const aspects = [16 / 9, 21 / 9, 32 / 9];
+
+    for (const aspect of aspects) {
+      for (const shot of FOLLOW_SHOTS) {
+        const pose = computeFollowPose(ac, shot.kind, 0, true, aspect, 0.4);
+        const dist = Math.hypot(
+          pose.position[0] - ac.x,
+          pose.position[1] - ac.y,
+          pose.position[2] - ac.z,
+        );
+        expect(dist).toBeLessThan(size * FOLLOW_CHASE_DIST_MAX_MUL * 1.25);
+        expect(dist).toBeGreaterThan(size * FOLLOW_CHASE_DIST_MIN_MUL * 0.45);
+        expect(pose.position[1]).toBeGreaterThan(ac.y);
+        expect(pose.near).toBeLessThan(dist * 0.5);
+
+        const cam = new THREE.PerspectiveCamera(pose.fov, aspect, pose.near, 500);
+        cam.position.set(...pose.position);
+        cam.lookAt(...pose.target);
+        cam.updateProjectionMatrix();
+        cam.updateMatrixWorld(true);
+
+        const ndc = new THREE.Vector3(ac.x, ac.y, ac.z).project(cam);
+        // Middle third vertically; keep a margin so the airframe is not cut off.
+        expect(ndc.y).toBeGreaterThanOrEqual(-1 / 3);
+        expect(ndc.y).toBeLessThanOrEqual(1 / 3);
+        expect(Math.abs(ndc.x)).toBeLessThan(0.55);
+        expect(ndc.z).toBeGreaterThan(0);
+        expect(ndc.z).toBeLessThan(1);
+
+        // Fuselage/tail height is a fraction of characteristic length; ensure that
+        // vertical extent stays on-screen (length-as-height would be far too strict
+        // for a rear chase on ultrawide).
+        const vertHalf = size * 0.22;
+        const vHalf = Math.tan(((pose.fov * Math.PI) / 180) * 0.5);
+        const halfNdcY = vertHalf / (dist * vHalf);
+        expect(ndc.y - halfNdcY).toBeGreaterThan(-0.92);
+        expect(ndc.y + halfNdcY).toBeLessThan(0.92);
+      }
+    }
+
+    // Nose-three-quarter stays a true chase (mostly behind), not a far side plate.
+    const nose = FOLLOW_SHOTS.find((s) => s.kind === "nose-three-quarter")!;
+    expect(nose.back).toBeGreaterThan(0.7);
+    expect(Math.abs(nose.side)).toBeLessThan(nose.back);
   });
 
   it("frames all 4 Sydney demo aircraft cleanly inside the overview frustum across aspect ratios", () => {
