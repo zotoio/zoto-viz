@@ -169,7 +169,9 @@ describe("rtl-sdr-airspace tail / fuselage text orientation", () => {
       const geo = buildTexturedTailFinSide(-1.12, -2.28, -1.92, -2.48, 1.24, 0.125, 0.045, side);
       const sample = sampleTailFinUvOrientation(geo, side);
 
-      // Outward normal must face the flank (port −Z / starboard +Z)
+      // Outward normal must face the flank (port −Z / starboard +Z) from winding alone —
+      // FrontSide culling uses projected winding, so a silent flip would hide the bug.
+      expect(sample.windingOutward).toBe(true);
       expect(Math.sign(sample.outwardNormal.z) || Math.sign(side)).toBe(Math.sign(side));
       expect(sample.outwardNormal.z * side).toBeGreaterThan(0.5);
 
@@ -200,6 +202,8 @@ describe("rtl-sdr-airspace tail / fuselage text orientation", () => {
       disposeAllLiveryTextures();
       // Representative text/monogram carriers (full table covered by prefix + UV tests)
       const withText = [
+        LiveryId.Default,
+        LiveryId.Scoot,
         LiveryId.VirginAustralia,
         LiveryId.AirAsia,
         LiveryId.VirginAtlantic,
