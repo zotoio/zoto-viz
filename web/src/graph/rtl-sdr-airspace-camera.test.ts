@@ -10,7 +10,15 @@ import {
   encodeCameraMode,
   FOLLOW_CHASE_DIST_MAX_MUL,
   FOLLOW_CHASE_DIST_MIN_MUL,
+  FOLLOW_CHASE_FILL_HARD_MAX,
+  FOLLOW_CHASE_FILL_MAX,
+  FOLLOW_CHASE_FILL_MIN,
   FOLLOW_CHASE_TARGET_FILL,
+  FOLLOW_LOW_ALT_ELEV_MIN_DEG,
+  FOLLOW_ORBIT_EASE_IN_S,
+  FOLLOW_ORBIT_ELEV_BASE_DEG,
+  FOLLOW_ORBIT_ELEV_DRIFT_DEG,
+  FOLLOW_ORBIT_PERIOD_S,
   FOLLOW_SCREEN_Y_MAX,
   FOLLOW_SCREEN_Y_MIN,
   FOLLOW_SHOTS,
@@ -19,11 +27,15 @@ import {
   clampFollowEyeToStandOff,
   followCharacteristicSizeWu,
   followChaseDistanceWu,
-  followChaseFillFractions,
   followNearPlaneWu,
+  followOrbitAnglesDeg,
+  followOrbitRateDegPerS,
+  followSilhouetteExtentWu,
   followSilhouetteHeightFill,
   followTerrainFloorY,
   smootherstep,
+  solveFollowFraming,
+  stepFollowOrbitAzimuthDeg,
   type CameraDirectorInput,
   type TrackedAircraft,
 } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
@@ -484,68 +496,132 @@ describe("rtl-sdr-airspace camera director", () => {
     const floor = followTerrainFloorY(0, DEFAULT_DIRECTOR_CONFIG.minCamAltY);
     const pose = computeFollowPose(lowAc, "low-flank", 2, false, 16 / 9, floor);
     expect(pose.position[1]).toBeGreaterThanOrEqual(floor);
-    // Chase cam stays close: within max chase mul of characteristic size.
-    const size = followCharacteristicSizeWu(lowAc.visualScale);
+    const extent = followSilhouetteExtentWu(lowAc.visualScale);
     const dist = Math.hypot(
       pose.position[0] - lowAc.x,
       pose.position[1] - lowAc.y,
       pose.position[2] - lowAc.z,
     );
-    expect(dist).toBeLessThan(size * FOLLOW_CHASE_DIST_MAX_MUL * 1.35);
-    expect(dist).toBeGreaterThanOrEqual(size * FOLLOW_CHASE_DIST_MIN_MUL - 1e-6);
+    expect(dist).toBeLessThan(extent * FOLLOW_CHASE_DIST_MAX_MUL * 1.35);
+    expect(dist).toBeGreaterThanOrEqual(extent * FOLLOW_CHASE_DIST_MIN_MUL - 1e-6);
   });
 
-  it("followChaseDistanceWu clamps to ~1.2–3× size and targets ~25–40% silhouette height fill", () => {
+  it("followChaseDistanceWu targets the 0.28–0.40 silhouette height band (hard ≤0.6)", () => {
     const scale = trueScaleForAircraft("A320");
-    const size = followCharacteristicSizeWu(scale);
-    expect(size).toBeCloseTo(scale * MODEL_JET_LENGTH, 6);
+    const extent = followSilhouetteExtentWu(scale);
+    expect(extent).toBeCloseTo(scale * Math.max(MODEL_JET_LENGTH, MODEL_JET_WINGSPAN), 6);
 
     expect(FOLLOW_CHASE_DIST_MIN_MUL).toBeGreaterThanOrEqual(1.1);
     expect(FOLLOW_CHASE_DIST_MIN_MUL).toBeLessThanOrEqual(1.3);
     expect(FOLLOW_CHASE_DIST_MAX_MUL).toBeGreaterThan(FOLLOW_CHASE_DIST_MIN_MUL);
-    expect(FOLLOW_CHASE_TARGET_FILL).toBeGreaterThanOrEqual(0.25);
-    expect(FOLLOW_CHASE_TARGET_FILL).toBeLessThanOrEqual(0.4);
+    expect(FOLLOW_CHASE_FILL_MIN).toBeCloseTo(0.28, 5);
+    expect(FOLLOW_CHASE_FILL_MAX).toBeCloseTo(0.4, 5);
+    expect(FOLLOW_CHASE_TARGET_FILL).toBeGreaterThanOrEqual(FOLLOW_CHASE_FILL_MIN);
+    expect(FOLLOW_CHASE_TARGET_FILL).toBeLessThanOrEqual(FOLLOW_CHASE_FILL_MAX);
+    expect(FOLLOW_CHASE_FILL_HARD_MAX).toBeLessThanOrEqual(0.6);
     expect(FOLLOW_SILHOUETTE_HEIGHT_FRAC).toBeGreaterThan(0.3);
     expect(FOLLOW_TERRAIN_CLEARANCE_WU).toBeLessThan(2);
 
-    const d = followChaseDistanceWu(size, 42, 16 / 9);
-    expect(d).toBeGreaterThanOrEqual(size * FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
-    expect(d).toBeLessThanOrEqual(size * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
+    const d = followChaseDistanceWu(extent, 42, 16 / 9);
+    expect(d).toBeGreaterThanOrEqual(extent * FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
+    expect(d).toBeLessThanOrEqual(extent * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
 
-    const sil = followSilhouetteHeightFill(size, d, 42);
-    expect(sil).toBeGreaterThanOrEqual(0.25);
-    expect(sil).toBeLessThanOrEqual(0.4);
+    const sil = followSilhouetteHeightFill(extent, d, 42);
+    expect(sil).toBeGreaterThanOrEqual(FOLLOW_CHASE_FILL_MIN - 1e-6);
+    expect(sil).toBeLessThanOrEqual(FOLLOW_CHASE_FILL_MAX + 1e-6);
+    expect(sil).toBeLessThanOrEqual(FOLLOW_CHASE_FILL_HARD_MAX);
 
-    // Larger airframes → proportionally larger chase distance.
-    const heavySize = followCharacteristicSizeWu(trueScaleForAircraft("A388"));
-    const dHeavy = followChaseDistanceWu(heavySize, 42, 16 / 9);
+    const heavyExtent = followSilhouetteExtentWu(trueScaleForAircraft("A388"));
+    const dHeavy = followChaseDistanceWu(heavyExtent, 42, 16 / 9);
     expect(dHeavy).toBeGreaterThan(d);
 
-    // Tiny / huge sizes still clamp to the mul band (with near-plane clearance).
     const tiny = followChaseDistanceWu(0.01);
     expect(tiny).toBeGreaterThanOrEqual(0.01 * FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
     const huge = followChaseDistanceWu(100, 20, 1);
     expect(huge).toBeLessThanOrEqual(100 * FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
 
-    // Landscape: height fill dominates; ultrawide matches 16:9 stand-off.
-    expect(followChaseDistanceWu(size, 42, 32 / 9)).toBeCloseTo(followChaseDistanceWu(size, 42, 16 / 9), 6);
-    // Portrait: wingspan clearance pushes farther than height-only.
-    expect(followChaseDistanceWu(size, 42, 9 / 16)).toBeGreaterThan(followChaseDistanceWu(size, 42, 16 / 9));
+    // Height-fill stand-off is aspect-independent (vFOV only).
+    expect(followChaseDistanceWu(extent, 42, 32 / 9)).toBeCloseTo(followChaseDistanceWu(extent, 42, 16 / 9), 6);
+    expect(followChaseDistanceWu(extent, 42, 9 / 16)).toBeCloseTo(followChaseDistanceWu(extent, 42, 16 / 9), 6);
   });
 
-  it("followChaseDistanceWu keeps ~25–40% silhouette height fill across 16:9, 21:9 and 32:9", () => {
-    const size = followCharacteristicSizeWu(trueScaleForAircraft("A320"));
+  it("followChaseDistanceWu keeps silhouette height fill in 0.28–0.40 across 16:9, 21:9 and 32:9", () => {
+    const extent = followSilhouetteExtentWu(trueScaleForAircraft("A320"));
     const aspects = [16 / 9, 21 / 9, 32 / 9];
     const fov = 42;
 
     for (const aspect of aspects) {
-      const d = followChaseDistanceWu(size, fov, aspect);
-      const sil = followSilhouetteHeightFill(size, d, fov);
-      expect(sil).toBeGreaterThanOrEqual(0.25);
-      expect(sil).toBeLessThanOrEqual(0.4);
-      expect(d / size).toBeGreaterThanOrEqual(FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
-      expect(d / size).toBeLessThanOrEqual(FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
+      const d = followChaseDistanceWu(extent, fov, aspect);
+      const sil = followSilhouetteHeightFill(extent, d, fov);
+      expect(sil).toBeGreaterThanOrEqual(FOLLOW_CHASE_FILL_MIN - 1e-6);
+      expect(sil).toBeLessThanOrEqual(FOLLOW_CHASE_FILL_MAX + 1e-6);
+      expect(d / extent).toBeGreaterThanOrEqual(FOLLOW_CHASE_DIST_MIN_MUL - 1e-9);
+      expect(d / extent).toBeLessThanOrEqual(FOLLOW_CHASE_DIST_MAX_MUL + 1e-9);
     }
+  });
+
+  it("orbits at a slow constant heading-relative rate (one turn every 60–90 s) with elev drift", () => {
+    expect(FOLLOW_ORBIT_PERIOD_S).toBeGreaterThanOrEqual(60);
+    expect(FOLLOW_ORBIT_PERIOD_S).toBeLessThanOrEqual(90);
+    expect(FOLLOW_ORBIT_ELEV_DRIFT_DEG).toBeGreaterThan(0);
+    expect(FOLLOW_ORBIT_ELEV_DRIFT_DEG).toBeLessThanOrEqual(8);
+    expect(FOLLOW_ORBIT_EASE_IN_S).toBeGreaterThanOrEqual(2.5);
+    expect(FOLLOW_ORBIT_EASE_IN_S).toBeLessThanOrEqual(5);
+
+    const cruiseRate = followOrbitRateDegPerS(1, false);
+    expect(cruiseRate).toBeGreaterThanOrEqual(360 / 90 - 1e-6);
+    expect(cruiseRate).toBeLessThanOrEqual(360 / 60 + 1e-6);
+
+    const a0 = followOrbitAnglesDeg(0, false);
+    const az30 = stepFollowOrbitAzimuthDeg(0, 30, 1, false);
+    const a30 = followOrbitAnglesDeg(az30, false);
+    const azPeriod = stepFollowOrbitAzimuthDeg(0, FOLLOW_ORBIT_PERIOD_S, 1, false);
+    expect(a0.azimuthDeg).toBeCloseTo(0, 5);
+    expect(a30.azimuthDeg).toBeCloseTo((30 / FOLLOW_ORBIT_PERIOD_S) * 360, 5);
+    expect(azPeriod % 360).toBeCloseTo(0, 5);
+
+    expect(a0.elevationDeg).toBeCloseTo(FOLLOW_ORBIT_ELEV_BASE_DEG, 5);
+    expect(Math.abs(a30.elevationDeg - FOLLOW_ORBIT_ELEV_BASE_DEG)).toBeLessThanOrEqual(
+      FOLLOW_ORBIT_ELEV_DRIFT_DEG + 1e-6,
+    );
+
+    // Ease-in: zero rate at switch; integrated step never exceeds cruise * dt.
+    expect(followOrbitRateDegPerS(0, false)).toBe(0);
+    const dt = 1 / 60;
+    let az = 0;
+    for (let i = 0; i < Math.ceil(FOLLOW_ORBIT_EASE_IN_S / dt); i++) {
+      const ease = smootherstep((i * dt) / FOLLOW_ORBIT_EASE_IN_S);
+      const before = az;
+      az = stepFollowOrbitAzimuthDeg(az, dt, ease, false);
+      expect(az - before).toBeLessThanOrEqual(cruiseRate * dt + 1e-9);
+    }
+    expect(az).toBeGreaterThan(0);
+    expect(az).toBeLessThan(cruiseRate * FOLLOW_ORBIT_EASE_IN_S);
+  });
+
+  it("raises elevation near terrain so the eye never drops below the floor", () => {
+    const ac: TrackedAircraft = {
+      hash: 55,
+      x: 0,
+      y: 1.2,
+      z: 0,
+      heading: 0,
+      pitch: 0,
+      roll: 0,
+      rssi: 0.8,
+      lifecycle: 1,
+      visualScale: trueScaleForAircraft("A320"),
+    };
+    const floor = followTerrainFloorY(0);
+    expect(floor).toBeCloseTo(FOLLOW_TERRAIN_CLEARANCE_WU, 5);
+
+    const framing = solveFollowFraming(ac, "low-flank", 0, 16 / 9, floor, false);
+    expect(framing.elevationDeg).toBeGreaterThanOrEqual(FOLLOW_LOW_ALT_ELEV_MIN_DEG - 1e-6);
+    expect(framing.heightFill).toBeGreaterThanOrEqual(FOLLOW_CHASE_FILL_MIN - 1e-6);
+    expect(framing.heightFill).toBeLessThanOrEqual(FOLLOW_CHASE_FILL_HARD_MAX + 1e-6);
+
+    const pose = computeFollowPose(ac, "low-flank", 0, false, 16 / 9, floor);
+    expect(pose.position[1]).toBeGreaterThanOrEqual(floor - 1e-6);
   });
 
   it("keeps jet wingspan inside the horizontal frame on portrait aspect", () => {
@@ -619,7 +695,7 @@ describe("rtl-sdr-airspace camera director", () => {
       lifecycle: 1,
       visualScale: trueScaleForAircraft("A320"),
     };
-    const size = followCharacteristicSizeWu(ac.visualScale);
+    const extent = followSilhouetteExtentWu(ac.visualScale);
     const aspects = [16 / 9, 21 / 9, 32 / 9];
     const screenYMinNdc = FOLLOW_SCREEN_Y_MIN * 2 - 1; // 0.4 → -0.2
     const screenYMaxNdc = FOLLOW_SCREEN_Y_MAX * 2 - 1; // 0.6 → 0.2
@@ -632,13 +708,13 @@ describe("rtl-sdr-airspace camera director", () => {
           pose.position[1] - ac.y,
           pose.position[2] - ac.z,
         );
-        expect(dist).toBeLessThanOrEqual(size * FOLLOW_CHASE_DIST_MAX_MUL * 1.2 + 1e-6);
-        expect(dist).toBeGreaterThanOrEqual(size * FOLLOW_CHASE_DIST_MIN_MUL - 1e-6);
+        expect(dist).toBeLessThanOrEqual(extent * FOLLOW_CHASE_DIST_MAX_MUL * 1.2 + 1e-6);
+        expect(dist).toBeGreaterThanOrEqual(extent * FOLLOW_CHASE_DIST_MIN_MUL - 1e-6);
         expect(pose.near).toBeLessThan(dist * 0.5);
 
-        const sil = followSilhouetteHeightFill(size, dist, pose.fov);
-        expect(sil).toBeGreaterThanOrEqual(0.25);
-        expect(sil).toBeLessThanOrEqual(0.4);
+        const sil = followSilhouetteHeightFill(extent, dist, pose.fov);
+        expect(sil).toBeGreaterThanOrEqual(FOLLOW_CHASE_FILL_MIN - 1e-6);
+        expect(sil).toBeLessThanOrEqual(FOLLOW_CHASE_FILL_MAX + 1e-6);
 
         const cam = new THREE.PerspectiveCamera(pose.fov, aspect, pose.near, 500);
         cam.position.set(...pose.position);
@@ -653,7 +729,7 @@ describe("rtl-sdr-airspace camera director", () => {
         expect(ndc.z).toBeGreaterThan(0);
         expect(ndc.z).toBeLessThan(1);
 
-        const vertHalf = size * FOLLOW_SILHOUETTE_HEIGHT_FRAC * 0.5;
+        const vertHalf = extent * FOLLOW_SILHOUETTE_HEIGHT_FRAC * 0.5;
         const vHalf = Math.tan(((pose.fov * Math.PI) / 180) * 0.5);
         const halfNdcY = vertHalf / (dist * vHalf);
         expect(ndc.y - halfNdcY).toBeGreaterThan(-0.95);
@@ -666,8 +742,8 @@ describe("rtl-sdr-airspace camera director", () => {
     expect(Math.abs(nose.side)).toBeLessThan(nose.back);
   });
 
-  it("frames low, mid and high aircraft with 25–40% height fill, centred, unclipped", () => {
-    const size = followCharacteristicSizeWu(trueScaleForAircraft("A320"));
+  it("frames low, mid and high aircraft with 0.28–0.40 height fill, centred, unclipped", () => {
+    const extent = followSilhouetteExtentWu(trueScaleForAircraft("A320"));
     const groundY = 0;
     const floor = followTerrainFloorY(groundY);
     expect(floor).toBeCloseTo(FOLLOW_TERRAIN_CLEARANCE_WU, 5);
@@ -701,17 +777,17 @@ describe("rtl-sdr-airspace camera director", () => {
           pose.position[1] - ac.y,
           pose.position[2] - ac.z,
         );
-        expect(dist / size, `${band.label} ${shot.kind} distMul`).toBeLessThanOrEqual(
+        expect(dist / extent, `${band.label} ${shot.kind} distMul`).toBeLessThanOrEqual(
           FOLLOW_CHASE_DIST_MAX_MUL * 1.2,
         );
-        expect(dist / size, `${band.label} ${shot.kind} minMul`).toBeGreaterThanOrEqual(
+        expect(dist / extent, `${band.label} ${shot.kind} minMul`).toBeGreaterThanOrEqual(
           FOLLOW_CHASE_DIST_MIN_MUL - 1e-6,
         );
         expect(pose.position[1]).toBeGreaterThanOrEqual(floor - 1e-6);
 
-        const sil = followSilhouetteHeightFill(size, dist, pose.fov);
-        expect(sil, `${band.label} ${shot.kind} silFill`).toBeGreaterThanOrEqual(0.25);
-        expect(sil, `${band.label} ${shot.kind} silFill`).toBeLessThanOrEqual(0.4);
+        const sil = followSilhouetteHeightFill(extent, dist, pose.fov);
+        expect(sil, `${band.label} ${shot.kind} silFill`).toBeGreaterThanOrEqual(FOLLOW_CHASE_FILL_MIN - 1e-6);
+        expect(sil, `${band.label} ${shot.kind} silFill`).toBeLessThanOrEqual(FOLLOW_CHASE_FILL_MAX + 1e-6);
 
         const cam = new THREE.PerspectiveCamera(pose.fov, aspect, pose.near, 500);
         cam.position.set(...pose.position);
@@ -721,7 +797,7 @@ describe("rtl-sdr-airspace camera director", () => {
         const ndc = new THREE.Vector3(ac.x, ac.y, ac.z).project(cam);
         expect(ndc.y, `${band.label} ${shot.kind} screenY`).toBeGreaterThanOrEqual(screenYMinNdc - 0.06);
         expect(ndc.y, `${band.label} ${shot.kind} screenY`).toBeLessThanOrEqual(screenYMaxNdc + 0.06);
-        const vertHalf = size * FOLLOW_SILHOUETTE_HEIGHT_FRAC * 0.5;
+        const vertHalf = extent * FOLLOW_SILHOUETTE_HEIGHT_FRAC * 0.5;
         const vHalf = Math.tan(((pose.fov * Math.PI) / 180) * 0.5);
         const halfNdcY = vertHalf / (dist * vHalf);
         expect(ndc.y - halfNdcY).toBeGreaterThan(-0.95);
@@ -731,12 +807,12 @@ describe("rtl-sdr-airspace camera director", () => {
   });
 
   it("clamps follow stand-off through transitions and never under-shoots MIN_MUL", () => {
-    const size = followCharacteristicSizeWu(trueScaleForAircraft("A320"));
+    const extent = followSilhouetteExtentWu(trueScaleForAircraft("A320"));
     const floor = followTerrainFloorY(0);
     // Eye inside the aircraft — must push out to MIN_MUL.
     const tooClose = clampFollowEyeToStandOff([10, 50, 0], { x: 10, y: 50, z: 0, visualScale: trueScaleForAircraft("A320") }, floor);
     const dClose = Math.hypot(tooClose[0] - 10, tooClose[1] - 50, tooClose[2] - 0);
-    expect(dClose).toBeGreaterThanOrEqual(size * FOLLOW_CHASE_DIST_MIN_MUL - 1e-6);
+    expect(dClose).toBeGreaterThanOrEqual(extent * FOLLOW_CHASE_DIST_MIN_MUL - 1e-6);
 
     const mid: TrackedAircraft = {
       hash: 11,
@@ -782,7 +858,7 @@ describe("rtl-sdr-airspace camera director", () => {
 
     const assertStandOff = (ac: TrackedAircraft, pose: typeof last, label: string) => {
       const dist = Math.hypot(pose.position[0] - ac.x, pose.position[1] - ac.y, pose.position[2] - ac.z);
-      expect(dist / size, label).toBeGreaterThanOrEqual(FOLLOW_CHASE_DIST_MIN_MUL - 1e-5);
+      expect(dist / extent, label).toBeGreaterThanOrEqual(FOLLOW_CHASE_DIST_MIN_MUL - 1e-5);
       expect(pose.position[1]).toBeGreaterThanOrEqual(FOLLOW_TERRAIN_CLEARANCE_WU - 1e-5);
     };
 
@@ -828,13 +904,13 @@ describe("rtl-sdr-airspace camera director", () => {
   it("director propagates size-aware near so ultrawide follow does not clip the aircraft", () => {
     const aircraft = makeDemoAircraft(0);
     const target = aircraft[0]!;
-    const size = followCharacteristicSizeWu(target.visualScale);
-    const expectedNear = followNearPlaneWu(size);
+    const extent = followSilhouetteExtentWu(target.visualScale);
+    const expectedNear = followNearPlaneWu(extent);
     expect(expectedNear).toBeLessThan(0.5);
 
     const dir = new AirspaceCameraDirector({
       overviewHoldS: 0.2,
-      followHoldS: 8,
+      followHoldS: 30,
       transitionS: 0.4,
     });
     const aspect = 32 / 9;
@@ -842,7 +918,7 @@ describe("rtl-sdr-airspace camera director", () => {
       dt: 0,
       mode: 0,
       cameraMode: "follow",
-      reducedMotion: true,
+      reducedMotion: false,
       yaw: 0,
       aspect,
       aircraft,
@@ -856,7 +932,7 @@ describe("rtl-sdr-airspace camera director", () => {
         dt,
         mode: 0,
         cameraMode: "follow",
-        reducedMotion: true,
+        reducedMotion: false,
         yaw: 0,
         aspect,
         aircraft,
@@ -874,17 +950,17 @@ describe("rtl-sdr-airspace camera director", () => {
     expect(last.followWeight).toBe(1);
     expect(last.followedHash).toBe(target.hash);
 
-    // Let follow springs settle onto the close chase pose.
-    for (let i = 0; i < 60; i++) last = stepFollow(0.1);
+    // Let follow springs settle onto the silhouette chase pose (overview → close).
+    for (let i = 0; i < 200; i++) last = stepFollow(0.1);
 
     const depth = Math.hypot(
       last.position[0] - target.x,
       last.position[1] - target.y,
       last.position[2] - target.z,
     );
-    // Close chase on 32:9 — well under the old overview-scale stand-off.
-    expect(depth).toBeLessThan(size * FOLLOW_CHASE_DIST_MAX_MUL * 1.5);
-    expect(depth).toBeLessThan(2.5);
+    const ideal = followChaseDistanceWu(extent, last.fov, aspect);
+    expect(depth).toBeLessThan(extent * FOLLOW_CHASE_DIST_MAX_MUL);
+    expect(depth).toBeCloseTo(ideal, 0);
     // Production path used to emit near≈1.2, which sits beyond this depth on 32:9.
     expect(last.near).toBeLessThan(depth * 0.5);
     expect(last.near).toBeLessThanOrEqual(expectedNear + 1e-6);
