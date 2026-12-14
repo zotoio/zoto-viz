@@ -69,6 +69,9 @@ describe("rtl-sdr-airspace location title overlay", () => {
     const airport = container.querySelector("[data-airspace-title-airport='1']") as HTMLElement | null;
     expect(airport?.textContent).toBe("London Heathrow (LHR) · London, United Kingdom");
     expect(airport?.classList.contains("is-active")).toBe(true);
+    expect(airport?.getAttribute("aria-hidden")).toBe("false");
+    const followIdle = container.querySelector("[data-airspace-title-follow='1']") as HTMLElement | null;
+    expect(followIdle?.getAttribute("aria-hidden")).toBe("true");
     expect(title?.hidden).toBe(false);
   });
 
@@ -158,6 +161,8 @@ describe("rtl-sdr-airspace location title overlay", () => {
     });
     expect(follow.classList.contains("is-active")).toBe(true);
     expect(airport.classList.contains("is-active")).toBe(false);
+    expect(follow.getAttribute("aria-hidden")).toBe("false");
+    expect(airport.getAttribute("aria-hidden")).toBe("true");
     expect(title.hidden).toBe(false);
     expect(follow.textContent).toContain("HVN123");
     expect(follow.textContent).toContain("Vietnam Airlines");
@@ -180,6 +185,8 @@ describe("rtl-sdr-airspace location title overlay", () => {
     });
     expect(airport.classList.contains("is-active")).toBe(true);
     expect(follow.classList.contains("is-active")).toBe(false);
+    expect(airport.getAttribute("aria-hidden")).toBe("false");
+    expect(follow.getAttribute("aria-hidden")).toBe("true");
     expect(airport.textContent).toBe("Tan Son Nhat International (SGN) · Ho Chi Minh City, Vietnam");
   });
 });

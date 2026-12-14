@@ -945,10 +945,12 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     locationTitleAirportEl = document.createElement("div");
     locationTitleAirportEl.className = "rs-lt-pane rs-lt-airport";
     locationTitleAirportEl.setAttribute("data-airspace-title-airport", "1");
+    locationTitleAirportEl.setAttribute("aria-hidden", "true");
 
     locationTitleFollowEl = document.createElement("div");
     locationTitleFollowEl.className = "rs-lt-pane rs-lt-follow";
     locationTitleFollowEl.setAttribute("data-airspace-title-follow", "1");
+    locationTitleFollowEl.setAttribute("aria-hidden", "true");
 
     locationTitleIdEl = document.createElement("span");
     locationTitleIdEl.className = "rs-lt-id";
@@ -1009,6 +1011,8 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
       locationTitleEl.hidden = true;
       locationTitleAirportEl.classList.remove("is-active");
       locationTitleFollowEl.classList.remove("is-active");
+      locationTitleAirportEl.setAttribute("aria-hidden", "true");
+      locationTitleFollowEl.setAttribute("aria-hidden", "true");
       lastTitleMode = "hidden";
       return;
     }
@@ -1016,6 +1020,9 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     const showAirport = mode === "airport";
     locationTitleAirportEl.classList.toggle("is-active", showAirport);
     locationTitleFollowEl.classList.toggle("is-active", !showAirport);
+    // Opacity alone leaves the inactive pane in the a11y tree (aria-live would read both).
+    locationTitleAirportEl.setAttribute("aria-hidden", showAirport ? "false" : "true");
+    locationTitleFollowEl.setAttribute("aria-hidden", showAirport ? "true" : "false");
     lastTitleMode = mode;
   }
 
