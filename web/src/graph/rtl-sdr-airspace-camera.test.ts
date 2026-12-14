@@ -23,10 +23,13 @@ import {
   FOLLOW_SCREEN_Y_MIN,
   FOLLOW_SHOTS,
   FOLLOW_SILHOUETTE_HEIGHT_FRAC,
+  FOLLOW_SWITCH_LENGTH_SETTLE_BY,
   FOLLOW_TERRAIN_CLEARANCE_WU,
   clampFollowEyeToStandOff,
+  computeFollowSwitchEyeGoal,
   followCharacteristicSizeWu,
   followChaseDistanceWu,
+  followFillBandMaxDistanceWu,
   followNearPlaneWu,
   followOrbitAnglesDeg,
   followOrbitRateDegPerS,
@@ -1142,5 +1145,136 @@ describe("rtl-sdr-airspace camera director", () => {
     // Without subject-motion carry, orbit + independent springs drifted 40°+ / 140°+.
     expect(at20).toBeLessThan(12);
     expect(at40).toBeLessThan(12);
+  });
+
+  it("shallow-arc target switch caps pull-back so the new plane stays in the fill band", () => {
+    const scale = trueScaleForAircraft("A320");
+    const extent = followSilhouetteExtentWu(scale);
+    const fov = 42;
+    const bandMax = followFillBandMaxDistanceWu(extent, fov);
+    const ideal = followChaseDistanceWu(extent, fov, 16 / 9);
+    expect(bandMax).toBeGreaterThan(ideal);
+    expect(FOLLOW_SWITCH_LENGTH_SETTLE_BY).toBeLessThanOrEqual(0.5);
+
+    // Far start offset → settled chase: length must shrink early (no mid-path balloon).
+    const target = { x: 80, y: 40, z: -20 };
+    const endEye: [number, number, number] = [80 + ideal, 40 + ideal * 0.2, -20];
+    const startOff: [number, number, number] = [280, 120, -90];
+    const startDist = Math.hypot(...startOff);
+    expect(startDist).toBeGreaterThan(180);
+    const mid = computeFollowSwitchEyeGoal(target, endEye, startOff, 0.5);
+    const midDist = Math.hypot(mid[0] - target.x, mid[1] - target.y, mid[2] - target.z);
+    expect(midDist).toBeLessThan(startDist);
+    expect(midDist).toBeLessThanOrEqual(bandMax * 1.05);
+
+    const near = { hash: 11, x: 0, y: altFtToWorldHeight(12000), z: 0, heading: 90, pitch: 0, roll: 0, rssi: 0.9, lifecycle: 1, visualScale: scale };
+    const far = {
+      hash: 22,
+      x: 220,
+      y: altFtToWorldHeight(18000),
+      z: -160,
+      heading: 200,
+      pitch: 0,
+      roll: 0,
+      rssi: 0.85,
+      lifecycle: 1,
+      visualScale: scale,
+    };
+
+    const transitionS = 3.5;
+    const dir = new AirspaceCameraDirector({
+      overviewHoldS: 0.1,
+      followHoldS: 1.0,
+      transitionS,
+    });
+    const step = (ac: TrackedAircraft[], focus: number, dt: number) =>
+      dir.step({
+        dt,
+        mode: 0,
+        cameraMode: "follow",
+        reducedMotion: false,
+        yaw: 0,
+        aspect: 16 / 9,
+        aircraft: ac,
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+        focusHash: focus,
+        groundSurfaceY: () => 0,
+      });
+
+    let last = step([near], near.hash, 0);
+    for (let i = 0; i < 80; i++) last = step([near], near.hash, 0.05);
+    expect(last.phase).toBe("follow");
+    expect(last.followedHash).toBe(near.hash);
+
+    const dists: number[] = [];
+    const offAxis: number[] = [];
+    let switched = false;
+    const lookOffAxisDeg = (pose: typeof last, ac: TrackedAircraft): number => {
+      const lx = pose.target[0] - pose.position[0];
+      const ly = pose.target[1] - pose.position[1];
+      const lz = pose.target[2] - pose.position[2];
+      const lLen = Math.hypot(lx, ly, lz);
+      const tx = ac.x - pose.position[0];
+      const ty = ac.y - pose.position[1];
+      const tz = ac.z - pose.position[2];
+      const tLen = Math.hypot(tx, ty, tz);
+      if (lLen < 1e-6 || tLen < 1e-6) return 180;
+      const cos = Math.max(-1, Math.min(1, (lx * tx + ly * ty + lz * tz) / (lLen * tLen)));
+      return (Math.acos(cos) * 180) / Math.PI;
+    };
+    const cam = new THREE.PerspectiveCamera(42, 16 / 9, 0.05, 32000);
+    for (let i = 0; i < 120; i++) {
+      last = step([near, far], far.hash, 0.05);
+      if (last.followedHash === far.hash && last.phase === "to-follow") {
+        switched = true;
+        const d = Math.hypot(
+          last.position[0] - far.x,
+          last.position[1] - far.y,
+          last.position[2] - far.z,
+        );
+        dists.push(d);
+        offAxis.push(lookOffAxisDeg(last, far));
+        cam.fov = last.fov;
+        cam.near = Math.max(0.04, last.near);
+        cam.position.set(...last.position);
+        cam.lookAt(...last.target);
+        cam.updateProjectionMatrix();
+        cam.updateMatrixWorld(true);
+        const ndc = new THREE.Vector3(far.x, far.y, far.z).project(cam);
+        // New subject must stay in front of the camera and inside the frustum.
+        expect(ndc.z, `ndc.z@${i}`).toBeLessThan(1);
+        expect(Math.abs(ndc.x), `ndc.x@${i}`).toBeLessThan(1.15);
+        expect(Math.abs(ndc.y), `ndc.y@${i}`).toBeLessThan(1.15);
+      }
+      if (switched && last.phase === "follow" && last.followedHash === far.hash) break;
+    }
+    expect(switched, "should enter to-follow on far target").toBe(true);
+    expect(dists.length).toBeGreaterThan(10);
+
+    const switchStartDist = dists[0]!;
+    expect(switchStartDist).toBeGreaterThan(100);
+    const maxDist = Math.max(...dists);
+    // Pre-fix Cartesian springs ballooned past the start stand-off (180–380 wu).
+    // Shallow arc must never zoom out beyond the switch-start distance.
+    expect(maxDist).toBeLessThanOrEqual(switchStartDist * 1.05);
+
+    const settleIdx = Math.floor(dists.length * FOLLOW_SWITCH_LENGTH_SETTLE_BY);
+    const afterSettle = dists.slice(settleIdx);
+    expect(afterSettle.length).toBeGreaterThan(3);
+    const maxAfterSettle = Math.max(...afterSettle);
+    expect(maxAfterSettle).toBeLessThanOrEqual(bandMax * 1.12);
+    for (const d of afterSettle) {
+      const fill = followSilhouetteHeightFill(extent, d, last.fov || fov);
+      expect(fill).toBeGreaterThanOrEqual(FOLLOW_CHASE_FILL_MIN - 0.04);
+      expect(fill).toBeLessThanOrEqual(FOLLOW_CHASE_FILL_HARD_MAX + 0.05);
+      expect(d / extent).toBeGreaterThanOrEqual(FOLLOW_CHASE_DIST_MIN_MUL - 0.05);
+    }
+    // Aim must stay coupled to the new subject (Codex: was ~170° looking at the old plane).
+    for (const ang of offAxis) {
+      expect(ang).toBeLessThan(25);
+    }
+    expect(Math.max(...offAxis)).toBeLessThan(20);
   });
 });

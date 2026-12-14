@@ -280,6 +280,67 @@ export function followOrbitRateDegPerS(orbitEase01: number = 1, reducedMotion: b
 }
 
 /**
+ * Farthest chase distance that still keeps silhouette height fill ≥ {@link FOLLOW_CHASE_FILL_MIN}.
+ * Used to cap follow→follow pull-back during target switches.
+ */
+export function followFillBandMaxDistanceWu(extentWu: number, fovDeg: number = 42): number {
+  const extent = Math.max(1e-4, Number.isFinite(extentWu) ? extentWu : 1e-4);
+  const fov = Math.max(1, Number.isFinite(fovDeg) ? fovDeg : 42);
+  const vHalf = Math.tan(((fov * Math.PI) / 180) * 0.5);
+  return extent / (2 * vHalf * FOLLOW_CHASE_FILL_MIN);
+}
+
+/**
+ * Fraction of the target-switch duration by which stand-off length should reach the
+ * settled chase distance so most of the move sits in the 0.28–0.40 fill band.
+ */
+export const FOLLOW_SWITCH_LENGTH_SETTLE_BY = 0.4;
+
+/**
+ * Shallow-arc eye goal for follow→follow retargets: nlerp offset direction around the
+ * new subject while shrinking length from the switch-start stand-off to the settled
+ * chase length. Length settles by {@link FOLLOW_SWITCH_LENGTH_SETTLE_BY} so the new
+ * plane is framed for most of the 3–4 s blend (no mid-path zoom-out to 180–380 wu).
+ */
+export function computeFollowSwitchEyeGoal(
+  target: Pick<TrackedAircraft, "x" | "y" | "z">,
+  endEye: readonly [number, number, number],
+  startOff: readonly [number, number, number],
+  uRaw: number,
+  lengthSettleBy: number = FOLLOW_SWITCH_LENGTH_SETTLE_BY,
+): [number, number, number] {
+  const uLin = Math.max(0, Math.min(1, Number.isFinite(uRaw) ? uRaw : 0));
+  // Direction eases with smootherstep; length uses linear time so it fully reaches
+  // chase stand-off by lengthSettleBy (double-smoothing left the plane undersized).
+  const u = smootherstep(uLin);
+  const endOff: [number, number, number] = [
+    endEye[0] - target.x,
+    endEye[1] - target.y,
+    endEye[2] - target.z,
+  ];
+  const startLen = Math.max(1e-4, Math.hypot(startOff[0], startOff[1], startOff[2]));
+  const endLen = Math.max(1e-4, Math.hypot(endOff[0], endOff[1], endOff[2]));
+  const settle = Math.max(0.05, Math.min(1, Number.isFinite(lengthSettleBy) ? lengthSettleBy : 0.4));
+  const lenU = smootherstep(Math.min(1, uLin / settle));
+  const len = startLen + (endLen - startLen) * lenU;
+
+  const sx = startOff[0] / startLen;
+  const sy = startOff[1] / startLen;
+  const sz = startOff[2] / startLen;
+  const ex = endOff[0] / endLen;
+  const ey = endOff[1] / endLen;
+  const ez = endOff[2] / endLen;
+  let dx = sx + (ex - sx) * u;
+  let dy = sy + (ey - sy) * u;
+  let dz = sz + (ez - sz) * u;
+  const dl = Math.hypot(dx, dy, dz) || 1;
+  dx = (dx / dl) * len;
+  dy = (dy / dl) * len;
+  dz = (dz / dl) * len;
+  return [target.x + dx, target.y + dy, target.z + dz];
+}
+
+/**
  * Advance heading-relative orbit azimuth by integrating the eased rate.
  * Keeps angular velocity ≤ full cruise rate so target-switch easing never whips.
  */
@@ -690,6 +751,10 @@ export class AirspaceCameraDirector {
   private orbitAzimuthDeg = 0;
   /** Last followed aircraft world position — used to carry translation into eye/aim. */
   private followAnchor: [number, number, number] | null = null;
+  /** True while to-follow is a follow→follow retarget (shallow-arc path, not overview dive). */
+  private switchFromFollow = false;
+  /** Eye−target offset at retarget start (world units); drives the shallow-arc length envelope. */
+  private switchStartOff: [number, number, number] | null = null;
 
   private transFrom: PoseSnap = {
     eye: [0, 720, 1460],
@@ -738,6 +803,8 @@ export class AirspaceCameraDirector {
     this.orbitEaseElapsed = 0;
     this.orbitAzimuthDeg = 0;
     this.followAnchor = null;
+    this.switchFromFollow = false;
+    this.switchStartOff = null;
     this.overviewYawAccum = 0;
   }
 
@@ -904,8 +971,24 @@ export class AirspaceCameraDirector {
     return chosen;
   }
 
-  private enterToFollow(target: TrackedAircraft): void {
+  private enterToFollow(target: TrackedAircraft, previousAc?: TrackedAircraft | null): void {
     this.transFrom = this.snapshotCurrent();
+    // Callers pass previousAc only for follow→follow retargets (null from overview).
+    const fromFollow = previousAc != null && previousAc.hash !== target.hash;
+    this.switchFromFollow = fromFollow;
+    if (fromFollow) {
+      this.switchStartOff = [
+        this.eye[0] - target.x,
+        this.eye[1] - target.y,
+        this.eye[2] - target.z,
+      ];
+      // Drop residual chase velocity so the arc does not fling outward before the cap runs.
+      this.eyeV[0] = this.eyeV[1] = this.eyeV[2] = 0;
+      this.aimV[0] = this.aimV[1] = this.aimV[2] = 0;
+      this.fovV = 0;
+    } else {
+      this.switchStartOff = null;
+    }
     if (this.followShotCount > 0) {
       this.shotIndex = (this.shotIndex + 1) % FOLLOW_SHOTS.length;
     }
@@ -917,6 +1000,73 @@ export class AirspaceCameraDirector {
     this.orbitEaseElapsed = 0;
     // Fresh anchor — do not carry the previous subject's translation onto the new one.
     this.followAnchor = null;
+  }
+
+  /**
+   * Soft radial cap so spring overshoot cannot zoom out past the shallow-arc envelope.
+   */
+  private enforceFollowSwitchDistanceCap(
+    followedAc: TrackedAircraft,
+    maxDist: number,
+    floorY: number,
+  ): void {
+    const dx = this.eye[0] - followedAc.x;
+    const dy = this.eye[1] - followedAc.y;
+    const dz = this.eye[2] - followedAc.z;
+    const dist = Math.hypot(dx, dy, dz);
+    const cap = Math.max(1e-4, maxDist);
+    if (dist > cap * 1.001) {
+      const s = cap / dist;
+      this.eye[0] = followedAc.x + dx * s;
+      this.eye[1] = followedAc.y + dy * s;
+      this.eye[2] = followedAc.z + dz * s;
+      // Kill outward radial velocity so the spring does not immediately re-expand.
+      const outward =
+        this.eyeV[0] * dx + this.eyeV[1] * dy + this.eyeV[2] * dz;
+      if (outward > 0) {
+        this.eyeV[0] *= 0.25;
+        this.eyeV[1] *= 0.25;
+        this.eyeV[2] *= 0.25;
+      }
+    }
+    if (this.eye[1] < floorY) {
+      this.eye[1] = floorY;
+      if (this.eyeV[1] < 0) this.eyeV[1] = 0;
+    }
+  }
+
+  /**
+   * After a shallow-arc eye move/cap, keep aim looking through the new subject.
+   * Independent aim springs otherwise stay pointed at the previous aircraft and
+   * the new plane ends up behind the camera for most of the blend.
+   */
+  private realignFollowSwitchAim(
+    followedAc: TrackedAircraft,
+    desiredAim: readonly [number, number, number],
+  ): void {
+    const toX = followedAc.x - this.eye[0];
+    const toY = followedAc.y - this.eye[1];
+    const toZ = followedAc.z - this.eye[2];
+    const dist = Math.hypot(toX, toY, toZ);
+    if (dist < 1e-4) {
+      this.aim[0] = desiredAim[0];
+      this.aim[1] = desiredAim[1];
+      this.aim[2] = desiredAim[2];
+    } else {
+      const desiredDist = Math.hypot(
+        desiredAim[0] - this.eye[0],
+        desiredAim[1] - this.eye[1],
+        desiredAim[2] - this.eye[2],
+      );
+      // Aim through the subject; prefer the settled chase aim depth when it still
+      // points forward along eye→aircraft.
+      const along = Math.max(dist * 0.92, Math.min(desiredDist > 1e-4 ? desiredDist : dist * 1.05, dist * 1.4));
+      const s = along / dist;
+      this.aim[0] = this.eye[0] + toX * s;
+      this.aim[1] = this.eye[1] + toY * s;
+      this.aim[2] = this.eye[2] + toZ * s;
+    }
+    this.aimV[0] = this.aimV[1] = this.aimV[2] = 0;
   }
 
   private enterToOverview(): void {
@@ -1077,7 +1227,11 @@ export class AirspaceCameraDirector {
 
     // If a specific aircraft is pinned via UI/MCP, transition cleanly to follow it.
     if (pinnedAc && this.followedHash !== pinnedAc.hash && allowFollow) {
-      this.enterToFollow(pinnedAc);
+      const prevPinned =
+        this.followedHash !== null
+          ? input.aircraft.find((c) => c.hash === this.followedHash)
+          : undefined;
+      this.enterToFollow(pinnedAc, prevPinned);
     }
 
     // Check whether currently followed aircraft is still present.
@@ -1153,7 +1307,7 @@ export class AirspaceCameraDirector {
         if (shouldStartFollow) {
           const next = pinnedAc ?? this.pickNextAircraft(candidates, this.lastFollowedHash);
           if (next) {
-            this.enterToFollow(next);
+            this.enterToFollow(next, null);
           }
         }
       }
@@ -1169,21 +1323,64 @@ export class AirspaceCameraDirector {
         input.aspect,
         minAltAt(followedAc.x, followedAc.z),
       );
-      // Pure critically-damped blend toward the moving chase pose — no position lerp whip.
-      this.stepSprings(
-        desired.position,
-        desired.target,
-        desired.fov,
-        FOLLOW_SWITCH_EYE_OMEGA * motionDamp,
-        FOLLOW_SWITCH_AIM_OMEGA * motionDamp,
-        dt,
-      );
-      this.enforceFollowFillFloor(followedAc, minAltAt(this.eye[0], this.eye[2]));
+      const floorY = minAltAt(this.eye[0], this.eye[2]);
+      if (this.switchFromFollow && this.switchStartOff) {
+        // Follow→follow: shallow arc around the new subject (shrink stand-off, no mid zoom-out).
+        const u = this.phaseElapsed / Math.max(0.05, transitionS);
+        const eyeGoal = computeFollowSwitchEyeGoal(
+          followedAc,
+          desired.position,
+          this.switchStartOff,
+          u,
+        );
+        this.stepSprings(
+          eyeGoal,
+          desired.target,
+          desired.fov,
+          FOLLOW_SWITCH_EYE_OMEGA * motionDamp,
+          FOLLOW_SWITCH_AIM_OMEGA * motionDamp,
+          dt,
+        );
+        const startLen = Math.max(
+          1e-4,
+          Math.hypot(this.switchStartOff[0], this.switchStartOff[1], this.switchStartOff[2]),
+        );
+        const endLen = Math.max(
+          1e-4,
+          Math.hypot(
+            desired.position[0] - followedAc.x,
+            desired.position[1] - followedAc.y,
+            desired.position[2] - followedAc.z,
+          ),
+        );
+        const uLin = Math.max(0, Math.min(1, u));
+        const lenU = smootherstep(
+          Math.min(1, uLin / Math.max(0.05, FOLLOW_SWITCH_LENGTH_SETTLE_BY)),
+        );
+        const envelope = startLen + (endLen - startLen) * lenU;
+        this.enforceFollowSwitchDistanceCap(followedAc, envelope, floorY);
+        // Keep the hard-fill floor so the arc never collapses inside MIN stand-off.
+        this.enforceFollowFillFloor(followedAc, floorY);
+        this.realignFollowSwitchAim(followedAc, desired.target);
+      } else {
+        // Overview→follow: pure critically-damped blend toward the moving chase pose.
+        this.stepSprings(
+          desired.position,
+          desired.target,
+          desired.fov,
+          FOLLOW_SWITCH_EYE_OMEGA * motionDamp,
+          FOLLOW_SWITCH_AIM_OMEGA * motionDamp,
+          dt,
+        );
+        this.enforceFollowFillFloor(followedAc, floorY);
+      }
       this.followWeight = Math.min(1, this.phaseElapsed / Math.max(0.05, transitionS));
 
       if (this.phaseElapsed >= transitionS) {
         this.phase = "follow";
         this.phaseElapsed = 0;
+        this.switchFromFollow = false;
+        this.switchStartOff = null;
       }
     } else if (this.phase === "follow" && followedAc) {
       this.phaseElapsed += dt;
@@ -1211,7 +1408,7 @@ export class AirspaceCameraDirector {
         if (input.cameraMode === "follow") {
           const next = this.pickNextAircraft(candidates, this.followedHash);
           if (next) {
-            this.enterToFollow(next);
+            this.enterToFollow(next, followedAc);
           } else {
             this.enterToOverview();
           }
