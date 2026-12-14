@@ -1,4 +1,10 @@
+import {
+  formatAirspaceLocationTitle,
+  pluginConfigFromLocationDoc,
+} from "../../../plugins/sdk/rtl-sdr-airspace-location";
+import { setAirspaceLocationIntent } from "../graph/rtl-sdr-airspace-location-intent";
 import { apiFetch } from "../core/http";
+import { writePluginConfig } from "./plugin";
 
 type LocationPreset = {
   name: string;
@@ -135,9 +141,18 @@ export function mountRtlSdrLocationSection(host: HTMLElement): void {
     statusLine.textContent = `${label} · ${currentDoc.name || "Sydney"} (${lat}°, ${lon}°)`;
   }
 
+  function mirrorPluginConfig(doc: LocationDoc): void {
+    try {
+      writePluginConfig("rtl-sdr-airspace", pluginConfigFromLocationDoc(doc));
+    } catch {
+      /* ignore storage failures */
+    }
+  }
+
   async function saveLocation(patch: Record<string, unknown>): Promise<void> {
     if (!canCallApi()) {
       paintState(patch as LocationDoc);
+      mirrorPluginConfig({ ...currentDoc, ...(patch as LocationDoc) });
       return;
     }
     statusLine.textContent = "Updating location…";
@@ -148,8 +163,36 @@ export function mountRtlSdrLocationSection(host: HTMLElement): void {
         body: JSON.stringify(patch),
       });
       if (res.ok) {
-        const doc = (await res.json()) as LocationDoc;
+        const doc = (await res.json()) as LocationDoc & {
+          title?: string;
+          airport?: string;
+          iata?: string;
+          city?: string;
+          country?: string;
+        };
         paintState(doc);
+        mirrorPluginConfig(doc);
+        if (typeof doc.lat === "number" && typeof doc.lon === "number") {
+          setAirspaceLocationIntent({
+            lat: doc.lat,
+            lon: doc.lon,
+            name: doc.name || "",
+            title:
+              doc.title ||
+              formatAirspaceLocationTitle({
+                airport: doc.airport,
+                iata: doc.iata,
+                city: doc.city,
+                country: doc.country,
+                name: doc.name,
+              }),
+            airport: doc.airport,
+            iata: doc.iata,
+            city: doc.city,
+            country: doc.country,
+            source: doc.source === "virtual" ? "virtual" : "local",
+          });
+        }
       } else {
         statusLine.textContent = `Location update failed (${res.status}).`;
       }

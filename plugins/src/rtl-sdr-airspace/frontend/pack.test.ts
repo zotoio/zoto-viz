@@ -7,8 +7,9 @@ import {
   RS_HORIZ_METRES,
   RS_WORLD_SPAN,
 } from "./airspace";
-import { LiveryId, mapCallsignToLivery } from "plugins/sdk/rtl-sdr-airspace-livery";
+import { LiveryId, mapCallsignToLivery, packLiverySlot } from "plugins/sdk/rtl-sdr-airspace-livery";
 import { instruments, RS_META_INSTRUMENT, RS_META_PEAK_MHZ, RS_META_SWEEP } from "plugins/sdk/rtl-sdr-spectrum";
+import { RS_META_RECV_LAT, RS_META_RECV_LON, RS_META_SOURCE_MODE } from "plugins/sdk/rtl-sdr-airspace-weather-meta";
 import { aircraftColour, harmonyHues } from "./munsell";
 import type { VizDataFrame } from "../../../sdk/viz-contract";
 
@@ -221,7 +222,7 @@ describe("rtl-sdr-airspace pack", () => {
     ingestRtlFeed(frame, 1, opts);
     const slots = packAirspaceSlots(frame.rtlsdr, frame, opts, 0, 16 / 9);
     expect(mapCallsignToLivery("QFA547").liveryId).toBe(LiveryId.Qantas);
-    expect(slots[1]![5]).toBeCloseTo(LiveryId.Qantas / 10, 5);
+    expect(slots[1]![5]).toBeCloseTo(packLiverySlot(LiveryId.Qantas), 5);
     expect(slots[1]![8]).toBeGreaterThan(0);
     expect(slots[1]![9]).toBeGreaterThan(0);
   });
@@ -278,5 +279,31 @@ describe("rtl-sdr-airspace pack", () => {
     expect(rNorm).toBeGreaterThan(1.0);
     expect(rNorm).toBeLessThanOrEqual(1.12 + 1e-6);
     expect(slots[1]![1]! * RS_WORLD_SPAN).toBeLessThan(350);
+  });
+
+  it("parses location presets and packs config receiver when feed is absent", () => {
+    const mel = parseAirspaceOptions({ location: "melbourne" });
+    expect(mel.location).toMatchObject({
+      id: "melbourne",
+      source: "virtual",
+      lat: -37.669,
+      lon: 144.841,
+    });
+    const frame = { t: 1, dt: 1, audio: 0, packets: [], rf: [], talkers: [], headlines: [] };
+    const meta = packAirspaceSlots(undefined, frame, mel, 1, 2)[0]!;
+    expect(meta[RS_META_RECV_LAT] * 180 - 90).toBeCloseTo(-37.669, 3);
+    expect(meta[RS_META_RECV_LON] * 360 - 180).toBeCloseTo(144.841, 3);
+    expect(meta[RS_META_SOURCE_MODE]).toBe(2);
+
+    const custom = parseAirspaceOptions({
+      location: "custom",
+      locationLat: "37.7749",
+      locationLon: "-122.4194",
+      locationName: "San Francisco",
+    });
+    expect(custom.location.name).toBe("San Francisco");
+    const sfMeta = packAirspaceSlots(undefined, frame, custom, 1, 2)[0]!;
+    expect(sfMeta[RS_META_RECV_LAT] * 180 - 90).toBeCloseTo(37.7749, 3);
+    expect(sfMeta[RS_META_RECV_LON] * 360 - 180).toBeCloseTo(-122.4194, 3);
   });
 });

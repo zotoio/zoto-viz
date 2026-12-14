@@ -14,6 +14,8 @@ module.exports = {
       "rtl-sdr-airspace-astro.test.ts",
       "rtl-sdr-airspace-weather-meta.test.ts",
       "rtl-sdr-airspace-livery.test.ts",
+      "rtl-sdr-airspace-location.test.ts",
+      "rtl-sdr-airspace-airports.test.ts",
     ],
   },
   esbuild: {

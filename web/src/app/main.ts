@@ -1,3 +1,9 @@
+import {
+  airspaceLocationSyncKey,
+  formatAirspaceLocationTitle,
+  locationPatchFromPluginConfig,
+} from "../../../plugins/sdk/rtl-sdr-airspace-location";
+import { setAirspaceLocationIntent } from "../graph/rtl-sdr-airspace-location-intent";
 import { AUDIO_DRIVES, NetScene, escapeHtml, type DreamAnim, type Filters } from "../graph/scene";
 import { Panel } from "../ui/panel";
 import { allModes, arcadeSlotFor, defaultCatalogMode, defaultOpts, hostEngine, modeById, type ViewMode } from "../core/modes";
@@ -989,7 +995,10 @@ function remountActiveHostMeshes(storeId: string, config: Record<string, string>
 }
 
 function scheduleSandboxSetConfig(storeId: string, config: Record<string, string>): void {
-  if (storeId === "rtl-sdr-airspace") syncAirspaceFeed(config.feed);
+  if (storeId === "rtl-sdr-airspace") {
+    syncAirspaceFeed(config.feed);
+    syncAirspaceLocation(config);
+  }
   sandboxConfigBatcher.schedule(storeId, config);
   remountHostMeshesOnModelSet(storeId, config);
 }
@@ -1011,6 +1020,53 @@ function syncAirspaceFeed(feed = "adsb"): void {
     if (!res.ok) throw new Error(`RF feed: ${res.status}`);
   }).catch(() => {
     if (airspaceFeed === feed) airspaceFeed = "";
+  });
+}
+
+/** Only drive the backend location file once the operator has persisted a `location` knob. */
+const AIRSPACE_LOCATION_STORE_KEY = "zoto-viz.plugin.rtl-sdr-airspace.location";
+let airspaceLocationKey = "";
+let airspaceLocationWrite = Promise.resolve();
+function syncAirspaceLocation(config: Record<string, string>): void {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage.getItem(AIRSPACE_LOCATION_STORE_KEY) === null) {
+      return;
+    }
+  } catch {
+    /* private mode / non-browser */
+  }
+  const key = airspaceLocationSyncKey(config);
+  if (airspaceLocationKey === key) return;
+  airspaceLocationKey = key;
+  const patch = locationPatchFromPluginConfig(config);
+  airspaceLocationWrite = airspaceLocationWrite.then(async () => {
+    if (airspaceLocationKey !== key) return;
+    const res = await apiFetch("/api/plugins/rtl-sdr-airspace/location", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) throw new Error(`Airspace location: ${res.status}`);
+    // Move scenery terrain / HUD on this switch — do not wait for the next collector tick.
+    setAirspaceLocationIntent({
+      lat: patch.lat,
+      lon: patch.lon,
+      name: patch.name,
+      title: formatAirspaceLocationTitle({
+        airport: patch.airport,
+        iata: patch.iata,
+        city: patch.city,
+        country: patch.country,
+        name: patch.name,
+      }),
+      airport: patch.airport,
+      iata: patch.iata,
+      city: patch.city,
+      country: patch.country,
+      source: patch.source,
+    });
+  }).catch(() => {
+    if (airspaceLocationKey === key) airspaceLocationKey = "";
   });
 }
 
@@ -1298,7 +1354,11 @@ async function loadTsPlugin(spec: PluginView | null, signal: AbortSignal): Promi
     );
     throwIfAborted(signal);
     markSandboxStartupOk(tileId);
-    if (spec.id === "rtl-sdr-airspace") syncAirspaceFeed(sandboxPluginConfig(spec).feed);
+    if (spec.id === "rtl-sdr-airspace") {
+      const cfg = sandboxPluginConfig(spec);
+      syncAirspaceFeed(cfg.feed);
+      syncAirspaceLocation(cfg);
+    }
     const preserve = preserveVizUbo && isVizDemoPack(tsWatchId) && isVizDemoPack(spec.id);
     preserveVizUbo = false;
     bindVizWriter(spec, preserve);
