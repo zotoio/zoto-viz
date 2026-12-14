@@ -1706,9 +1706,6 @@ export function stepContinuousTrack(
 
   // Delay telemetry still tracks buffer headroom, but spatial advance is arc-length@cruise
   // (no 0.5× crawl that surges/stalls when knots arrive irregularly).
-  const spanCap = spanAvailable * 0.95;
-  const desiredDelay = buf.length >= 2 ? Math.min(tr.targetDelayS, spanCap) : 0;
-
   const prevMode = tr.playoutMode;
   let base: {
     x: number;
@@ -1782,8 +1779,6 @@ export function stepContinuousTrack(
 
     // Delay headroom is established by seeding / starting behind the tip — never by yanking
     // pathS backward (that rubber-banded) or by crawling slower than cruise (Andrew: no stall).
-    // `desiredDelay` still drives targetDelayS / telemetry via computeTargetPlayoutDelay above.
-    const _headroomTargetS = desiredDelay;
 
     const ds = cruiseWu * safeDt;
     const nextS = tr.pathS + ds;
