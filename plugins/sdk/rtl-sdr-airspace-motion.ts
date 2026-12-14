@@ -214,6 +214,12 @@ export type ContinuousTrackState = {
   cruiseGsKt: number;
   /** Arc-length progress (world units) along the buffered path polyline. */
   pathS: number;
+  /** Last buffer-oldest sample time — detects compaction so pathS can be rebased. */
+  lastPathOldestT: number;
+  /** Last built path total length — pairs with pathS to recover dead-reckon overshoot. */
+  lastPathTotalS: number;
+  /** Low-pass altitude reference (buffer median) for soft vertical correction. */
+  altRefY: number;
 };
 
 /** Legacy helper default for {@link sampleDelayedPose}. */
@@ -999,6 +1005,9 @@ export function createContinuousTrack(
     yawRateDegPerS: 0,
     cruiseGsKt: Math.max(0, first.gsKt),
     pathS: 0,
+    lastPathOldestT: first.t,
+    lastPathTotalS: 0,
+    altRefY: first.y,
   };
   const seedS = Math.max(0, Number.isFinite(opts?.seedHistoryS) ? Number(opts!.seedHistoryS) : 0);
   if (seedS > 0.5) {
@@ -1067,6 +1076,9 @@ export function seedContinuousTrackHistory(
   // Start behind the tip by the seeded adaptive delay so cruise advance keeps ~constant headroom.
   const behind = gsKtToWorldSpeed(tr.cruiseGsKt, horizMetres) * tr.adaptiveDelayS;
   tr.pathS = Math.max(0, path.totalS - behind);
+  tr.lastPathOldestT = tr.buffer[0]!.t;
+  tr.lastPathTotalS = path.totalS;
+  tr.altRefY = newest.y;
 }
 
 /** Snap rendered state to the current playout sample (Hermite ± centered zero-phase). */
@@ -1138,6 +1150,9 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
     const path = buildArcLengthPath(buf);
     tr.pathS = nearestArcLengthOnPath(buf, path, pose.x, pose.y, pose.z);
     tr.cruiseGsKt = robustMedianGsKt(buf) || pose.gsKt;
+    tr.lastPathOldestT = buf[0]!.t;
+    tr.lastPathTotalS = path.totalS;
+    tr.altRefY = pose.y;
   }
 }
 
@@ -1732,6 +1747,8 @@ export function stepContinuousTrack(
   // Delay telemetry still tracks buffer headroom, but spatial advance is arc-length@cruise
   // (no 0.5× crawl that surges/stalls when knots arrive irregularly).
   const prevMode = tr.playoutMode;
+  /** True when DR lead has hit {@link MAX_EXTRAPOLATION_S} — cruise must not invent motion. */
+  let drAtHorizon = false;
   let base: {
     x: number;
     y: number;
@@ -1777,23 +1794,36 @@ export function stepContinuousTrack(
     tr.pathS = 0;
   } else {
     const path = buildArcLengthPath(buf);
-    if (tr.hasLastBase && path.totalS > 1e-6) {
-      // Leaving dead-reckoning when the path grows past the playhead: pick up at the DR pose
-      // projected onto the new segment — never snap back to the old tip (surge source).
-      if (prevMode === "dead-reckoning" && path.totalS > tr.pathS + 1e-6) {
+    // Recover genuine DR overshoot relative to the *previous* path tip before rebasing.
+    const prevTotalS = Number.isFinite(tr.lastPathTotalS) ? tr.lastPathTotalS : path.totalS;
+    const prevOvershoot = Math.max(0, tr.pathS - prevTotalS);
+    const oldestT = oldest.t;
+    const pathGeometryChanged =
+      oldestT !== tr.lastPathOldestT || Math.abs(path.totalS - prevTotalS) > 1e-4;
+
+    if (tr.hasLastBase && path.totalS > 1e-6 && pathGeometryChanged) {
+      const nearest = nearestArcLengthOnPath(buf, path, tr.lastBaseX, tr.lastBaseY, tr.lastBaseZ);
+      if (prevOvershoot > 1e-6 && path.totalS > prevTotalS + 1e-6) {
+        // Path grew under a DR pose — latch onto the new segment (Codex: no snap to old tip).
+        tr.pathS = nearest;
+      } else if (prevOvershoot > 1e-6 && nearest >= path.totalS - 1e-3) {
+        // Still past the tip after compaction — keep real extrapolation distance.
+        const maxOver = cruiseWu * MAX_EXTRAPOLATION_S;
+        tr.pathS = path.totalS + Math.min(prevOvershoot, maxOver);
+      } else {
+        // Prefix removed or mid-path re-anchor: drop fictitious overshoot (Codex P2).
+        tr.pathS = nearest;
+      }
+    } else if (tr.hasLastBase && path.totalS > 1e-6 && tr.pathS <= path.totalS + 1e-6) {
+      const probed = sampleArcLengthPath(
+        buf,
+        path,
+        Math.min(tr.pathS, path.totalS),
+        _arcSampleScratch,
+      );
+      const err = Math.hypot(probed.x - tr.lastBaseX, probed.z - tr.lastBaseZ);
+      if (err > Math.max(8, cruiseWu * 0.75)) {
         tr.pathS = nearestArcLengthOnPath(buf, path, tr.lastBaseX, tr.lastBaseY, tr.lastBaseZ);
-      } else if (tr.pathS <= path.totalS + 1e-6) {
-        const probed = sampleArcLengthPath(
-          buf,
-          path,
-          Math.min(tr.pathS, path.totalS),
-          _arcSampleScratch,
-        );
-        const err = Math.hypot(probed.x - tr.lastBaseX, probed.z - tr.lastBaseZ);
-        // Buffer compaction / teleport: re-anchor arc length to the last stable base.
-        if (err > Math.max(8, cruiseWu * 0.75)) {
-          tr.pathS = nearestArcLengthOnPath(buf, path, tr.lastBaseX, tr.lastBaseY, tr.lastBaseZ);
-        }
       }
     }
 
@@ -1807,7 +1837,9 @@ export function stepContinuousTrack(
     const nextS = tr.pathS + ds;
     if (nextS >= path.totalS - 1e-6) {
       tr.playoutMode = "dead-reckoning";
-      tr.pathS = nextS; // accumulate past the tip
+      // Accumulate past the tip, but cap at the extrapolation horizon (no runaway pathS).
+      const maxPathS = path.totalS + cruiseWu * MAX_EXTRAPOLATION_S;
+      tr.pathS = Math.min(nextS, maxPathS);
       const overshoot = Math.max(0, tr.pathS - path.totalS);
       const tip = sampleArcLengthPath(buf, path, path.totalS, _arcSampleScratch);
       const leadS = cruiseWu > 1e-6 ? overshoot / cruiseWu : 0;
@@ -1827,14 +1859,15 @@ export function stepContinuousTrack(
         lifecycle: tip.lifecycle,
       };
       base = evalCircularDeadReckon(anchor, tr.turnRateDegPerS, leadS);
+      drAtHorizon = leadS >= MAX_EXTRAPOLATION_S - 1e-6;
       base = {
         ...base,
         gsKt: tr.cruiseGsKt,
-        vx: tip.tx * cruiseWu,
-        vz: tip.tz * cruiseWu,
+        vx: drAtHorizon ? 0 : tip.tx * cruiseWu,
+        vz: drAtHorizon ? 0 : tip.tz * cruiseWu,
         vy: vertRateFpmToWorldVy(tip.vertRateFpm, tr.horizMetres || RS_HORIZ_METRES),
       };
-      tr.playoutT = tip.t + leadS;
+      tr.playoutT = tip.t + Math.min(leadS, MAX_EXTRAPOLATION_S);
     } else {
       tr.playoutMode = "interpolating";
       tr.pathS = nextS;
@@ -1859,6 +1892,8 @@ export function stepContinuousTrack(
         tr.headingConfident = true;
       }
     }
+    tr.lastPathOldestT = oldestT;
+    tr.lastPathTotalS = path.totalS;
     tr.adaptiveDelayS = Math.max(0, nowT - tr.playoutT);
   }
 
@@ -1950,37 +1985,60 @@ export function stepContinuousTrack(
   const prevRenderedZ = tr.z;
   let nextX = base.x + tr.residualX;
   let nextZ = base.z + tr.residualZ;
-  // Altitude: ease toward the buffer median (not the path knot under the playhead).
-  // Rebuilds / noisy ADS-B Y must not bob the airframe — integrate vert-rate softly too.
+
+  // Vertical: integrate reported climb/descent fully, then soft-correct toward a smoothed
+  // buffer-median reference (Codex P2). Never attract so hard that sparse polls stop climbing.
+  const vyWorld = vertRateFpmToWorldVy(base.vertRateFpm, tr.horizMetres || RS_HORIZ_METRES);
   const medianAlt = robustMedianAltY(buf);
-  const climbY =
-    prevRenderedY + vertRateFpmToWorldVy(base.vertRateFpm, tr.horizMetres || RS_HORIZ_METRES) * safeDt;
-  const targetY = Math.max(
+  if (Number.isFinite(medianAlt)) {
+    tr.altRefY = dampEase(tr.altRefY, medianAlt, safeDt, ALTITUDE_EASE_TAU_S);
+  }
+  const integratedY = prevRenderedY + vyWorld * safeDt;
+  // Slow correction tau ≫ frame — preserves climb between polls while killing sample bobbing.
+  const ALT_CORRECT_TAU_S = ALTITUDE_EASE_TAU_S * 3.2;
+  const nextY = Math.max(
     0,
-    Number.isFinite(medianAlt) ? 0.65 * medianAlt + 0.35 * climbY : Math.max(0, base.y),
+    safeDt > 0 ? dampEase(integratedY, tr.altRefY, safeDt, ALT_CORRECT_TAU_S) : integratedY,
   );
 
   // Enforce near-constant horizontal ground speed across residual blends & re-anchors.
-  // Residual decay and path catch-up may change direction slightly, but |v_horiz| stays
-  // at cruise·dt so VOZ876/RXA123-style surge-stall CV cannot reappear.
+  // At the extrapolation horizon the DR target is stationary — bound the step by remaining
+  // distance so we do not overshoot and reverse every frame (Codex P2).
   if (tr.hasLastBase && safeDt > 0 && !freezeNow && cruiseWu > 1e-6) {
     const want = cruiseWu * safeDt;
     let dx = nextX - prevRenderedX;
     let dz = nextZ - prevRenderedZ;
     let horiz = Math.hypot(dx, dz);
-    if (!(horiz > 1e-9)) {
-      const [ux, uz] = headingToUnitXZ(
-        tr.headingConfident ? tr.frozenHeading : base.heading,
-      );
-      dx = ux;
-      dz = uz;
-      horiz = 1;
+    if (drAtHorizon) {
+      // Hold / ease remaining distance only — do not invent cruise past a stopped DR target.
+      if (horiz > 1e-9) {
+        const step = Math.min(want, horiz);
+        const k = step / horiz;
+        nextX = prevRenderedX + dx * k;
+        nextZ = prevRenderedZ + dz * k;
+        tr.vx = (dx / horiz) * (step / safeDt);
+        tr.vz = (dz / horiz) * (step / safeDt);
+      } else {
+        nextX = prevRenderedX;
+        nextZ = prevRenderedZ;
+        tr.vx = 0;
+        tr.vz = 0;
+      }
+    } else {
+      if (!(horiz > 1e-9)) {
+        const [ux, uz] = headingToUnitXZ(
+          tr.headingConfident ? tr.frozenHeading : base.heading,
+        );
+        dx = ux;
+        dz = uz;
+        horiz = 1;
+      }
+      const k = want / horiz;
+      nextX = prevRenderedX + dx * k;
+      nextZ = prevRenderedZ + dz * k;
+      tr.vx = (dx / horiz) * cruiseWu;
+      tr.vz = (dz / horiz) * cruiseWu;
     }
-    const k = want / horiz;
-    nextX = prevRenderedX + dx * k;
-    nextZ = prevRenderedZ + dz * k;
-    tr.vx = (dx / horiz) * cruiseWu;
-    tr.vz = (dz / horiz) * cruiseWu;
   } else {
     tr.vx = base.vx;
     tr.vz = base.vz;
@@ -1988,12 +2046,8 @@ export function stepContinuousTrack(
 
   tr.x = nextX;
   tr.z = nextZ;
-  tr.y =
-    safeDt > 0
-      ? Math.max(0, dampEase(prevRenderedY, targetY, safeDt, ALTITUDE_EASE_TAU_S))
-      : targetY;
-  tr.vy =
-    safeDt > 1e-6 ? (tr.y - prevRenderedY) / safeDt : base.vy;
+  tr.y = nextY;
+  tr.vy = vyWorld;
   // Same playout timeline for telemetry labels / HUD as airframe + camera consume.
   tr.gsKt = base.gsKt;
   tr.vertRateFpm = base.vertRateFpm;

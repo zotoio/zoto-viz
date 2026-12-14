@@ -17,6 +17,7 @@ import {
   interpolateHeadingDeg,
   isStaleTelemetryReport,
   lerpHeadingDeg,
+  MAX_EXTRAPOLATION_S,
   MAX_FRAME_SPEED_RATIO,
   MAX_MOTION_DT_S,
   MAX_PLAYOUT_DELAY_S,
@@ -1702,6 +1703,116 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
       const yRange = Math.max(...ySteady) - Math.min(...ySteady);
       expect(yRange).toBeLessThan(1.2);
       void prevY;
+    });
+
+    it("rebases pathS when the buffer prefix is compacted (Codex P2)", () => {
+      const horizMetres = 50_000;
+      const gsKt = 300;
+      const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+      const track = createContinuousTrack(
+        { t: 0, x: 0, y: 100, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+        horizMetres,
+        { targetDelayS: 12, seedHistoryS: 8 },
+      );
+      const dt = 1 / 60;
+      // Fill a long trail then keep receiving 1 Hz fixes well past the retain window.
+      for (let sec = 1; sec <= 180; sec++) {
+        ingestContinuousSample(
+          track,
+          {
+            t: sec,
+            x: vWorld * sec,
+            y: 100,
+            z: 0,
+            heading: 90,
+            gsKt,
+            vertRateFpm: 0,
+            lifecycle: 1,
+          },
+          horizMetres,
+        );
+        for (let f = 0; f < 60; f++) {
+          stepContinuousTrack(track, sec + (f + 1) * dt, dt, false, { targetDelayS: 12 });
+        }
+      }
+      const telem = getTrackTelemetry(track);
+      // Must still be interpolating on the live buffer — not stuck in runaway DR (playoutT ≫ now).
+      expect(track.playoutMode).toBe("interpolating");
+      expect(telem.bufferHeadroomMs).toBeGreaterThan(-500);
+      expect(track.pathS).toBeLessThan(track.lastPathTotalS + vWorld * MAX_EXTRAPOLATION_S + 1);
+      expect(track.playoutT).toBeLessThan(190);
+    });
+
+    it("stops inventing cruise motion at the extrapolation horizon (Codex P2)", () => {
+      const horizMetres = 50_000;
+      const gsKt = 300;
+      const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+      const track = createContinuousTrack(
+        { t: 0, x: 0, y: 80, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+        horizMetres,
+        { targetDelayS: 8 },
+      );
+      ingestContinuousSample(
+        track,
+        { t: 1, x: vWorld, y: 80, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+        horizMetres,
+      );
+      const dt = 1 / 60;
+      // Drive past the tip and hold at the horizon with no new reports.
+      let x0 = track.x;
+      for (let f = 1; f <= Math.ceil((MAX_EXTRAPOLATION_S + 3) / dt); f++) {
+        const p = stepContinuousTrack(track, 1 + f * dt, dt, false, { targetDelayS: 8 });
+        x0 = p.x;
+      }
+      const xs: number[] = [];
+      for (let f = 0; f < 120; f++) {
+        const p = stepContinuousTrack(track, 1 + (MAX_EXTRAPOLATION_S + 3) + (f + 1) * dt, dt, false, {
+          targetDelayS: 8,
+        });
+        xs.push(p.x);
+      }
+      const drift = Math.max(...xs) - Math.min(...xs);
+      // Must not oscillate ~cruise·dt each frame past a stationary horizon target.
+      expect(drift).toBeLessThan(vWorld * dt * 2);
+      expect(Math.abs(xs[xs.length - 1]! - x0)).toBeLessThan(vWorld * 0.15);
+    });
+
+    it("keeps climbing under sparse polls via vert-rate integration (Codex P2)", () => {
+      const horizMetres = 50_000;
+      const gsKt = 300;
+      const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+      const fpm = 1800;
+      const vy = vertRateFpmToWorldVy(fpm, horizMetres);
+      const track = createContinuousTrack(
+        { t: 0, x: 0, y: 100, z: 0, heading: 90, gsKt, vertRateFpm: fpm, lifecycle: 1 },
+        horizMetres,
+        { targetDelayS: 8, seedHistoryS: 6 },
+      );
+      // Single climbing sample, then 6s of silence — must still gain nearly vy*6.
+      ingestContinuousSample(
+        track,
+        {
+          t: 1,
+          x: vWorld,
+          y: 100 + vy,
+          z: 0,
+          heading: 90,
+          gsKt,
+          vertRateFpm: fpm,
+          lifecycle: 1,
+        },
+        horizMetres,
+      );
+      const dt = 1 / 60;
+      let yStart = track.y;
+      for (let f = 1; f <= Math.floor(6 / dt); f++) {
+        const p = stepContinuousTrack(track, 1 + f * dt, dt, false, { targetDelayS: 8 });
+        if (f === 1) yStart = p.y;
+      }
+      const gained = track.y - yStart;
+      // Soft altitude correction may trim a little, but must not collapse to ~0 climb.
+      expect(gained).toBeGreaterThan(vy * 6 * 0.55);
+      expect(track.vertRateFpm).toBeCloseTo(fpm, 0);
     });
 
     it("slews cruise gs and clamps pathological frame steps", () => {
