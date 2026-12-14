@@ -1579,6 +1579,131 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
       expect(peak / Math.max(1e-6, median)).toBeLessThan(10);
     });
 
+    it("holds speed CV under 10% over 62s with uneven poll timing (VOZ876/RXA123 regression)", () => {
+      // Live zoto: VOZ876 swung 0.2–5.0 wu/s around median 1.90 (CV 74%) every ~1s from 39–54s;
+      // RXA123 had surge-stall bursts (CV 49%). Root cause was DR pathS clamped to the tip each
+      // frame (freeze) then catch-up on the next sample (surge). Measure like the live test:
+      // horizontal speed in 0.25s windows over 62s.
+      const horizMetres = 50_000;
+      const gsKt = 280;
+      const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+      const heading = 45;
+      const rad = (heading * Math.PI) / 180;
+      const ux = Math.sin(rad);
+      const uz = -Math.cos(rad);
+
+      // Uneven arrivals: ~1s cadence with gaps, micro-bursts, and a VOZ-like 39–54s cluster pattern.
+      const arrivals: number[] = [0];
+      let t = 0;
+      let i = 0;
+      let seed = 42;
+      const rnd = () => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 0x100000000;
+      };
+      while (t < 62) {
+        i += 1;
+        let step: number;
+        if (t >= 39 && t < 54) {
+          // Cluster then gap — the live VOZ876 shape.
+          arrivals.push(t + 0.2, t + 0.45, t + 0.9);
+          t += 1.05;
+          continue;
+        }
+        if (i % 17 === 0) step = 2.4 + rnd() * 0.6;
+        else if (i % 11 === 0) step = 0.25 + rnd() * 0.2;
+        else if (i % 7 === 0) step = 0.55 + rnd() * 0.3;
+        else step = 0.85 + rnd() * 0.35;
+        t += step;
+        arrivals.push(t);
+      }
+
+      const track = createContinuousTrack(
+        {
+          t: 0,
+          x: 0,
+          y: 150,
+          z: 0,
+          heading,
+          gsKt,
+          vertRateFpm: 0,
+          lifecycle: 1,
+        },
+        horizMetres,
+        { targetDelayS: 30, seedHistoryS: 25 },
+      );
+
+      const dt = 1 / 60;
+      let nextIdx = 1;
+      let prevX = track.x;
+      let prevZ = track.z;
+      let prevY = track.y;
+      let accDx = 0;
+      let accDz = 0;
+      let lastSampleT = 0;
+      const speeds: number[] = [];
+      const altitudes: number[] = [];
+      for (let f = 1; f <= Math.floor(62 / dt); f++) {
+        const simT = f * dt;
+        while (nextIdx < arrivals.length && simT >= arrivals[nextIdx]!) {
+          const at = arrivals[nextIdx]!;
+          // Mild altitude sample noise (ANZ104 bobbed ~1.7 wu when Y was taken raw).
+          const yNoise = (Math.sin(at * 2.1) + Math.sin(at * 5.3)) * 0.85;
+          ingestContinuousSample(
+            track,
+            {
+              t: at,
+              x: ux * vWorld * at,
+              y: 150 + yNoise,
+              z: uz * vWorld * at,
+              heading,
+              gsKt,
+              vertRateFpm: 0,
+              lifecycle: 1,
+            },
+            horizMetres,
+          );
+          nextIdx += 1;
+        }
+        const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
+        accDx += pose.x - prevX;
+        accDz += pose.z - prevZ;
+        prevX = pose.x;
+        prevZ = pose.z;
+        prevY = pose.y;
+        if (simT - lastSampleT >= 0.25 - 1e-9) {
+          const windowDt = Math.max(1e-6, simT - lastSampleT);
+          speeds.push(Math.hypot(accDx, accDz) / windowDt);
+          altitudes.push(pose.y);
+          accDx = 0;
+          accDz = 0;
+          lastSampleT = simT;
+        }
+      }
+
+      // Skip the first ~2s of ramp-in.
+      const steady = speeds.slice(8);
+      expect(steady.length).toBeGreaterThan(100);
+      const mean = steady.reduce((s, v) => s + v, 0) / steady.length;
+      const variance = steady.reduce((s, v) => s + (v - mean) ** 2, 0) / steady.length;
+      const cvPct = (Math.sqrt(variance) / Math.max(1e-9, mean)) * 100;
+      const sorted = [...steady].sort((a, b) => a - b);
+      const median = sorted[Math.floor(sorted.length / 2)]!;
+      const within10 =
+        steady.filter((s) => Math.abs(s - median) / Math.max(1e-9, median) < 0.1).length /
+        steady.length;
+
+      expect(median).toBeGreaterThan(vWorld * 0.9);
+      expect(median).toBeLessThan(vWorld * 1.1);
+      expect(cvPct).toBeLessThan(10);
+      expect(within10).toBeGreaterThan(0.85);
+      // Altitude must ease — not bob by ~1.7 wu with sample noise.
+      const ySteady = altitudes.slice(8);
+      const yRange = Math.max(...ySteady) - Math.min(...ySteady);
+      expect(yRange).toBeLessThan(1.2);
+      void prevY;
+    });
+
     it("slews cruise gs and clamps pathological frame steps", () => {
       expect(robustMedianGsKt([{ gsKt: 400 }, { gsKt: 420 }, { gsKt: 1000 }])).toBe(420);
       expect(slewGroundSpeedKt(400, 460, 1, 1.5)).toBeCloseTo(401.5, 5);

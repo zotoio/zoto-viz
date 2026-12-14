@@ -16,9 +16,11 @@
  *  - Between reports the rendered pose dead-reckons from ground speed / track / vertical rate.
  *    Discontinuities (new poll vs prediction) blend linearly over ~one poll interval — never a
  *    critically-damped spring yank toward the raw fix (that was the visible rubber-band / jerk).
- *  - Spatial advance is arc-length reparameterised over the capture buffer at a robust, slowly
- *    slewed cruise ground speed (≤ ~1.5 kt/s accel). Per-frame speed is never taken from
- *    report-to-report deltas — irregular ADS-B gaps/bursts must not surge or stall the sky.
+ *  - Spatial advance is horizontal (XZ) arc-length at a robust, slowly slewed cruise ground
+ *    speed (≤ ~1.5 kt/s accel). Per-frame |v_horiz| is enforced at cruise so residual blends
+ *    cannot reintroduce surge/stall (live VOZ876 CV ~74% → &lt;10%). pathS accumulates past the
+ *    tip while dead-reckoning — never restart from the tip each frame (that froze then surged).
+ *  - Altitude eases toward the buffer median (+ vert-rate), not raw path Y under the playhead.
  */
 
 import {
@@ -266,8 +268,14 @@ export const LIFECYCLE_FADE_TAU_S = 0.55;
  * while still tracking real ADS-B speed changes over the buffer.
  */
 export const MAX_CRUISE_ACCEL_KT_S = 1.5;
-/** Hard cap on a single frame's spatial step vs cruise·dt (blocks 10–58× surge bugs). */
-export const MAX_FRAME_SPEED_RATIO = 2.5;
+/**
+ * Hard cap on a single frame's spatial step vs cruise·dt.
+ * Kept near 1× so residual / re-anchor corrections cannot reintroduce the live
+ * VOZ876-style 0.2↔5.0 wu/s surge-stall (CV ≫ 10%).
+ */
+export const MAX_FRAME_SPEED_RATIO = 1.12;
+/** Time-constant (s) for easing altitude toward the path / vert-rate target — kills bobbing. */
+export const ALTITUDE_EASE_TAU_S = 2.6;
 
 /** Mutable XYZ used by allocation-free residual decay. */
 export type ResidualXYZ = { x: number; y: number; z: number };
@@ -452,6 +460,19 @@ export function robustMedianGsKt(samples: readonly { gsKt: number }[]): number {
   return vals.length % 2 === 1 ? vals[mid]! : 0.5 * (vals[mid - 1]! + vals[mid]!);
 }
 
+/** Robust altitude target: median of finite buffer Y (ignores single-sample bobbing). */
+export function robustMedianAltY(samples: readonly { y: number }[]): number {
+  const vals: number[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i]!.y;
+    if (Number.isFinite(v)) vals.push(v);
+  }
+  if (vals.length === 0) return 0;
+  vals.sort((a, b) => a - b);
+  const mid = Math.floor(vals.length / 2);
+  return vals.length % 2 === 1 ? vals[mid]! : 0.5 * (vals[mid - 1]! + vals[mid]!);
+}
+
 /** Slew cruise ground speed toward target with an airliner-realistic accel cap (kt/s). */
 export function slewGroundSpeedKt(
   current: number,
@@ -474,20 +495,24 @@ export type ArcLengthPath = {
   totalS: number;
 };
 
-/** True when the buffer has no usable spatial extent for arc-length playback. */
+/** True when the buffer has no usable *horizontal* extent for arc-length playback. */
 export function pathIsDegenerate(buf: readonly BufferedTelemetrySample[]): boolean {
   if (buf.length < 2) return true;
   let span = 0;
   for (let i = 1; i < buf.length; i++) {
     const a = buf[i - 1]!;
     const b = buf[i]!;
-    span += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+    // Horizontal only — altitude noise must not invent path length (or steal cruise progress).
+    span += Math.hypot(b.x - a.x, b.z - a.z);
     if (span > 1e-4) return false;
   }
   return true;
 }
 
-/** Polyline arc-length table over buffered positions (allocation: one number[] per call). */
+/**
+ * Polyline arc-length table over buffered *horizontal* (XZ) positions.
+ * Altitude is sampled / eased separately so vertical bobbing cannot modulate ground speed.
+ */
 export function buildArcLengthPath(buf: readonly BufferedTelemetrySample[]): ArcLengthPath {
   const n = buf.length;
   const cumS = new Array<number>(n);
@@ -496,7 +521,7 @@ export function buildArcLengthPath(buf: readonly BufferedTelemetrySample[]): Arc
   for (let i = 1; i < n; i++) {
     const a = buf[i - 1]!;
     const b = buf[i]!;
-    total += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+    total += Math.hypot(b.x - a.x, b.z - a.z);
     cumS[i] = total;
   }
   return { cumS, totalS: total };
@@ -582,6 +607,7 @@ export function sampleArcLengthPath(
   const span = Math.max(1e-9, s1 - s0);
   const u = (target - s0) / span;
   result.x = a.x + (b.x - a.x) * u;
+  // Altitude along the segment (eased later in step — not part of arc-length speed).
   result.y = a.y + (b.y - a.y) * u;
   result.z = a.z + (b.z - a.z) * u;
   result.t = a.t + (b.t - a.t) * u;
@@ -589,13 +615,13 @@ export function sampleArcLengthPath(
   result.gsKt = a.gsKt + (b.gsKt - a.gsKt) * u;
   result.vertRateFpm = a.vertRateFpm + (b.vertRateFpm - a.vertRateFpm) * u;
   const dx = b.x - a.x;
-  const dy = b.y - a.y;
   const dz = b.z - a.z;
-  const len = Math.hypot(dx, dy, dz);
+  const len = Math.hypot(dx, dz);
   if (len > 1e-9) {
     result.tx = dx / len;
-    result.ty = dy / len;
     result.tz = dz / len;
+    // Vertical rate is applied via vertRateFpm → vy, not via path tangent.
+    result.ty = 0;
     result.heading = normalizeHeadingDeg((Math.atan2(result.tx, -result.tz) * 180) / Math.PI);
   } else {
     result.heading = lerpHeadingDeg(a.heading, b.heading, u);
@@ -607,7 +633,7 @@ export function sampleArcLengthPath(
   return result;
 }
 
-/** Nearest arc length on the polyline to a world point (for buffer compaction re-anchor). */
+/** Nearest arc length on the horizontal polyline to a world point (for buffer compaction re-anchor). */
 export function nearestArcLengthOnPath(
   buf: readonly BufferedTelemetrySample[],
   path: ArcLengthPath,
@@ -616,23 +642,22 @@ export function nearestArcLengthOnPath(
   z: number,
 ): number {
   if (buf.length < 2 || path.totalS <= 1e-9) return 0;
+  void y; // altitude intentionally ignored for ground-track arc length
   let bestS = 0;
   let bestD = Infinity;
   for (let i = 0; i < buf.length - 1; i++) {
     const a = buf[i]!;
     const b = buf[i + 1]!;
     const abx = b.x - a.x;
-    const aby = b.y - a.y;
     const abz = b.z - a.z;
-    const ab2 = abx * abx + aby * aby + abz * abz;
+    const ab2 = abx * abx + abz * abz;
     let u = 0;
     if (ab2 > 1e-12) {
-      u = Math.max(0, Math.min(1, ((x - a.x) * abx + (y - a.y) * aby + (z - a.z) * abz) / ab2));
+      u = Math.max(0, Math.min(1, ((x - a.x) * abx + (z - a.z) * abz) / ab2));
     }
     const px = a.x + abx * u;
-    const py = a.y + aby * u;
     const pz = a.z + abz * u;
-    const d = Math.hypot(x - px, y - py, z - pz);
+    const d = Math.hypot(x - px, z - pz);
     if (d < bestD) {
       bestD = d;
       bestS = path.cumS[i]! + Math.sqrt(ab2) * u;
@@ -1752,24 +1777,19 @@ export function stepContinuousTrack(
     tr.pathS = 0;
   } else {
     const path = buildArcLengthPath(buf);
-    if (tr.pathS > path.totalS) tr.pathS = path.totalS;
     if (tr.hasLastBase && path.totalS > 1e-6) {
-      // Leaving dead-reckoning when the path grows: pick up at the DR pose projected onto the
-      // new segment — never snap back to the old tip (that caused 2.5× clamp surges).
+      // Leaving dead-reckoning when the path grows past the playhead: pick up at the DR pose
+      // projected onto the new segment — never snap back to the old tip (surge source).
       if (prevMode === "dead-reckoning" && path.totalS > tr.pathS + 1e-6) {
         tr.pathS = nearestArcLengthOnPath(buf, path, tr.lastBaseX, tr.lastBaseY, tr.lastBaseZ);
-      } else {
+      } else if (tr.pathS <= path.totalS + 1e-6) {
         const probed = sampleArcLengthPath(
           buf,
           path,
           Math.min(tr.pathS, path.totalS),
           _arcSampleScratch,
         );
-        const err = Math.hypot(
-          probed.x - tr.lastBaseX,
-          probed.y - tr.lastBaseY,
-          probed.z - tr.lastBaseZ,
-        );
+        const err = Math.hypot(probed.x - tr.lastBaseX, probed.z - tr.lastBaseZ);
         // Buffer compaction / teleport: re-anchor arc length to the last stable base.
         if (err > Math.max(8, cruiseWu * 0.75)) {
           tr.pathS = nearestArcLengthOnPath(buf, path, tr.lastBaseX, tr.lastBaseY, tr.lastBaseZ);
@@ -1779,13 +1799,16 @@ export function stepContinuousTrack(
 
     // Delay headroom is established by seeding / starting behind the tip — never by yanking
     // pathS backward (that rubber-banded) or by crawling slower than cruise (Andrew: no stall).
+    // CRITICAL: pathS must keep accumulating past totalS while dead-reckoning. Clamping it to
+    // the tip every frame restarted DR from the tip with lead≈dt, froze after one frame, then
+    // surged on the next sample (VOZ876 ~1 Hz surge-stall, CV ~74%).
 
     const ds = cruiseWu * safeDt;
     const nextS = tr.pathS + ds;
     if (nextS >= path.totalS - 1e-6) {
       tr.playoutMode = "dead-reckoning";
-      const overshoot = Math.max(0, nextS - path.totalS);
-      tr.pathS = path.totalS;
+      tr.pathS = nextS; // accumulate past the tip
+      const overshoot = Math.max(0, tr.pathS - path.totalS);
       const tip = sampleArcLengthPath(buf, path, path.totalS, _arcSampleScratch);
       const leadS = cruiseWu > 1e-6 ? overshoot / cruiseWu : 0;
       const anchor: BufferedTelemetrySample = {
@@ -1804,7 +1827,13 @@ export function stepContinuousTrack(
         lifecycle: tip.lifecycle,
       };
       base = evalCircularDeadReckon(anchor, tr.turnRateDegPerS, leadS);
-      base = { ...base, gsKt: tr.cruiseGsKt, vx: tip.tx * cruiseWu, vz: tip.tz * cruiseWu };
+      base = {
+        ...base,
+        gsKt: tr.cruiseGsKt,
+        vx: tip.tx * cruiseWu,
+        vz: tip.tz * cruiseWu,
+        vy: vertRateFpmToWorldVy(tip.vertRateFpm, tr.horizMetres || RS_HORIZ_METRES),
+      };
       tr.playoutT = tip.t + leadS;
     } else {
       tr.playoutMode = "interpolating";
@@ -1833,7 +1862,7 @@ export function stepContinuousTrack(
     tr.adaptiveDelayS = Math.max(0, nowT - tr.playoutT);
   }
 
-  // Hard frame-step cap vs cruise·dt — last line of defence against 10–58× median surges.
+  // Hard frame-step cap vs cruise·dt — last line of defence against residual/re-anchor spikes.
   if (tr.hasLastBase && safeDt > 0) {
     const rawDx = base.x - tr.lastBaseX;
     const rawDy = base.y - tr.lastBaseY;
@@ -1872,24 +1901,23 @@ export function stepContinuousTrack(
   // linear poll-interval decay into exponential lag (Codex P2).
   if (tr.hasLastBase) {
     const predBaseX = tr.lastBaseX + tr.vx * safeDt;
-    const predBaseY = tr.lastBaseY + tr.vy * safeDt;
     const predBaseZ = tr.lastBaseZ + tr.vz * safeDt;
+    // Horizontal discontinuity only — vertical is eased, not residual-blended.
     const baseJumpX = predBaseX - base.x;
-    const baseJumpY = predBaseY - base.y;
     const baseJumpZ = predBaseZ - base.z;
-    const baseJump = Math.hypot(baseJumpX, baseJumpY, baseJumpZ);
+    const baseJump = Math.hypot(baseJumpX, baseJumpZ);
     const modeChanged = prevMode !== tr.playoutMode;
     const newDiscontinuity = modeChanged || baseJump > 2.5;
     if (newDiscontinuity) {
-      // Continuity residual: keep the previously rendered pose when base jumps.
+      // Continuity residual on XZ only — altitude is eased separately so residual blends
+      // cannot bob the airframe (ANZ104 ~1.7 wu vertical chatter).
       const jumpX = predBaseX + tr.residualX - base.x;
-      const jumpY = predBaseY + tr.residualY - base.y;
       const jumpZ = predBaseZ + tr.residualZ - base.z;
-      const jump = Math.hypot(jumpX, jumpY, jumpZ);
+      const jump = Math.hypot(jumpX, jumpZ);
       if (jump < 280) {
         const scale = jump > 160 ? 160 / jump : 1;
         tr.residualX = jumpX * scale;
-        tr.residualY = jumpY * scale;
+        tr.residualY = 0;
         tr.residualZ = jumpZ * scale;
         const blendS = correctionBlendDurationS(tr.ewmaIntervalS);
         tr.correctionBlendDurationS = blendS;
@@ -1905,7 +1933,7 @@ export function stepContinuousTrack(
   // Linear residual decay over the poll-interval blend window (allocation-free scratch).
   {
     _residualScratch.x = tr.residualX;
-    _residualScratch.y = tr.residualY;
+    _residualScratch.y = 0;
     _residualScratch.z = tr.residualZ;
     tr.correctionBlendRemainingS = decayCorrectionResidual(
       _residualScratch,
@@ -1913,17 +1941,59 @@ export function stepContinuousTrack(
       safeDt,
     );
     tr.residualX = _residualScratch.x;
-    tr.residualY = _residualScratch.y;
+    tr.residualY = 0;
     tr.residualZ = _residualScratch.z;
   }
 
-  tr.x = base.x + tr.residualX;
-  // Floor only for airborne clearance; ground seating is applied in scenery against DEM.
-  tr.y = Math.max(0, base.y + tr.residualY);
-  tr.z = base.z + tr.residualZ;
-  tr.vx = base.vx;
-  tr.vy = base.vy;
-  tr.vz = base.vz;
+  const prevRenderedX = tr.x;
+  const prevRenderedY = tr.y;
+  const prevRenderedZ = tr.z;
+  let nextX = base.x + tr.residualX;
+  let nextZ = base.z + tr.residualZ;
+  // Altitude: ease toward the buffer median (not the path knot under the playhead).
+  // Rebuilds / noisy ADS-B Y must not bob the airframe — integrate vert-rate softly too.
+  const medianAlt = robustMedianAltY(buf);
+  const climbY =
+    prevRenderedY + vertRateFpmToWorldVy(base.vertRateFpm, tr.horizMetres || RS_HORIZ_METRES) * safeDt;
+  const targetY = Math.max(
+    0,
+    Number.isFinite(medianAlt) ? 0.65 * medianAlt + 0.35 * climbY : Math.max(0, base.y),
+  );
+
+  // Enforce near-constant horizontal ground speed across residual blends & re-anchors.
+  // Residual decay and path catch-up may change direction slightly, but |v_horiz| stays
+  // at cruise·dt so VOZ876/RXA123-style surge-stall CV cannot reappear.
+  if (tr.hasLastBase && safeDt > 0 && !freezeNow && cruiseWu > 1e-6) {
+    const want = cruiseWu * safeDt;
+    let dx = nextX - prevRenderedX;
+    let dz = nextZ - prevRenderedZ;
+    let horiz = Math.hypot(dx, dz);
+    if (!(horiz > 1e-9)) {
+      const [ux, uz] = headingToUnitXZ(
+        tr.headingConfident ? tr.frozenHeading : base.heading,
+      );
+      dx = ux;
+      dz = uz;
+      horiz = 1;
+    }
+    const k = want / horiz;
+    nextX = prevRenderedX + dx * k;
+    nextZ = prevRenderedZ + dz * k;
+    tr.vx = (dx / horiz) * cruiseWu;
+    tr.vz = (dz / horiz) * cruiseWu;
+  } else {
+    tr.vx = base.vx;
+    tr.vz = base.vz;
+  }
+
+  tr.x = nextX;
+  tr.z = nextZ;
+  tr.y =
+    safeDt > 0
+      ? Math.max(0, dampEase(prevRenderedY, targetY, safeDt, ALTITUDE_EASE_TAU_S))
+      : targetY;
+  tr.vy =
+    safeDt > 1e-6 ? (tr.y - prevRenderedY) / safeDt : base.vy;
   // Same playout timeline for telemetry labels / HUD as airframe + camera consume.
   tr.gsKt = base.gsKt;
   tr.vertRateFpm = base.vertRateFpm;
