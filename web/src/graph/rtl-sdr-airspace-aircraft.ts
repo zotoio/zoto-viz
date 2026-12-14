@@ -4,8 +4,14 @@ import {
   getLiverySpec,
   LiveryId,
   liveryIdFromSlot,
+  packLiverySlot,
   type LiverySpec,
 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
+import {
+  attachEngineExhaust,
+  disposeExhaustTextures,
+  updateExhaustVisuals,
+} from "./rtl-sdr-airspace-exhaust-fx";
 import { disposeAllLiveryTextures, getLiveryTextures } from "./rtl-sdr-airspace-livery-textures";
 
 export type AircraftPool = {
@@ -232,12 +238,125 @@ function buildAirfoilWingHalf(
   return geo;
 }
 
+/** Aircraft nose / flight direction in local mesh space. */
+export const AIRCRAFT_NOSE = new THREE.Vector3(1, 0, 0);
+
 /**
- * Swept airfoil vertical tail fin with explicit bilateral planar UVs so airline emblems
- * (Qantas Kangaroo, Virgin script, Jetstar star, ANZ Koru, Emirates UAE flag, SIA Kris)
- * render sharp and facing forward on BOTH port (-Z) and starboard (+Z) flanks.
+ * Planar UV for one vertical-fin flank.
+ * Both sides keep u = chordFrac (0 = trailing, 1 = leading). Port text orientation is
+ * corrected with a mirrored texture (`tailSideUsesMirroredTexture`), not flipped UVs —
+ * flipping UVs alone would reverse forward-facing emblems (kangaroo / koru / kris).
  */
-function buildTexturedTailFin(
+export function tailFinUv(side: 1 | -1, chordFrac: number, heightFrac: number): { u: number; v: number } {
+  void side;
+  return { u: chordFrac, v: heightFrac };
+}
+
+/**
+ * Sample one outward fin triangle: world-space face normal, mesh +U (dP/du), and the
+ * outward-viewer camera-right axis. With a non-mirrored albedo, LTR reading from outside
+ * requires `plusU · cameraRight > 0`. Port (−Z) uses a mirrored albedo, so the *glyph*
+ * reading direction is −plusU; callers should apply that when asserting LTR.
+ *
+ * Does **not** silently flip an inward winding normal — `windingOutward` reports whether
+ * the geometric winding already faces the flank (FrontSide cull relies on that).
+ */
+export function sampleTailFinUvOrientation(
+  geo: THREE.BufferGeometry,
+  side: 1 | -1,
+): {
+  outwardNormal: THREE.Vector3;
+  /** True when the triangle winding already faces the flank (no corrective negate). */
+  windingOutward: boolean;
+  plusUWorld: THREE.Vector3;
+  plusUDotNose: number;
+  cameraRight: THREE.Vector3;
+  plusUDotCameraRight: number;
+  /** Glyph reading dir · cameraRight after accounting for mirrored port albedo. */
+  effectiveReadingDotCameraRight: number;
+} {
+  const pos = geo.getAttribute("position") as THREE.BufferAttribute;
+  const uv = geo.getAttribute("uv") as THREE.BufferAttribute;
+  const idx = geo.getIndex();
+  if (!idx || pos.count < 3) {
+    throw new Error("tail fin geometry missing index/position");
+  }
+
+  // Pick a mid-fin triangle on the flank (skip tip-cap verts at the end).
+  const flankTris = (6 * 8) * 2; // vSegs * cSegs * 2 tris from buildTexturedTailFinSide
+  const tri = Math.min(flankTris - 2, Math.floor(flankTris * 0.45));
+  const ia = idx.getX(tri * 3);
+  const ib = idx.getX(tri * 3 + 1);
+  const ic = idx.getX(tri * 3 + 2);
+  const a = new THREE.Vector3().fromBufferAttribute(pos, ia);
+  const b = new THREE.Vector3().fromBufferAttribute(pos, ib);
+  const c = new THREE.Vector3().fromBufferAttribute(pos, ic);
+  const ua = uv.getX(ia);
+  const ub = uv.getX(ib);
+  const uc = uv.getX(ic);
+  const va = uv.getY(ia);
+  const vb = uv.getY(ib);
+  const vc = uv.getY(ic);
+
+  // Geometric face normal from winding.
+  const ab = new THREE.Vector3().subVectors(b, a);
+  const ac = new THREE.Vector3().subVectors(c, a);
+  const windingNormal = new THREE.Vector3().crossVectors(ab, ac).normalize();
+  const windingOutward = windingNormal.z * side > 0;
+  const outwardNormal = windingOutward ? windingNormal : windingNormal.clone().negate();
+
+  // Solve dP/du from the triangle (P = P0 + u*Pu + v*Pv).
+  // [ub-ua, vb-va; uc-ua, vc-va] * [Pu; Pv] = [B-A; C-A]
+  const du1 = ub - ua;
+  const dv1 = vb - va;
+  const du2 = uc - ua;
+  const dv2 = vc - va;
+  const det = du1 * dv2 - du2 * dv1;
+  const plusUWorld = new THREE.Vector3();
+  if (Math.abs(det) < 1e-10) {
+    // Degenerate UV triangle — fall back to chord axis toward leading edge (+X).
+    plusUWorld.set(1, 0, 0);
+  } else {
+    // Pu = ((B-A)*dv2 - (C-A)*dv1) / det
+    plusUWorld
+      .copy(ab)
+      .multiplyScalar(dv2)
+      .addScaledVector(ac, -dv1)
+      .multiplyScalar(1 / det)
+      .normalize();
+  }
+
+  // Match THREE.Camera lookAt from outside the flank (same framing as the proof renders):
+  // camera sits along ±Z outside the face, up = +Y, looks at the origin.
+  const cam = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+  cam.up.set(0, 1, 0);
+  cam.position.set(0, 0, side === 1 ? 5 : -5);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+  const cameraRight = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion).normalize();
+
+  const plusUDotNose = plusUWorld.dot(AIRCRAFT_NOSE);
+  const plusUDotCameraRight = plusUWorld.dot(cameraRight);
+  // Port albedo is horizontally mirrored, so glyph +U is opposite mesh +U.
+  const mirror = side === -1;
+  const effectiveReadingDotCameraRight = mirror ? -plusUDotCameraRight : plusUDotCameraRight;
+
+  return {
+    outwardNormal,
+    windingOutward,
+    plusUWorld,
+    plusUDotNose,
+    cameraRight,
+    plusUDotCameraRight,
+    effectiveReadingDotCameraRight,
+  };
+}
+
+/**
+ * Swept airfoil vertical tail fin for a single flank (port = −1 or starboard = +1).
+ * Pair with the matching per-side livery texture; do not share one DoubleSide material.
+ */
+export function buildTexturedTailFinSide(
   rootFrontX: number,
   rootBackX: number,
   tipFrontX: number,
@@ -245,6 +364,7 @@ function buildTexturedTailFin(
   height: number,
   rootThick: number,
   tipThick: number,
+  side: 1 | -1,
 ): THREE.BufferGeometry {
   const positions: number[] = [];
   const uvs: number[] = [];
@@ -253,48 +373,48 @@ function buildTexturedTailFin(
   const vSegs = 6;
   const cSegs = 8;
 
-  const pushSide = (side: 1 | -1) => {
-    const baseVert = positions.length / 3;
-    for (let iv = 0; iv <= vSegs; iv++) {
-      const vf = iv / vSegs; // 0 = root, 1 = tip
-      const y = vf * height;
-      const fx = rootFrontX + (tipFrontX - rootFrontX) * vf;
-      const bx = rootBackX + (tipBackX - rootBackX) * vf;
-      const thick = rootThick + (tipThick - rootThick) * vf;
-      for (let ic = 0; ic <= cSegs; ic++) {
-        const cf = ic / cSegs; // 0 = trailing edge (bx), 1 = leading edge (fx)
-        const x = bx + (fx - bx) * cf;
-        // Symmetric NACA foil profile thickness
-        const leDist = 1 - cf;
-        const zMag = thick * 0.5 * Math.sin(Math.pow(Math.max(0, leDist), 0.7) * Math.PI);
-        const z = side * Math.max(0.004, zMag);
-        positions.push(x, y, z);
-        // u = 0 at trailing edge, u = 1 at leading edge on BOTH sides so emblems face forward cleanly
-        uvs.push(cf, vf);
-      }
+  const baseVert = 0;
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const vf = iv / vSegs; // 0 = root, 1 = tip
+    const y = vf * height;
+    const fx = rootFrontX + (tipFrontX - rootFrontX) * vf;
+    const bx = rootBackX + (tipBackX - rootBackX) * vf;
+    const thick = rootThick + (tipThick - rootThick) * vf;
+    for (let ic = 0; ic <= cSegs; ic++) {
+      const cf = ic / cSegs; // 0 = trailing edge (bx), 1 = leading edge (fx)
+      const x = bx + (fx - bx) * cf;
+      const leDist = 1 - cf;
+      const zMag = thick * 0.5 * Math.sin(Math.pow(Math.max(0, leDist), 0.7) * Math.PI);
+      const z = side * Math.max(0.004, zMag);
+      positions.push(x, y, z);
+      const { u, v } = tailFinUv(side, cf, vf);
+      uvs.push(u, v);
     }
-    const stride = cSegs + 1;
-    for (let iv = 0; iv < vSegs; iv++) {
-      for (let ic = 0; ic < cSegs; ic++) {
-        const a = baseVert + iv * stride + ic;
-        const b = baseVert + (iv + 1) * stride + ic;
-        const c = baseVert + (iv + 1) * stride + (ic + 1);
-        const d = baseVert + iv * stride + (ic + 1);
-        if (side === 1) indices.push(a, d, b, b, d, c);
-        else indices.push(a, b, d, b, c, d);
-      }
+  }
+  const stride = cSegs + 1;
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let ic = 0; ic < cSegs; ic++) {
+      const a = baseVert + iv * stride + ic;
+      const b = baseVert + (iv + 1) * stride + ic;
+      const c = baseVert + (iv + 1) * stride + (ic + 1);
+      const d = baseVert + iv * stride + (ic + 1);
+      if (side === 1) indices.push(a, d, b, b, d, c);
+      else indices.push(a, b, d, b, c, d);
     }
-  };
+  }
 
-  pushSide(1);
-  pushSide(-1);
-
-  // Subtle top cap strip
+  // Tip cap strip for this half-thickness so the fin tip is sealed without a shared DoubleSide mesh
   const topBase = positions.length / 3;
   const tHalf = tipThick * 0.25;
-  positions.push(tipBackX, height, -tHalf, tipFrontX, height, -tHalf, tipFrontX, height, tHalf, tipBackX, height, tHalf);
-  uvs.push(0, 1, 1, 1, 1, 1, 0, 1);
-  indices.push(topBase, topBase + 2, topBase + 1, topBase, topBase + 3, topBase + 2);
+  if (side === 1) {
+    positions.push(tipBackX, height, 0, tipFrontX, height, 0, tipFrontX, height, tHalf, tipBackX, height, tHalf);
+    uvs.push(0, 1, 1, 1, 1, 1, 0, 1);
+    indices.push(topBase, topBase + 2, topBase + 1, topBase, topBase + 3, topBase + 2);
+  } else {
+    positions.push(tipBackX, height, -tHalf, tipFrontX, height, -tHalf, tipFrontX, height, 0, tipBackX, height, 0);
+    uvs.push(0, 1, 1, 1, 1, 1, 0, 1);
+    indices.push(topBase, topBase + 2, topBase + 1, topBase, topBase + 3, topBase + 2);
+  }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
@@ -388,13 +508,16 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     fuselageMat.color.set(spec.fuselage);
   }
 
-  const tailMat = stdMat(tex.tailMap ? "#ffffff" : spec.tail, {
-    map: tex.tailMap,
-    metalness: 0.16,
-    roughness: 0.24,
-    emissive: new THREE.Color(spec.tail),
-    emissiveIntensity: 0.1,
-  });
+  const makeTailMat = (map: THREE.CanvasTexture | null) =>
+    stdMat(map ? "#ffffff" : spec.tail, {
+      map,
+      metalness: 0.16,
+      roughness: 0.24,
+      emissive: new THREE.Color(spec.tail),
+      emissiveIntensity: 0.1,
+    });
+  const tailMatPort = makeTailMat(tex.tailMapPort);
+  const tailMatStarboard = makeTailMat(tex.tailMapStarboard);
 
   const wingMat = stdMat(tex.wingMap ? "#ffffff" : "#d4dce4", {
     map: tex.wingMap,
@@ -482,9 +605,23 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     g.add(stabGroup);
   }
 
-  // 6. Swept airfoil vertical tail fin with high-DPI bilateral airline emblem PBR texture
-  const fin = addPart(g, buildTexturedTailFin(-1.12, -2.28, -1.92, -2.48, 1.24, 0.125, 0.045), tailMat);
-  fin.position.set(0, 0.24, 0);
+  // 6. Swept airfoil vertical tail — separate port/starboard meshes + textures (no mirrored text)
+  const finPort = addPart(
+    g,
+    buildTexturedTailFinSide(-1.12, -2.28, -1.92, -2.48, 1.24, 0.125, 0.045, -1),
+    tailMatPort,
+  );
+  finPort.position.set(0, 0.24, 0);
+  finPort.userData.tailSide = -1 as const;
+  finPort.userData.role = "tail-fin";
+  const finStbd = addPart(
+    g,
+    buildTexturedTailFinSide(-1.12, -2.28, -1.92, -2.48, 1.24, 0.125, 0.045, 1),
+    tailMatStarboard,
+  );
+  finStbd.position.set(0, 0.24, 0);
+  finStbd.userData.tailSide = 1 as const;
+  finStbd.userData.role = "tail-fin";
 
   // 7. Twin underwing high-bypass turbofans with sculpted cowling, chrome lip, spinning fan blades & core cone
   const cowlingGeo = buildTurbofanCowling();
@@ -519,6 +656,9 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     const corePlug = addPart(g, new THREE.ConeGeometry(0.082, 0.28, 14), darkMetalMat);
     corePlug.rotation.z = Math.PI / 2;
     corePlug.position.set(ex - 0.68, ey, ez);
+
+    // Soft radial jet-wash + subtle heat shimmer (mesh-local; stays ≪ nacelle under true scale)
+    attachEngineExhaust(g, ex - 0.72, ey, ez, "jet");
   }
 
   // 8. Realistic aviation navigation, strobe, beacon & landing lights
@@ -607,13 +747,16 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
   });
   if (!tex.fuselageMap) fuselageMat.color.set(spec.fuselage);
 
-  const tailMat = stdMat(tex.tailMap ? "#ffffff" : spec.tail, {
-    map: tex.tailMap,
-    metalness: 0.16,
-    roughness: 0.24,
-    emissive: new THREE.Color(spec.tail),
-    emissiveIntensity: 0.1,
-  });
+  const makeTailMat = (map: THREE.CanvasTexture | null) =>
+    stdMat(map ? "#ffffff" : spec.tail, {
+      map,
+      metalness: 0.16,
+      roughness: 0.24,
+      emissive: new THREE.Color(spec.tail),
+      emissiveIntensity: 0.1,
+    });
+  const tailMatPort = makeTailMat(tex.tailMapPort);
+  const tailMatStarboard = makeTailMat(tex.tailMapStarboard);
 
   const wingMat = stdMat(tex.wingMap ? "#ffffff" : "#d4dce4", {
     map: tex.wingMap,
@@ -654,9 +797,23 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
     g.add(wingGroup);
   }
 
-  // 3. Tall swept vertical tail fin with high-DPI Rex / regional PBR emblem texture + low-mid horizontal tailplane
-  const fin = addPart(g, buildTexturedTailFin(-0.98, -1.86, -1.56, -2.02, 1.04, 0.1, 0.038), tailMat);
-  fin.position.set(0, 0.18, 0);
+  // 3. Tall swept vertical tail — separate port/starboard meshes + textures (no mirrored text)
+  const finPort = addPart(
+    g,
+    buildTexturedTailFinSide(-0.98, -1.86, -1.56, -2.02, 1.04, 0.1, 0.038, -1),
+    tailMatPort,
+  );
+  finPort.position.set(0, 0.18, 0);
+  finPort.userData.tailSide = -1 as const;
+  finPort.userData.role = "tail-fin";
+  const finStbd = addPart(
+    g,
+    buildTexturedTailFinSide(-0.98, -1.86, -1.56, -2.02, 1.04, 0.1, 0.038, 1),
+    tailMatStarboard,
+  );
+  finStbd.position.set(0, 0.18, 0);
+  finStbd.userData.tailSide = 1 as const;
+  finStbd.userData.role = "tail-fin";
 
   for (const side of [-1, 1] as const) {
     const stabGroup = new THREE.Group();
@@ -691,6 +848,9 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
     const propDisc = addPart(g, new THREE.CircleGeometry(0.42, 24), propMat, AIRCRAFT_GLOW_RENDER_ORDER);
     propDisc.rotation.y = Math.PI / 2;
     propDisc.position.set(0.62, ey, ez);
+
+    // Turboprop: subtle heat haze only at the nacelle aft (no jet plume / contrail wash)
+    attachEngineExhaust(g, -0.34, ey, ez, "turboprop");
   }
 
   // 5. Navigation & anti-collision lights
@@ -737,6 +897,24 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
   return g;
 }
 
+/** Live mesh fin parts tagged by {@link buildJetMesh} / {@link buildRegionalMesh}. */
+export type AircraftTailFin = {
+  mesh: THREE.Mesh;
+  side: 1 | -1;
+};
+
+/** Collect vertical-fin meshes from a pooled/synced aircraft (via `userData.tailSide`). */
+export function listAircraftTailFins(root: THREE.Object3D): AircraftTailFin[] {
+  const out: AircraftTailFin[] = [];
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const side = mesh.userData.tailSide;
+    if (side === 1 || side === -1) out.push({ mesh, side });
+  });
+  return out;
+}
+
 const prototypeCache = new Map<string, THREE.Group>();
 
 function prototypeFor(liverySlot: number, airframe: number): THREE.Group {
@@ -759,8 +937,8 @@ export function createAircraftPool(count: number): AircraftPool {
   const regionals: THREE.Group[] = [];
   const defaultJetKey = `${LiveryId.Qantas}-0`;
   const defaultRegKey = `${LiveryId.Rex}-1`;
-  const defaultJet = prototypeFor(LiveryId.Qantas / 10, 0);
-  const defaultReg = prototypeFor(LiveryId.Rex / 10, 1);
+  const defaultJet = prototypeFor(packLiverySlot(LiveryId.Qantas), 0);
+  const defaultReg = prototypeFor(packLiverySlot(LiveryId.Rex), 1);
 
   for (let i = 0; i < count; i++) {
     const j = defaultJet.clone(true);
@@ -793,27 +971,38 @@ export function createAircraftPool(count: number): AircraftPool {
       prototypeCache.forEach((p) => p.traverse((o) => disposeObj(o)));
       prototypeCache.clear();
       disposeAllLiveryTextures();
+      disposeExhaustTextures();
     },
   };
 }
 
 function disposeObj(o: THREE.Object3D): void {
   const m = o as THREE.Mesh;
-  if (m.geometry) m.geometry.dispose();
-  if (m.material) {
-    if (Array.isArray(m.material)) m.material.forEach((x) => x.dispose());
-    else m.material.dispose();
+  const spr = o as THREE.Sprite;
+  if (m.isMesh) {
+    if (m.geometry) m.geometry.dispose();
+    if (m.material) {
+      if (Array.isArray(m.material)) m.material.forEach((x) => x.dispose());
+      else m.material.dispose();
+    }
+    return;
+  }
+  if (spr.isSprite && spr.material) {
+    spr.material.dispose();
   }
 }
 
 function disposeMaterialsOnly(root: THREE.Object3D): void {
   root.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    if (Array.isArray(mesh.material)) {
-      mesh.material.forEach((x) => x.dispose());
-    } else {
-      mesh.material.dispose();
+    const spr = o as THREE.Sprite;
+    if (mesh.isMesh && mesh.material) {
+      if (Array.isArray(mesh.material)) mesh.material.forEach((x) => x.dispose());
+      else mesh.material.dispose();
+      return;
+    }
+    if (spr.isSprite && spr.material) {
+      spr.material.dispose();
     }
   });
 }
@@ -821,11 +1010,17 @@ function disposeMaterialsOnly(root: THREE.Object3D): void {
 function cloneMaterialRecursive(root: THREE.Object3D): void {
   root.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    if (Array.isArray(mesh.material)) {
-      mesh.material = mesh.material.map((m) => m.clone());
-    } else {
-      mesh.material = mesh.material.clone();
+    const spr = o as THREE.Sprite;
+    if (mesh.isMesh && mesh.material) {
+      if (Array.isArray(mesh.material)) {
+        mesh.material = mesh.material.map((m) => m.clone());
+      } else {
+        mesh.material = mesh.material.clone();
+      }
+      return;
+    }
+    if (spr.isSprite && spr.material) {
+      spr.material = spr.material.clone();
     }
   });
 }
@@ -923,4 +1118,6 @@ export function updateAircraftLighting(
       mat.emissiveIntensity = baseEmissive * (1 + nightFactor * 1.15);
     }
   });
+
+  updateExhaustVisuals(aircraft, opacity, packClock, phaseOffset, reducedMotion);
 }

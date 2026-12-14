@@ -586,6 +586,11 @@ def build_payload(
     receiver_lon: float = DEFAULT_RECEIVER_LON,
     source: str | None = None,
     location_name: str | None = None,
+    location_airport: str | None = None,
+    location_iata: str | None = None,
+    location_city: str | None = None,
+    location_country: str | None = None,
+    location_title: str | None = None,
     range_nm: float | None = None,
 ) -> dict[str, Any]:
     enriched = rtlsdr_routes.enrich_aircraft_routes(aircraft or [], simulated=simulated)
@@ -601,6 +606,16 @@ def build_payload(
             weather = wmod.fetch_weather(receiver_lat, receiver_lon)
         except Exception:
             weather = wmod.fallback_weather(receiver_lat, receiver_lon)
+    place = rtlsdr_location.enrich_location_place_meta_for_feed(
+        receiver_lat,
+        receiver_lon,
+        name=location_name,
+        airport=location_airport,
+        iata=location_iata,
+        city=location_city,
+        country=location_country,
+        title=location_title,
+    )
     payload: dict[str, Any] = {
         "mode": "adsb" if mode == "adsb" else "spectrum",
         "feed": mode,
@@ -608,7 +623,12 @@ def build_payload(
         "simulated": simulated,
         "band": band,
         "source": source or ("local" if (live and not simulated) else "sim"),
-        "locationName": location_name or rtlsdr_location.DEFAULT_NAME,
+        "locationName": place["name"],
+        "locationAirport": place["airport"],
+        "locationIata": place["iata"],
+        "locationCity": place["city"],
+        "locationCountry": place["country"],
+        "locationTitle": place["title"],
         "rangeNm": range_nm if range_nm is not None else rtlsdr_location.DEFAULT_RANGE_NM,
         "receiver": {"lat": receiver_lat, "lon": receiver_lon},
         "weather": wmod.serialise_weather(weather),
@@ -780,7 +800,28 @@ class RtlSdrService:
         loc_lat = float(loc.get("lat", DEFAULT_RECEIVER_LAT))
         loc_lon = float(loc.get("lon", DEFAULT_RECEIVER_LON))
         loc_name = str(loc.get("name") or rtlsdr_location.DEFAULT_NAME)
+        loc_airport = str(loc.get("airport") or rtlsdr_location.DEFAULT_AIRPORT)
+        loc_iata = str(loc.get("iata") or rtlsdr_location.DEFAULT_IATA)
+        loc_city = str(loc.get("city") or rtlsdr_location.DEFAULT_CITY)
+        loc_country = str(loc.get("country") or rtlsdr_location.DEFAULT_COUNTRY)
+        loc_title = str(loc.get("title") or rtlsdr_location.DEFAULT_TITLE)
         range_nm = float(loc.get("rangeNm", rtlsdr_location.DEFAULT_RANGE_NM))
+        loc_kwargs = {
+            "location_name": loc_name,
+            "location_airport": loc_airport,
+            "location_iata": loc_iata,
+            "location_city": loc_city,
+            "location_country": loc_country,
+            "location_title": loc_title,
+        }
+        default_loc_kwargs = {
+            "location_name": rtlsdr_location.DEFAULT_NAME,
+            "location_airport": rtlsdr_location.DEFAULT_AIRPORT,
+            "location_iata": rtlsdr_location.DEFAULT_IATA,
+            "location_city": rtlsdr_location.DEFAULT_CITY,
+            "location_country": rtlsdr_location.DEFAULT_COUNTRY,
+            "location_title": rtlsdr_location.DEFAULT_TITLE,
+        }
 
         self._sim.step()
 
@@ -801,8 +842,8 @@ class RtlSdrService:
                     receiver_lat=loc_lat,
                     receiver_lon=loc_lon,
                     source="virtual",
-                    location_name=loc_name,
                     range_nm=range_nm,
+                    **loc_kwargs,
                 )
             self._accepted_pos.clear()
             return build_payload(
@@ -814,8 +855,8 @@ class RtlSdrService:
                 receiver_lat=loc_lat,
                 receiver_lon=loc_lon,
                 source="virtual",
-                location_name=loc_name,
                 range_nm=range_nm,
+                **loc_kwargs,
             )
 
         if want != self._mode:
@@ -843,8 +884,8 @@ class RtlSdrService:
                 receiver_lat=DEFAULT_RECEIVER_LAT,
                 receiver_lon=DEFAULT_RECEIVER_LON,
                 source="local",
-                location_name=rtlsdr_location.DEFAULT_NAME,
                 range_nm=range_nm,
+                **default_loc_kwargs,
             )
         ac, stats = self._read_adsb()
         if not ac:
@@ -858,8 +899,8 @@ class RtlSdrService:
                 receiver_lat=DEFAULT_RECEIVER_LAT,
                 receiver_lon=DEFAULT_RECEIVER_LON,
                 source="local",
-                location_name=rtlsdr_location.DEFAULT_NAME,
                 range_nm=range_nm,
+                **default_loc_kwargs,
             )
         ac = filter_stale_aircraft_positions(ac, self._accepted_pos)
         self._last_stats = stats
@@ -872,6 +913,6 @@ class RtlSdrService:
             receiver_lat=DEFAULT_RECEIVER_LAT,
             receiver_lon=DEFAULT_RECEIVER_LON,
             source="local",
-            location_name=rtlsdr_location.DEFAULT_NAME,
+            **default_loc_kwargs,
             range_nm=range_nm,
         )

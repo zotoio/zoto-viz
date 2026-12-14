@@ -1,14 +1,28 @@
 /** Shared lat/lon ↔ local metres & Earth curvature mapping for rtl-sdr-airspace (pack + host scenery). */
 
 export const RS_HORIZ_METRES = 50_000;
-/** Vertical scene metres (alt mapping) → slot float. */
-export const RS_VERT_SCENE_METRES = 2_500;
 export const RS_WORLD_SPAN = 800;
-/** Minimum world Y clearance above terrain relief for aircraft. */
+/** Minimum world Y clearance above terrain relief for aircraft (legacy overview padding). */
 export const RS_ALT_BASE_Y = 22;
 
 /** Mean Earth radius (IUGG / WGS84 spherical mean), metres. */
 export const RS_EARTH_MEAN_RADIUS_M = 6_371_000;
+
+/**
+ * Shared modest vertical scale for DEM relief and aircraft altitude.
+ * 1.0 = true geometric metres; 0.85 keeps Blue Mountains readable without
+ * inventing a separate aircraft exaggeration. Terrain and airframes must share this.
+ */
+export const RS_VERTICAL_SCALE = 0.85;
+
+/** Feet → metres (ICAO / SI). */
+export const RS_FT_TO_METRES = 0.3048;
+
+/**
+ * Pack-slot normaliser for legacy `base+1` altitude floats.
+ * Chosen so FL450 × {@link RS_VERTICAL_SCALE} still maps into a comfortable 0..~1.6 band.
+ */
+export const RS_VERT_SCENE_METRES = 14_000;
 
 /**
  * Curvature exaggeration relative to true Earth. Cap at 1.0 — anything above invents a
@@ -17,11 +31,14 @@ export const RS_EARTH_MEAN_RADIUS_M = 6_371_000;
  */
 export const RS_EARTH_CURVATURE_EXAGGERATION = 1.0;
 
-/** Metres per world unit (50,000 m / 800 u = 62.5 m/u). */
+/** Metres per world unit (50,000 m / 800 u = 62.5 m/u) at the default radar span. */
 export const RS_METRES_PER_WORLD_UNIT = RS_HORIZ_METRES / RS_WORLD_SPAN;
 
-/** World units per metre (800 u / 50,000 m = 0.016 u/m). */
+/** World units per metre (800 u / 50,000 m = 0.016 u/m) at the default radar span. */
 export const RS_WORLD_UNITS_PER_METRE = RS_WORLD_SPAN / RS_HORIZ_METRES;
+
+/** Gear / taxi clearance above the DEM surface (~1.8 m) in world units at default span. */
+export const RS_GEAR_CLEARANCE_METRES = 1.8;
 
 /**
  * Effective planetary curvature radius in world units from real Earth radius and the shared
@@ -116,26 +133,57 @@ export function selectEarthLodZoom(lat: number, ring: EarthLodRingSpec | EarthLo
   return pickEarthZoom(lat, spec.spanM, spec.maxTiles, spec.minZoom);
 }
 
-/**
- * Map real altitude in feet to vertical scene metres (`0..RS_VERT_SCENE_METRES`).
- * Calibrated for unmistakable vertical height separation across flight levels:
- * - 0 ft       → ~15 m   (~4.8 world u)
- * - 3,200 ft   → ~93 m   (~30 world u, low coastal approach)
- * - 11,500 ft  → ~297 m  (~95 world u, regional climb)
- * - 24,000 ft  → ~603 m  (~193 world u, mid cruise FL240)
- * - 36,000 ft  → ~897 m  (~287 world u, high cruise FL360)
- * - 41,000 ft  → ~972 m  (~311 world u, stays cleanly inside overview frustum)
- */
-export function altFtToSceneMetres(altFt: number): number {
-  const clamped = Math.max(0, Number.isFinite(altFt) ? altFt : 0);
-  const lin = Math.min(clamped, 38_000) * 0.0245;
-  const high = clamped > 38_000 ? 135 * (1 - Math.exp(-(clamped - 38_000) / 14_000)) : 0;
-  return 15 + lin + high;
+/** True geometric altitude in metres (MSL / geometric), ignoring world projection. */
+export function altFtToMetres(altFt: number): number {
+  const ft = Math.max(0, Number.isFinite(altFt) ? altFt : 0);
+  return ft * RS_FT_TO_METRES;
 }
 
-/** Convert altitude in feet directly to world Y height above local curved terrain surface. */
-export function altFtToWorldHeight(altFt: number): number {
-  return (altFtToSceneMetres(altFt) / RS_VERT_SCENE_METRES) * RS_WORLD_SPAN;
+/**
+ * Metres → world Y using the same metres-per-world-unit scale as horizontal range,
+ * multiplied by the shared {@link RS_VERTICAL_SCALE} (also used by DEM relief).
+ */
+export function metresToWorldY(metres: number, horizMetres: number = RS_HORIZ_METRES): number {
+  const m = Number.isFinite(metres) ? metres : 0;
+  const span = Math.max(10_000, Number.isFinite(horizMetres) ? horizMetres : RS_HORIZ_METRES);
+  return m * (RS_WORLD_SPAN / span) * RS_VERTICAL_SCALE;
+}
+
+/**
+ * Map barometric/geometric altitude (feet) to world Y height above the local
+ * curved terrain surface — same vertical scale as DEM elevation.
+ *
+ * At the default 50 km radar span (`RS_METRES_PER_WORLD_UNIT = 62.5`):
+ * - 0 ft       → 0 wu
+ * - 3,200 ft   → ~13.3 wu  (≈975 m × 0.85 / 62.5)
+ * - 36,000 ft  → ~149 wu   (≈10 973 m × 0.85 / 62.5)
+ * - 41,000 ft  → ~170 wu
+ */
+export function altFtToWorldHeight(altFt: number, horizMetres: number = RS_HORIZ_METRES): number {
+  return metresToWorldY(altFtToMetres(altFt), horizMetres);
+}
+
+/**
+ * Packer helper: geometric altitude metres × {@link RS_VERTICAL_SCALE}.
+ * Prefer {@link altFtToWorldHeight} for rendering.
+ */
+export function altFtToSceneMetres(altFt: number): number {
+  return altFtToMetres(altFt) * RS_VERTICAL_SCALE;
+}
+
+/**
+ * Physical metres → world units along the horizontal (and unscaled vertical) axes.
+ * Does **not** apply {@link RS_VERTICAL_SCALE} — use {@link metresToWorldY} for altitude/relief.
+ */
+export function metresToWorldUnits(metres: number, horizMetres: number = RS_HORIZ_METRES): number {
+  const m = Number.isFinite(metres) ? metres : 0;
+  const span = Math.max(10_000, Number.isFinite(horizMetres) ? horizMetres : RS_HORIZ_METRES);
+  return m * (RS_WORLD_SPAN / span);
+}
+
+/** World-space gear / taxi clearance above DEM (~1.8 m physical, unscaled). */
+export function gearClearanceWu(horizMetres: number = RS_HORIZ_METRES): number {
+  return metresToWorldUnits(RS_GEAR_CLEARANCE_METRES, horizMetres);
 }
 
 /**

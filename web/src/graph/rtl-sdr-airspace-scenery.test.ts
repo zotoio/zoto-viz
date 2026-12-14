@@ -3,14 +3,14 @@ import { describe, expect, it, vi } from "vitest";
 import type { EarthGroundTextures } from "../../../plugins/sdk/rtl-sdr-airspace-earth";
 import { aircraftBasisFromHeading } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
 import { RS_WORLD_SPAN } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
-import { trackKeyFromHash01 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
+import { LiveryId, packLiverySlot, trackKeyFromHash01 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
 import { instruments, RS_META_INSTRUMENT, RS_META_SWEEP } from "../../../plugins/sdk/rtl-sdr-spectrum";
 import { SweepHistory } from "./rtl-sdr-spectrum";
 import { mockPartial } from "../../test-support/mock-partial";
 import type { SceneryCameraContext, SceneryCameraPoseResult } from "./host-mesh-lane";
 import { createAircraftPool, syncAircraftVisual, updateAircraftLighting } from "./rtl-sdr-airspace-aircraft";
 import { createEarthGroundScenery, shadeNightLights } from "./rtl-sdr-airspace-earth-ground";
-import { buildRtlSdrAirspaceScenery } from "./rtl-sdr-airspace-scenery";
+import { buildRtlSdrAirspaceScenery, resolveSceneryReceiver } from "./rtl-sdr-airspace-scenery";
 
 const AIR_FLOATS = 16;
 
@@ -40,6 +40,35 @@ function makeFakeEarthTextures(lat: number, lon: number): EarthGroundTextures {
 }
 
 describe("rtl-sdr-airspace scenery", () => {
+  it("keeps a boot /location pin until packed meta catches up from the Sydney idle seed", () => {
+    const pin = { lat: -37.669, lon: 144.841 };
+    const held = resolveSceneryReceiver(-33.874, 151.206, pin);
+    expect(held.lat).toBeCloseTo(-37.669, 4);
+    expect(held.lon).toBeCloseTo(144.841, 4);
+    expect(held.pinned).toEqual(pin);
+    const caught = resolveSceneryReceiver(-37.67, 144.84, pin);
+    expect(caught.pinned).toBeNull();
+    expect(caught.lat).toBeCloseTo(-37.67, 4);
+  });
+
+  it("abandons a stale pin when meta moves to a different non-idle city", () => {
+    // Dubai pin + Singapore meta (Settings switch) must follow Singapore on the first change.
+    const pin = { lat: 25.2532, lon: 55.3657 };
+    const moved = resolveSceneryReceiver(1.3644, 103.9915, pin);
+    expect(moved.pinned).toBeNull();
+    expect(moved.lat).toBeCloseTo(1.3644, 4);
+    expect(moved.lon).toBeCloseTo(103.9915, 4);
+  });
+
+  it("preserves a non-Sydney boot pin when the live feed is still idle Sydney", () => {
+    // setLiveFeed uses the same helper — an early Sydney collector payload must not
+    // yank terrain back to Sydney after GET /location pinned San Francisco.
+    const pin = { lat: 37.7749, lon: -122.4194 };
+    const held = resolveSceneryReceiver(-33.874, 151.206, pin);
+    expect(held.pinned).toEqual(pin);
+    expect(held.lat).toBeCloseTo(37.7749, 4);
+  });
+
   it("retains distinct sweeps, clearing history on band or source changes", () => {
     const history = new SweepHistory();
     let stamp = 0;
@@ -56,13 +85,14 @@ describe("rtl-sdr-airspace scenery", () => {
     expect(history.rows.length).toBe(1);
   });
 
-  it("shows aircraft ground rings and tapered contrail ribbons when air slots carry traffic", () => {
+  it("shows ground rings and soft engine exhaust; contrails only at high cruise", () => {
     const sc = buildRtlSdrAirspaceScenery();
     expect(sc.root.name).toBe("rtl-sdr-airspace-scenery");
     const slots: number[][] = Array.from({ length: 6 }, () => new Array(64).fill(0));
     slots[0]![0] = 0;
     slots[0]![4] = 1;
     slots[0]![10] = 12;
+    // Low altitude (~5000 ft via raw alt slot) — jet wash on the airframe, no condensation trail.
     fillAircraft(slots, 1, 0, {
       0: 0.1,
       1: 0.2,
@@ -80,8 +110,32 @@ describe("rtl-sdr-airspace scenery", () => {
 
     const trails = sc.root.getObjectByName("adsb-trails") as THREE.Mesh;
     expect(trails.isMesh).toBe(true);
-    expect(trails.geometry.drawRange.count).toBeGreaterThan(0);
     expect(trails.geometry.attributes.color!.itemSize).toBe(4);
+    expect(trails.geometry.drawRange.count).toBe(0);
+
+    // Soft radial exhaust sprites ride on the visible jet mesh (2 engines × blobs+heat).
+    let exhaustGroups = 0;
+    let exhaustSprites = 0;
+    sc.root.traverse((o) => {
+      if (o.name === "engine-exhaust") exhaustGroups += 1;
+      if ((o as THREE.Sprite).isSprite && o.parent?.name === "engine-exhaust") exhaustSprites += 1;
+    });
+    expect(exhaustGroups).toBeGreaterThanOrEqual(2);
+    expect(exhaustSprites).toBeGreaterThanOrEqual(8);
+
+    // Climb to cruise (~36,000 ft via altFt slot) — thin white contrail ribbon appears.
+    fillAircraft(slots, 1, 0, {
+      0: 0.1,
+      1: 0.2,
+      2: 0.05,
+      3: 0.9,
+      10: 0.8,
+      11: 0.7,
+      12: 0.6,
+      15: 36000 / 50000,
+    });
+    for (let f = 0; f < 120; f++) sc.update(read, 1 / 60);
+    expect(trails.geometry.drawRange.count).toBeGreaterThan(0);
     sc.dispose();
   });
 
@@ -279,7 +333,7 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
 
   it("disposes outgoing cloned aircraft materials on livery swap without disposing shared prototype geometries", () => {
     const pool = createAircraftPool(2);
-    const slot0 = syncAircraftVisual(pool, 0, 0.1, 0); // Qantas jet
+    const slot0 = syncAircraftVisual(pool, 0, packLiverySlot(LiveryId.Qantas), 0); // Qantas jet
     const matSpies: ReturnType<typeof vi.spyOn>[] = [];
     const geoSpies: ReturnType<typeof vi.spyOn>[] = [];
     slot0.traverse((o) => {
@@ -295,7 +349,7 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     expect(matSpies.length).toBeGreaterThan(0);
 
     // Swap livery on the same pool index (e.g. RSSI rank swap with Jetstar)
-    syncAircraftVisual(pool, 0, 0.3, 0);
+    syncAircraftVisual(pool, 0, packLiverySlot(LiveryId.Jetstar), 0);
 
     for (const spy of matSpies) expect(spy).toHaveBeenCalledTimes(1);
     for (const spy of geoSpies) expect(spy).not.toHaveBeenCalled();
@@ -326,10 +380,12 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
 
     const dropLines = sc.root.getObjectByName("adsb-drop-lines") as THREE.LineSegments;
     const posAttr = dropLines.geometry.getAttribute("position") as THREE.BufferAttribute;
-    // Aircraft 0 (highest RSSI = low 3,200 ft) vs Aircraft 1 (36,000 ft): dramatic vertical separation
+    // Aircraft 0 (highest RSSI = low 3,200 ft) vs Aircraft 1 (36,000 ft): true-scale vertical separation
+    // (~136 wu at RS_VERTICAL_SCALE=0.85 — same metres-per-world-unit as DEM).
     const lowTopY = posAttr.getY(0);
     const highTopY = posAttr.getY(2);
-    expect(highTopY - lowTopY).toBeGreaterThan(200);
+    expect(highTopY - lowTopY).toBeGreaterThan(120);
+    expect(highTopY - lowTopY).toBeLessThan(160);
     // Drop-line bottoms seat on curved ground at each aircraft's own (x, z). Seeded demo
     // playout may place different airspeeds at different lagged offsets, so feet need not share Y.
     expect(posAttr.getY(1)).toBeLessThan(posAttr.getY(0));
@@ -373,6 +429,18 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     cam.lookAt(0, 80, 0);
     cam.updateMatrixWorld(true);
 
+    const setLiveFeed = sc.root.userData.setLiveFeed as (feed: unknown) => void;
+    setLiveFeed({
+      mode: "adsb",
+      live: false,
+      simulated: true,
+      source: "local",
+      locationName: "Sydney, Australia",
+      locationTitle: "Sydney Kingsford Smith (SYD) · Sydney, Australia",
+      receiver: { lat: -33.874, lon: 151.206 },
+      aircraft: [],
+      spectrum: [],
+    });
     const updateOverlay = sc.root.userData.updateOverlay as (c: THREE.Camera, el: HTMLElement) => void;
     updateOverlay(cam, container);
 

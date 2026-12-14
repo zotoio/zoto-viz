@@ -11,15 +11,17 @@ import {
   llToLocal,
   localToLatLon,
   RS_HORIZ_METRES,
+  RS_VERTICAL_SCALE,
   RS_WORLD_SPAN,
   terrariumHeightM,
 } from "../../../plugins/sdk/rtl-sdr-airspace-geo";
 
 /**
- * Soft vertical scale shared with aircraft altitude once PR #387 lands (`RS_VERTICAL_SCALE`).
- * Keep at 0.85 — not a curvature exaggeration.
+ * Soft vertical scale so headlands/Blue Mountains read clearly without clipping low aircraft.
+ * Must stay identical to {@link RS_VERTICAL_SCALE} so aircraft altitude and DEM share one factor.
+ * Not a curvature exaggeration — planetary drop stays at true Earth radius (exaggeration = 1).
  */
-export const TERRAIN_HEIGHT_SCALE = 0.85;
+export const TERRAIN_HEIGHT_SCALE = RS_VERTICAL_SCALE;
 export const MAX_TERRAIN_DISP_M = 1100;
 
 /** Shared uniforms for distance → sky-horizon aerial perspective on terrain materials. */

@@ -1467,14 +1467,19 @@ def _apply_airspace_location(args: dict[str, Any]) -> dict[str, Any]:
             float(cfg["lon"]),
             float(cfg.get("rangeNm", 45.0)),
         )
-    live_patch_body: dict[str, Any] = {}
+    # Keep Settings drawer knobs aligned with the HUD / location file.
+    loc_knobs = rtlsdr_location.plugin_config_from_location(cfg)
+    live_patch_body: dict[str, Any] = {
+        "plugins": {"rtl-sdr-airspace": dict(loc_knobs)},
+        "modeOptions": {"plugin:rtl-sdr-airspace": dict(loc_knobs)},
+    }
     if args.get("activate") is True:
         live_patch_body["mode"] = "plugin:rtl-sdr-airspace"
     if isinstance(range_nm, (int, float)):
         range_km = max(25, min(150, round(float(range_nm) * 1.852)))
-        live_patch_body["plugins"] = {"rtl-sdr-airspace": {"rangeKm": str(range_km)}}
-        live_patch_body["modeOptions"] = {"plugin:rtl-sdr-airspace": {"rangeKm": str(range_km)}}
-    snap = live.queue_patch(live.sanitize_patch(live_patch_body)) if live_patch_body else live.snapshot()
+        live_patch_body["plugins"]["rtl-sdr-airspace"]["rangeKm"] = str(range_km)
+        live_patch_body["modeOptions"]["plugin:rtl-sdr-airspace"]["rangeKm"] = str(range_km)
+    snap = live.queue_patch(live.sanitize_patch(live_patch_body))
     return {
         "ok": True,
         "location": cfg,
@@ -1497,12 +1502,29 @@ def _set_plugin(pid: str, values: dict[str, Any]) -> dict[str, Any]:
         if key not in allowed:
             raise ValueError(f"unknown knob {key!r} on {pid}")
         cleaned[key] = _coerce_knob_value(v)
+    loc_saved: dict[str, Any] | None = None
+    if pid == "rtl-sdr-airspace" and "location" in cleaned:
+        from . import rtlsdr_location
+
+        # Merge onto knob defaults + saved values so custom lat/lon/name travel with `location`.
+        defaults = {
+            str(k["key"]): _coerce_knob_value(k["default"])
+            for k in rows[0]["knobs"]
+            if k.get("key") and "default" in k
+        }
+        merged_loc = {**defaults, **(rows[0].get("values") or {}), **cleaned}
+        loc_saved = rtlsdr_location.apply_plugin_location_config(merged_loc)
+        if loc_saved is not None:
+            cleaned.update(rtlsdr_location.plugin_config_from_location(loc_saved))
     patch = live.sanitize_patch({
         "plugins": {pid: cleaned},
         "modeOptions": {f"plugin:{pid}": cleaned},
     })
     snap = live.queue_patch(patch)
-    return {"ok": True, "id": pid, "values": cleaned, "live": snap}
+    out: dict[str, Any] = {"ok": True, "id": pid, "values": cleaned, "live": snap}
+    if loc_saved is not None:
+        out["location"] = loc_saved
+    return out
 
 
 def _require_state(app: web.Application | None) -> Any:
