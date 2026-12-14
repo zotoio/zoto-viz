@@ -6,6 +6,11 @@ import {
 } from "../../../plugins/sdk/rtl-sdr-airspace-location";
 import { apiFetch } from "../core/http";
 import { writePluginConfig } from "../plugins/plugin";
+import {
+  formatFollowTitleParts,
+  hasFollowTitleIdentity,
+  type FollowTitleFields,
+} from "./rtl-sdr-airspace-follow-title";
 import { setAirspaceLocationIntent } from "./rtl-sdr-airspace-location-intent";
 import { createAirspaceRadio } from "./rtl-sdr-airspace-radio";
 
@@ -23,8 +28,12 @@ export type GroundPlace = {
 export type AircraftLabelInput = {
   hash: number;
   callsign: string;
+  /** Distinct flight number when known and different from callsign. */
+  flightNumber?: string;
   airlineName: string;
   aircraftType: string;
+  /** Tail registration when known (e.g. VH-VZX). */
+  registration?: string;
   hudAccent: string;
   x: number;
   y: number;
@@ -75,6 +84,13 @@ export type AirspaceHudStatus = {
   bufferSpanMs?: number;
   interpolatingCount?: number;
 };
+
+/** Extra gap below the measured header so the title clearly breathes (ultrawide-safe). */
+export const LOCATION_TITLE_BELOW_BAR_PX = 24;
+/** Mosaic panes already start under the header — same visual breathing room. */
+export const LOCATION_TITLE_MOSAIC_TOP_PX = 24;
+/** Calm live telemetry refresh while following (~2 Hz). */
+export const FOLLOW_TITLE_LIVE_HZ = 2;
 
 export type GeocodeCandidate = {
   name: string;
@@ -273,11 +289,13 @@ function ensureOverlayStyles(): void {
 }
 .rs-location-title {
   position: absolute;
-  /* Sit below the measured header (--bar-h), never under #bar chrome. */
-  top: calc(var(--bar-h, 76px) + 12px);
+  /* Sit below the measured header (--bar-h), never under #bar chrome.
+     +24px leaves ~12px more air than the original 12px offset (Andrew). */
+  top: calc(var(--bar-h, 76px) + 24px);
   left: 50%;
   transform: translateX(-50%);
-  max-width: min(960px, calc(100% - 64px));
+  max-width: min(1100px, calc(100% - 64px));
+  min-height: 1.35em;
   padding: 8px 20px;
   border-radius: 10px;
   background: rgba(8, 14, 26, 0.48);
@@ -296,17 +314,68 @@ function ensureOverlayStyles(): void {
     0 0 1px rgba(0, 0, 0, 0.95);
   pointer-events: none;
   z-index: 5;
-  white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
 }
 /* Mosaic panes already start under the header — do not double-offset. */
 body.mosaic .rs-location-title {
-  top: 12px;
+  top: 24px;
 }
 .rs-location-title[hidden] {
   display: none;
 }
+.rs-location-title-stack {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  align-items: center;
+}
+.rs-location-title-stack > .rs-lt-pane {
+  grid-area: 1 / 1;
+  max-width: 100%;
+  transition: opacity 0.45s ease;
+  opacity: 0;
+  pointer-events: none;
+}
+.rs-location-title-stack > .rs-lt-pane.is-active {
+  opacity: 1;
+}
+.rs-lt-airport {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rs-lt-follow {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  gap: 0.35em 0.75em;
+  white-space: normal;
+}
+.rs-lt-id {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.rs-lt-route {
+  white-space: nowrap;
+  opacity: 0.92;
+  font-weight: 500;
+}
+.rs-lt-live {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.55em;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  white-space: nowrap;
+}
+.rs-lt-alt { min-width: 9.5ch; text-align: right; }
+.rs-lt-trend { min-width: 1.2ch; text-align: center; }
+.rs-lt-gs { min-width: 6.5ch; text-align: right; }
+.rs-lt-hdg { min-width: 4.5ch; text-align: right; }
 .rs-hud-wrap {
   position: absolute;
   left: 14px;
@@ -554,6 +623,14 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   let townLayerEl: HTMLDivElement | null = null;
   let hudWrapEl: HTMLDivElement | null = null;
   let locationTitleEl: HTMLDivElement | null = null;
+  let locationTitleAirportEl: HTMLDivElement | null = null;
+  let locationTitleFollowEl: HTMLDivElement | null = null;
+  let locationTitleIdEl: HTMLSpanElement | null = null;
+  let locationTitleRouteEl: HTMLSpanElement | null = null;
+  let locationTitleAltEl: HTMLSpanElement | null = null;
+  let locationTitleTrendEl: HTMLSpanElement | null = null;
+  let locationTitleGsEl: HTMLSpanElement | null = null;
+  let locationTitleHdgEl: HTMLSpanElement | null = null;
   let radio: ReturnType<typeof createAirspaceRadio> | null = null;
   let hudPillEl: HTMLButtonElement | null = null;
   let hudPopEl: HTMLDivElement | null = null;
@@ -561,6 +638,10 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   let searchResults: GeocodeCandidate[] = [];
   let searchBusy = false;
   let lastHudSig = "";
+  let lastTitleMode: "airport" | "follow" | "hidden" = "hidden";
+  let lastFollowIdentitySig = "";
+  let lastFollowLiveMs = 0;
+  let lastFollowLiveSig = "";
 
   const acPool = new Map<number, HTMLDivElement>();
   /** Town labels keyed by stable place id (lat/lon) — avoids index-swap flicker when declutter order changes. */
@@ -858,6 +939,51 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     locationTitleEl.setAttribute("data-airspace-location-title", "1");
     locationTitleEl.setAttribute("aria-live", "polite");
 
+    const stack = document.createElement("div");
+    stack.className = "rs-location-title-stack";
+
+    locationTitleAirportEl = document.createElement("div");
+    locationTitleAirportEl.className = "rs-lt-pane rs-lt-airport";
+    locationTitleAirportEl.setAttribute("data-airspace-title-airport", "1");
+    locationTitleAirportEl.setAttribute("aria-hidden", "true");
+
+    locationTitleFollowEl = document.createElement("div");
+    locationTitleFollowEl.className = "rs-lt-pane rs-lt-follow";
+    locationTitleFollowEl.setAttribute("data-airspace-title-follow", "1");
+    locationTitleFollowEl.setAttribute("aria-hidden", "true");
+
+    locationTitleIdEl = document.createElement("span");
+    locationTitleIdEl.className = "rs-lt-id";
+    locationTitleIdEl.setAttribute("data-airspace-title-id", "1");
+
+    locationTitleRouteEl = document.createElement("span");
+    locationTitleRouteEl.className = "rs-lt-route";
+    locationTitleRouteEl.setAttribute("data-airspace-title-route", "1");
+    locationTitleRouteEl.hidden = true;
+
+    const liveEl = document.createElement("span");
+    liveEl.className = "rs-lt-live";
+    liveEl.setAttribute("data-airspace-title-live", "1");
+
+    locationTitleAltEl = document.createElement("span");
+    locationTitleAltEl.className = "rs-lt-alt";
+    locationTitleTrendEl = document.createElement("span");
+    locationTitleTrendEl.className = "rs-lt-trend";
+    locationTitleGsEl = document.createElement("span");
+    locationTitleGsEl.className = "rs-lt-gs";
+    locationTitleHdgEl = document.createElement("span");
+    locationTitleHdgEl.className = "rs-lt-hdg";
+    liveEl.append(locationTitleAltEl, locationTitleTrendEl, locationTitleGsEl, locationTitleHdgEl);
+
+    locationTitleFollowEl.append(locationTitleIdEl, locationTitleRouteEl, liveEl);
+    stack.append(locationTitleAirportEl, locationTitleFollowEl);
+    locationTitleEl.appendChild(stack);
+
+    lastTitleMode = "hidden";
+    lastFollowIdentitySig = "";
+    lastFollowLiveMs = 0;
+    lastFollowLiveSig = "";
+
     radio = createAirspaceRadio();
     const bar = document.createElement("div");
     bar.className = "rs-hud-bar";
@@ -879,7 +1005,108 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     });
   }
 
-  function updateHud(hud: AirspaceHudStatus): void {
+  function setTitleMode(mode: "airport" | "follow" | "hidden"): void {
+    if (!locationTitleEl || !locationTitleAirportEl || !locationTitleFollowEl) return;
+    if (mode === "hidden") {
+      locationTitleEl.hidden = true;
+      locationTitleAirportEl.classList.remove("is-active");
+      locationTitleFollowEl.classList.remove("is-active");
+      locationTitleAirportEl.setAttribute("aria-hidden", "true");
+      locationTitleFollowEl.setAttribute("aria-hidden", "true");
+      lastTitleMode = "hidden";
+      return;
+    }
+    locationTitleEl.hidden = false;
+    const showAirport = mode === "airport";
+    locationTitleAirportEl.classList.toggle("is-active", showAirport);
+    locationTitleFollowEl.classList.toggle("is-active", !showAirport);
+    // Opacity alone leaves the inactive pane in the a11y tree (aria-live would read both).
+    locationTitleAirportEl.setAttribute("aria-hidden", showAirport ? "false" : "true");
+    locationTitleFollowEl.setAttribute("aria-hidden", showAirport ? "true" : "false");
+    lastTitleMode = mode;
+  }
+
+  function writeFollowLiveSlots(fields: FollowTitleFields, force: boolean, nowMs: number): void {
+    if (!locationTitleAltEl || !locationTitleTrendEl || !locationTitleGsEl || !locationTitleHdgEl) return;
+    const minIntervalMs = 1000 / FOLLOW_TITLE_LIVE_HZ;
+    if (!force && nowMs - lastFollowLiveMs < minIntervalMs) return;
+    const parts = formatFollowTitleParts(fields);
+    const liveSig = `${parts.live.alt}|${parts.live.trend}|${parts.live.gs}|${parts.live.hdg}`;
+    if (!force && liveSig === lastFollowLiveSig) {
+      lastFollowLiveMs = nowMs;
+      return;
+    }
+    lastFollowLiveMs = nowMs;
+    lastFollowLiveSig = liveSig;
+    locationTitleAltEl.textContent = parts.live.alt;
+    locationTitleTrendEl.textContent = parts.live.trend;
+    locationTitleGsEl.textContent = parts.live.gs;
+    locationTitleHdgEl.textContent = parts.live.hdg;
+    locationTitleAltEl.hidden = !parts.live.alt;
+    locationTitleGsEl.hidden = !parts.live.gs;
+    locationTitleHdgEl.hidden = !parts.live.hdg;
+    if (locationTitleEl) locationTitleEl.title = parts.plain;
+  }
+
+  function updateLocationTitleStrip(
+    hud: AirspaceHudStatus,
+    followed: AircraftLabelInput | null,
+    nowMs: number,
+  ): void {
+    if (!locationTitleEl || !locationTitleAirportEl || !locationTitleFollowEl) return;
+    const pending = hud.locationPending === true;
+    const airportTitle = pending ? "" : resolveLocationTitle(hud);
+    const following =
+      !pending &&
+      hud.mode === "adsb" &&
+      followed !== null &&
+      (hud.cameraPhase === "follow" || hud.cameraPhase === "to-follow") &&
+      followed.isFollowed &&
+      hasFollowTitleIdentity(followed);
+
+    if (following && followed) {
+      const fields: FollowTitleFields = {
+        callsign: followed.callsign,
+        flightNumber: followed.flightNumber,
+        airlineName: followed.airlineName,
+        aircraftType: followed.aircraftType,
+        registration: followed.registration,
+        originCity: followed.originCity,
+        destinationCity: followed.destinationCity,
+        altFt: followed.altFt,
+        gsKt: followed.gsKt,
+        heading: followed.heading,
+        vertRateFpm: followed.vertRateFpm,
+      };
+      const parts = formatFollowTitleParts(fields);
+      const idSig = `${parts.identity}|${parts.route}`;
+      if (idSig !== lastFollowIdentitySig) {
+        lastFollowIdentitySig = idSig;
+        if (locationTitleIdEl) locationTitleIdEl.textContent = parts.identity;
+        if (locationTitleRouteEl) {
+          locationTitleRouteEl.textContent = parts.route;
+          locationTitleRouteEl.hidden = !parts.route;
+        }
+      }
+      writeFollowLiveSlots(fields, lastTitleMode !== "follow", nowMs);
+      setTitleMode("follow");
+      return;
+    }
+
+    lastFollowIdentitySig = "";
+    lastFollowLiveSig = "";
+    if (!pending && hud.mode === "adsb" && airportTitle) {
+      if (locationTitleAirportEl.textContent !== airportTitle) {
+        locationTitleAirportEl.textContent = airportTitle;
+      }
+      locationTitleEl.title = airportTitle;
+      setTitleMode("airport");
+      return;
+    }
+    setTitleMode("hidden");
+  }
+
+  function updateHud(hud: AirspaceHudStatus, followed: AircraftLabelInput | null, nowMs: number): void {
     if (!hudPillEl) return;
     const pending = hud.locationPending === true;
     const coordsReady = Number.isFinite(hud.lat) && Number.isFinite(hud.lon);
@@ -889,17 +1116,15 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
         : "",
     );
     const title = pending ? "" : resolveLocationTitle(hud);
+    const followKey = followed
+      ? `${followed.hash}|${followed.callsign}|${followed.flightNumber ?? ""}|${followed.registration ?? ""}|${followed.originCity ?? ""}|${followed.destinationCity ?? ""}`
+      : "";
     const bufBucket = hud.bufferDelayMs ? Math.round(hud.bufferDelayMs / 100) : 0;
-    const sig = `${hud.source}|${hud.live}|${hud.simulated}|${pending}|${hud.locationName}|${title}|${coordsReady ? hud.lat.toFixed(3) : "—"}|${coordsReady ? hud.lon.toFixed(3) : "—"}|${hud.aircraftCount}|${hud.cameraPhase}|${hud.followedCallsign ?? ""}|${hud.followedRoute ?? ""}|${hud.mode}|${hud.rangeKm}|${bufBucket}`;
+    const sig = `${hud.source}|${hud.live}|${hud.simulated}|${pending}|${hud.locationName}|${title}|${coordsReady ? hud.lat.toFixed(3) : "—"}|${coordsReady ? hud.lon.toFixed(3) : "—"}|${hud.aircraftCount}|${hud.cameraPhase}|${hud.followedCallsign ?? ""}|${hud.followedRoute ?? ""}|${followKey}|${hud.mode}|${hud.rangeKm}|${bufBucket}|${lastTitleMode}`;
+    // Always refresh the title strip (2 Hz live + cross-fade) even when the HUD pill sig is stable.
+    updateLocationTitleStrip(hud, followed, nowMs);
     if (sig === lastHudSig) return;
     lastHudSig = sig;
-
-    if (locationTitleEl) {
-      const showTitle = !pending && hud.mode === "adsb" && Boolean(title);
-      locationTitleEl.hidden = !showTitle;
-      locationTitleEl.textContent = showTitle ? title : "";
-      locationTitleEl.title = showTitle ? title : "";
-    }
 
     if (pending) {
       hudPillEl.title = "Resolving airspace location…";
@@ -986,18 +1211,20 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
       lastOverlayMs > 0 ? Math.max(0, Math.min(0.05, (nowMs - lastOverlayMs) / 1000)) : 1 / 60;
     lastOverlayMs = nowMs;
 
-    updateHud(params.hud);
+    const followed = params.aircraft.find((ac) => ac.isFollowed) ?? null;
+    updateHud(params.hud, followed, nowMs);
 
     const barH =
       typeof getComputedStyle === "function"
         ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--bar-h")) || 76
         : 76;
-    const titleTop = document.body?.classList.contains("mosaic") ? 12 : barH + 12;
+    const mosaic = Boolean(document.body?.classList.contains("mosaic"));
+    const titleTop = mosaic ? LOCATION_TITLE_MOSAIC_TOP_PX : barH + LOCATION_TITLE_BELOW_BAR_PX;
     const occupied: Rect2D[] = [
       // Reserve bottom-left for HUD pill, header band, and top-centre title under --bar-h
       { x: 0, y: h - 56, w: 480, h: 56 },
       { x: 0, y: 0, w, h: Math.max(42, barH) },
-      { x: Math.max(0, w * 0.5 - 480), y: titleTop, w: Math.min(960, w), h: 44 },
+      { x: Math.max(0, w * 0.5 - 560), y: titleTop, w: Math.min(1100, w), h: 56 },
     ];
     const svgParts: string[] = [];
     const seenAc = new Set<number>();
@@ -1225,6 +1452,15 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     hudWrapEl = null;
     hudPillEl = null;
     hudPopEl = null;
+    locationTitleEl = null;
+    locationTitleAirportEl = null;
+    locationTitleFollowEl = null;
+    locationTitleIdEl = null;
+    locationTitleRouteEl = null;
+    locationTitleAltEl = null;
+    locationTitleTrendEl = null;
+    locationTitleGsEl = null;
+    locationTitleHdgEl = null;
     hostEl = null;
     acPool.clear();
     townPool.clear();
@@ -1234,6 +1470,10 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     acFade.clear();
     townFade.clear();
     lastOverlayMs = 0;
+    lastTitleMode = "hidden";
+    lastFollowIdentitySig = "";
+    lastFollowLiveMs = 0;
+    lastFollowLiveSig = "";
   }
 
   return {
