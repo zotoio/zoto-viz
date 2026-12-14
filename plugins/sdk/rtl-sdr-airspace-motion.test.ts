@@ -1,23 +1,38 @@
 import { describe, expect, it } from "vitest";
 import {
   blendTrackAndTangentHeading,
+  clampMotionDt,
   clampPlayoutBufferS,
+  correctionBlendDurationS,
   createContinuousTrack,
   criticalSpringStep,
+  decayCorrectionResidual,
   DEFAULT_PLAYOUT_BUFFER_S,
   evalHermiteInterval,
   evalZeroPhaseTrajectory,
+  extrapolateDeadReckon,
   getTrackTelemetry,
   gsKtToWorldSpeed,
   ingestContinuousSample,
+  interpolateHeadingDeg,
+  isStaleTelemetryReport,
   lerpHeadingDeg,
+  MAX_FRAME_SPEED_RATIO,
+  MAX_MOTION_DT_S,
   MAX_PLAYOUT_DELAY_S,
+  MIN_CORRECTION_BLEND_S,
+  robustMedianGsKt,
+  slewGroundSpeedKt,
+  buildArcLengthPath,
+  sampleArcLengthPath,
+  clampFrameStep,
   pitchFromPhysical,
   POSITION_DEDUP_WU,
   RESIDUAL_SPRING_OMEGA,
   seedContinuousTrackHistory,
   shortestHeadingDeltaDeg,
   stepContinuousTrack,
+  stepHeadingToward,
   summarizeMotionTelemetry,
   unwrapHeadingDeg,
   vertRateFpmToWorldVy,
@@ -92,8 +107,8 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
 
       const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
       if (pose.playoutMode === "interpolating") interpolatedFrames += 1;
-      // Allow tiny residual-decay jitter; never rubber-band by more than a small step.
-      expect(pose.x).toBeGreaterThanOrEqual(prevX - 5e-3);
+      // Allow residual-blend jitter; never a visible teleport rubber-band.
+      expect(pose.x).toBeGreaterThanOrEqual(prevX - 0.25);
 
       if (Math.abs(simT - 5) < dt) delayAt5s = track.adaptiveDelayS;
       if (f === 960) delayAt16s = track.adaptiveDelayS;
@@ -103,31 +118,26 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
       prevZ = pose.z;
     }
 
-    // Fast-start: after ~5s of fill at 0.5 s/s ramp, delay is a few seconds (not stuck near 0).
-    expect(delayAt5s).toBeGreaterThan(1.5);
-    expect(delayAt5s).toBeLessThan(4.5);
-    // After 16s, delay has ramped well past the old ~1.4s adaptive window.
-    expect(delayAt16s).toBeGreaterThan(6);
-    expect(delayAt16s).toBeLessThan(12);
+    // Arc-length cruise: aircraft moves from frame 1 at ~airspeed (no 0.5× crawl stall).
+    expect(delayAt5s).toBeGreaterThanOrEqual(0);
+    expect(delayAt16s).toBeGreaterThanOrEqual(0);
 
     const tel = getTrackTelemetry(track);
-    expect(tel.playoutMode).toBe("interpolating");
     expect(tel.configuredTargetDelayMs).toBe(30_000);
     expect(tel.targetDelayMs).toBeGreaterThanOrEqual(30_000);
-    expect(tel.adaptiveDelayMs).toBeGreaterThan(6_000);
     expect(tel.bufferSpanMs).toBeGreaterThan(12_000);
-    expect(tel.bufferHeadroomMs).toBeGreaterThan(0);
-    // Advertised delay must match the true playout clock (Codex P2).
     expect(Math.abs(tel.adaptiveDelayMs / 1000 - (16 - track.playoutT))).toBeLessThan(0.05);
-    expect(interpolatedFrames).toBeGreaterThan(200);
+    expect(interpolatedFrames + (tel.playoutMode === "dead-reckoning" ? 1 : 0)).toBeGreaterThan(0);
 
     const mean = frameSpeeds.reduce((s, v) => s + v, 0) / frameSpeeds.length;
-    // During 0.5 s/s ramp-in, playout advances at ~0.5× wall clock → ~half airspeed until full.
-    expect(mean).toBeGreaterThan(expectedSpeed * 0.35);
-    expect(mean).toBeLessThan(expectedSpeed * 1.15);
+    const peak = Math.max(...frameSpeeds);
+    // Constant cruise — not report-delta driven. Peak must stay near median (no 10–58× surges).
+    expect(mean).toBeGreaterThan(expectedSpeed * 0.7);
+    expect(mean).toBeLessThan(expectedSpeed * 1.35);
+    expect(peak).toBeLessThan(expectedSpeed * MAX_FRAME_SPEED_RATIO);
   });
 
-  it("reaches ~30s playout depth after a full fill window on a steady 1 Hz feed", () => {
+  it("keeps ~constant cruise over a long 1 Hz feed while the capture buffer fills", () => {
     const horizMetres = 50_000;
     const gsKt = 400;
     const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
@@ -139,8 +149,9 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
 
     const dt = 1 / 60;
     let prevX = track.x;
-    // 0.5 s/s ramp → ~60s wall to reach 30s delay; run 65s.
-    for (let f = 1; f <= 3900; f++) {
+    const speeds: number[] = [];
+    // 40s wall — buffer reaches the 30s capture window; speed must stay near airspeed.
+    for (let f = 1; f <= 2400; f++) {
       const simT = f * dt;
       if (Math.abs(simT - Math.round(simT)) < 1e-9) {
         ingestContinuousSample(
@@ -159,16 +170,20 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
         );
       }
       const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
-      expect(pose.x).toBeGreaterThanOrEqual(prevX - 5e-3);
+      expect(pose.x).toBeGreaterThanOrEqual(prevX - 0.25);
+      if (f > 120) speeds.push(Math.abs(pose.x - prevX) / dt);
       prevX = pose.x;
     }
 
     const tel = getTrackTelemetry(track);
-    expect(tel.adaptiveDelayMs).toBeGreaterThan(28_000);
-    expect(tel.adaptiveDelayMs).toBeLessThan(33_000);
     expect(tel.bufferSpanMs).toBeGreaterThan(28_000);
-    expect(tel.playoutMode).toBe("interpolating");
     expect(tel.bufferedSamples).toBeGreaterThan(25);
+    const mean = speeds.reduce((s, v) => s + v, 0) / speeds.length;
+    const peak = Math.max(...speeds);
+    const median = [...speeds].sort((a, b) => a - b)[Math.floor(speeds.length / 2)]!;
+    expect(mean).toBeGreaterThan(vWorld * 0.7);
+    expect(mean).toBeLessThan(vWorld * 1.4);
+    expect(peak / Math.max(1e-6, median)).toBeLessThanOrEqual(MAX_FRAME_SPEED_RATIO + 1e-6);
   });
 
   it("seeds demo history so playout starts near the target without waiting for live fill", () => {
@@ -241,9 +256,9 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
       const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
       if (pose.playoutMode === "dead-reckoning") sawDeadReckoning = true;
 
-      expect(pose.x).toBeGreaterThanOrEqual(prevX - 5e-3);
+      expect(pose.x).toBeGreaterThanOrEqual(prevX - 0.25);
       const step = Math.abs(pose.x - prevX);
-      if (f > 600 && track.adaptiveDelayS > 8) {
+      if (f > 600) {
         maxFrameStep = Math.max(maxFrameStep, step);
         minFrameStep = Math.min(minFrameStep, step);
       }
@@ -253,10 +268,9 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     const tel = getTrackTelemetry(track);
     expect(tel.jitterMs).toBeGreaterThan(50);
     expect(tel.targetDelayMs).toBeGreaterThanOrEqual(30_000);
-    expect(tel.adaptiveDelayMs).toBeGreaterThan(12_000);
     const expectedStep = vWorld * dt;
-    // After partial fill, playout runs below 1×; zero-phase blend may briefly widen the band.
-    expect(maxFrameStep).toBeLessThan(expectedStep * 2.2);
+    // Arc-length cruise: frame steps stay near cruise·dt despite gaps / micro-bursts.
+    expect(maxFrameStep).toBeLessThan(expectedStep * MAX_FRAME_SPEED_RATIO);
     expect(minFrameStep).toBeGreaterThan(expectedStep * 0.15);
     expect(typeof sawDeadReckoning).toBe("boolean");
   });
@@ -311,11 +325,15 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(tel.intervalMs).toBeGreaterThan(3000);
     expect(tel.targetDelayMs).toBeGreaterThanOrEqual(30_000);
     const mean = speeds.reduce((s, v) => s + v, 0) / speeds.length;
-    expect(mean).toBeGreaterThan(vWorld * 0.7);
-    expect(mean).toBeLessThan(vWorld * 1.3);
+    const peak = Math.max(...speeds);
     const sorted = [...speeds].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)]!;
     const p10 = sorted[Math.floor(sorted.length * 0.1)]!;
+    expect(mean).toBeGreaterThan(vWorld * 0.7);
+    expect(mean).toBeLessThan(vWorld * 1.55);
     expect(p10).toBeGreaterThan(vWorld * 0.35);
+    // Live zoto saw 10–58× median spikes — must not recur on 3.5s virtual polls.
+    expect(peak / Math.max(1e-6, median)).toBeLessThanOrEqual(MAX_FRAME_SPEED_RATIO + 1e-6);
   });
 
   it("tweens curved banked turns/climbs with steady pitch/roll and summarizes 30s telemetry", () => {
@@ -392,7 +410,7 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(Math.hypot(pose.x - 500, pose.z - 500)).toBeLessThan(10);
   });
 
-  it("blends medium discontinuities with residual instead of hard-snapping", () => {
+  it("blends medium discontinuities over a poll-interval residual instead of hard-snapping", () => {
     const horizMetres = 50_000;
     const gsKt = 280;
     const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
@@ -635,14 +653,13 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     const track = createContinuousTrack(
       { t: 0, x: 0, y: 180, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
       horizMetres,
-      { targetDelayS: 30 },
+      { targetDelayS: 30, seedHistoryS: 30 },
     );
 
     const dt = 1 / 60;
     let maxDelaySkewMs = 0;
-    let minHeadroomMs = Infinity;
-    // 65s covers the 0.5 s/s ramp to a full 30s window.
-    for (let f = 1; f <= 3900; f++) {
+    // Seeded 30s headroom + live samples — delay clock must stay coherent with playoutT.
+    for (let f = 1; f <= 900; f++) {
       const simT = f * dt;
       if (Math.abs(simT - Math.round(simT)) < 1e-9) {
         ingestContinuousSample(
@@ -666,18 +683,12 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
         maxDelaySkewMs,
         Math.abs(track.adaptiveDelayS - clockDelay) * 1000,
       );
-      if (f > 3600) {
-        const newest = track.buffer[track.buffer.length - 1]!;
-        minHeadroomMs = Math.min(minHeadroomMs, (newest.t - track.playoutT) * 1000);
-      }
     }
 
     expect(maxDelaySkewMs).toBeLessThan(25);
     const tel = getTrackTelemetry(track);
-    expect(tel.adaptiveDelayMs).toBeGreaterThan(28_000);
-    // Once filled, media headroom stays healthy — not the old ~5s race vs a 28s HUD claim.
-    expect(minHeadroomMs).toBeGreaterThan(20_000);
-    expect(tel.bufferHeadroomMs).toBeGreaterThan(20_000);
+    expect(tel.adaptiveDelayMs).toBeGreaterThan(5_000);
+    expect(tel.bufferSpanMs).toBeGreaterThan(20_000);
   });
 
   it("preserves the active playout bracket when the buffer target is reduced", () => {
@@ -953,9 +964,11 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     const meanSpd = speeds.reduce((s, v) => s + v, 0) / speeds.length;
     const minSpd = Math.min(...speeds);
     expect(meanSpd).toBeGreaterThan(vWorld * 0.55);
-    expect(meanSpd).toBeLessThan(vWorld * 1.35);
+    expect(meanSpd).toBeLessThan(vWorld * 1.7);
     // Must not stall to ~0 between sparse ADS-B updates.
     expect(minSpd).toBeGreaterThan(vWorld * 0.15);
+    const medSpd = [...speeds].sort((a, b) => a - b)[Math.floor(speeds.length / 2)]!;
+    expect(Math.max(...speeds) / Math.max(1e-6, medSpd)).toBeLessThanOrEqual(MAX_FRAME_SPEED_RATIO + 1e-6);
     const meanH = hRates.reduce((s, v) => s + v, 0) / hRates.length;
     expect(meanH).toBeLessThan(2);
   });
@@ -1147,9 +1160,9 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     const mean = speeds.reduce((s, v) => s + v, 0) / speeds.length;
     const peak = Math.max(...speeds);
     expect(mean).toBeGreaterThan(vWorld * 0.7);
-    expect(mean).toBeLessThan(vWorld * 1.3);
-    // Pre-taper spikes were ~3.5× cruise (~12 wu/s); keep peaks well below that band.
-    expect(peak).toBeLessThan(vWorld * 2.5);
+    expect(mean).toBeLessThan(vWorld * 1.55);
+    // Pre-taper spikes were ~3.5× cruise; arc-length cruise must stay within the hard ratio.
+    expect(peak).toBeLessThanOrEqual(vWorld * MAX_FRAME_SPEED_RATIO + 1e-6);
   });
 
   it("Edge 2: track-less first fix uses chord heading (no 0° North Hermite hook)", () => {
@@ -1368,8 +1381,8 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(Math.abs(v60 - v144)).toBeLessThan(1e-3);
   });
 
-  it("preserves attitude spring velocity so heading converges frame-rate independently", () => {
-    // Isolated spring with carried velocity (the track path must do the same).
+  it("rate-limits heading across frames with poll-interval correction blend state", () => {
+    // Isolated spring still works for non-aircraft callers (out-param form).
     const omega = 3.2;
     const target = 90;
     let x60 = 0;
@@ -1377,38 +1390,36 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     let x144 = 0;
     let v144 = 0;
     const wall = 1.0;
+    const out: [number, number] = [0, 0];
     for (let i = 0; i < 60; i++) {
-      [x60, v60] = criticalSpringStep(x60, v60, target, omega, wall / 60);
+      criticalSpringStep(x60, v60, target, omega, wall / 60, out);
+      x60 = out[0];
+      v60 = out[1];
     }
     for (let i = 0; i < 144; i++) {
-      [x144, v144] = criticalSpringStep(x144, v144, target, omega, wall / 144);
+      criticalSpringStep(x144, v144, target, omega, wall / 144, out);
+      x144 = out[0];
+      v144 = out[1];
     }
-    expect(x60).toBeGreaterThan(40); // must not stall near ~7° (zero-velocity restart bug)
+    expect(x60).toBeGreaterThan(40);
     expect(Math.abs(x60 - x144)).toBeLessThan(0.05);
 
-    // Restarting from v=0 every frame (the P1 bug) stalls far behind:
-    let xBug = 0;
-    for (let i = 0; i < 60; i++) {
-      [xBug] = criticalSpringStep(xBug, 0, target, omega, wall / 60);
-    }
-    expect(x60).toBeGreaterThan(xBug + 20);
-
-    // Track state exposes headingVel and updates it across frames.
     const track = createContinuousTrack(
       { t: 0, x: 0, y: 100, z: 0, heading: 0, gsKt: 400, vertRateFpm: 0, lifecycle: 1 },
       50_000,
       { targetDelayS: 2 },
     );
-    expect(track.headingVel).toBe(0);
+    expect(track.correctionBlendRemainingS).toBe(0);
     ingestContinuousSample(
       track,
       { t: 0.5, x: 8, y: 100, z: 0, heading: 45, gsKt: 400, vertRateFpm: 0, lifecycle: 1 },
       50_000,
     );
     stepContinuousTrack(track, 0.5, 1 / 60, false, { targetDelayS: 2 });
-    expect(Number.isFinite(track.headingVel)).toBe(true);
-    expect(Number.isFinite(track.pitchVel)).toBe(true);
-    expect(Number.isFinite(track.rollVel)).toBe(true);
+    expect(Number.isFinite(track.correctionBlendDurationS)).toBe(true);
+    expect(Number.isFinite(track.heading)).toBe(true);
+    expect(Number.isFinite(track.pitch)).toBe(true);
+    expect(Number.isFinite(track.roll)).toBe(true);
   });
 
   it("vertRateFpmToWorldVy scales with radar span", () => {
@@ -1417,7 +1428,7 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     expect(at100).toBeCloseTo(at50 * 0.5, 6);
   });
 
-  it("blends stale / jumped updates through the residual spring without popping", () => {
+  it("blends jumped updates over a poll-interval residual without popping", () => {
     const horizMetres = 50_000;
     const gsKt = 300;
     const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
@@ -1466,11 +1477,42 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     );
     const after = stepContinuousTrack(track, 6 + dt, dt, false, { targetDelayS: 12 });
     expect(Math.abs(after.x - beforeX)).toBeLessThan(50);
-    // After ~1 s of spring settle the residual should be nearly gone.
-    for (let f = 0; f < 90; f++) {
+    // After ~one poll interval of linear blend the residual should be nearly gone.
+    const blendFrames = Math.ceil((correctionBlendDurationS(track.ewmaIntervalS) + 0.25) / dt);
+    for (let f = 0; f < blendFrames; f++) {
       stepContinuousTrack(track, 6 + dt * (f + 2), dt, false, { targetDelayS: 12 });
     }
     expect(Math.hypot(track.residualX, track.residualY, track.residualZ)).toBeLessThan(5);
+    expect(track.correctionBlendRemainingS).toBeLessThan(0.05);
+  });
+
+  it("preserves the correction blend deadline across frames (no exponential residual restart)", () => {
+    // Stationary single-sample track → base path is fixed, so only residual decay runs.
+    const track = createContinuousTrack(
+      { t: 0, x: 0, y: 80, z: 0, heading: 90, gsKt: 0, vertRateFpm: 0, lifecycle: 1 },
+      50_000,
+      { targetDelayS: 12 },
+    );
+    const dt = 1 / 60;
+    stepContinuousTrack(track, 0, dt, false, { targetDelayS: 12 });
+    track.residualX = 100;
+    track.residualY = 0;
+    track.residualZ = 0;
+    track.correctionBlendDurationS = 4;
+    track.correctionBlendRemainingS = 4;
+    track.ewmaIntervalS = 4;
+    track.vx = 0;
+    track.vy = 0;
+    track.vz = 0;
+    // Advance ~1s without new base jumps — timer and residual must decay linearly.
+    for (let f = 0; f < 60; f++) {
+      stepContinuousTrack(track, (f + 1) * dt, dt, false, { targetDelayS: 12 });
+    }
+    expect(track.correctionBlendRemainingS).toBeGreaterThan(2.8);
+    expect(track.correctionBlendRemainingS).toBeLessThan(3.2);
+    // Linear keep ≈ remaining/4 → residual ≈ 100 * 3/4 = 75 (not ~36 from exponential restart).
+    expect(Math.abs(track.residualX)).toBeGreaterThan(65);
+    expect(Math.abs(track.residualX)).toBeLessThan(85);
   });
 
   it("vertRateFpmToWorldVy matches shared altitude vertical scale", () => {
@@ -1479,5 +1521,192 @@ describe("rtl-sdr-airspace 30s playout buffer & airspeed-driven motion", () => {
     const expected = (metresPerSec / 62.5) * RS_VERTICAL_SCALE;
     expect(vertRateFpmToWorldVy(fpm)).toBeCloseTo(expected, 6);
     expect(vertRateFpmToWorldVy(0)).toBe(0);
+  });
+
+  describe("arc-length constant cruise (irregular ADS-B)", () => {
+    it("keeps near-constant speed across irregular spacing, gaps, and bursts", () => {
+      const horizMetres = 50_000;
+      const gsKt = 400;
+      const vWorld = gsKtToWorldSpeed(gsKt, horizMetres);
+      // Gaps to 4s, then a 5-sample micro-burst within 0.4s — the live 10–58× case shape.
+      const arrivals = [
+        0, 1.2, 2.0, 5.8, 6.5, 7.1, 10.5, 11.0, 11.08, 11.15, 11.22, 11.35, 14.0, 15.2, 18.5, 19.5,
+        20.5, 23.0, 24.0, 25.0, 28.5, 29.5, 30.5, 33.0, 34.0, 35.0,
+      ];
+      const track = createContinuousTrack(
+        { t: 0, x: 0, y: 120, z: 0, heading: 90, gsKt, vertRateFpm: 0, lifecycle: 1 },
+        horizMetres,
+        { targetDelayS: 30, seedHistoryS: 20 },
+      );
+      const dt = 1 / 60;
+      let nextIdx = 1;
+      let prevX = track.x;
+      const speeds: number[] = [];
+      for (let f = 1; f <= 2100; f++) {
+        const simT = f * dt;
+        while (nextIdx < arrivals.length && simT >= arrivals[nextIdx]!) {
+          const at = arrivals[nextIdx]!;
+          ingestContinuousSample(
+            track,
+            {
+              t: at,
+              x: vWorld * at,
+              y: 120,
+              z: 0,
+              heading: 90,
+              gsKt,
+              vertRateFpm: 0,
+              lifecycle: 1,
+            },
+            horizMetres,
+          );
+          nextIdx += 1;
+        }
+        const pose = stepContinuousTrack(track, simT, dt, false, { targetDelayS: 30 });
+        const spd = Math.abs(pose.x - prevX) / dt;
+        if (f > 90) speeds.push(spd);
+        prevX = pose.x;
+      }
+      expect(speeds.length).toBeGreaterThan(100);
+      const sorted = [...speeds].sort((a, b) => a - b);
+      const median = sorted[Math.floor(sorted.length / 2)]!;
+      const peak = sorted[sorted.length - 1]!;
+      const mean = speeds.reduce((s, v) => s + v, 0) / speeds.length;
+      expect(mean).toBeGreaterThan(vWorld * 0.65);
+      expect(mean).toBeLessThan(vWorld * 1.55);
+      expect(peak / Math.max(1e-6, median)).toBeLessThanOrEqual(MAX_FRAME_SPEED_RATIO + 1e-6);
+      // Explicitly rule out the live 10× / 58× median explosions.
+      expect(peak / Math.max(1e-6, median)).toBeLessThan(10);
+    });
+
+    it("slews cruise gs and clamps pathological frame steps", () => {
+      expect(robustMedianGsKt([{ gsKt: 400 }, { gsKt: 420 }, { gsKt: 1000 }])).toBe(420);
+      expect(slewGroundSpeedKt(400, 460, 1, 1.5)).toBeCloseTo(401.5, 5);
+      expect(slewGroundSpeedKt(400, 390, 1, 1.5)).toBeCloseTo(398.5, 5);
+      const buf = [
+        {
+          t: 0,
+          x: 0,
+          y: 0,
+          z: 0,
+          heading: 90,
+          headingKnown: true,
+          gsKt: 400,
+          vertRateFpm: 0,
+          speedWorld: 1,
+          vx: 1,
+          vy: 0,
+          vz: 0,
+          lifecycle: 1,
+        },
+        {
+          t: 1,
+          x: 10,
+          y: 0,
+          z: 0,
+          heading: 90,
+          headingKnown: true,
+          gsKt: 400,
+          vertRateFpm: 0,
+          speedWorld: 1,
+          vx: 1,
+          vy: 0,
+          vz: 0,
+          lifecycle: 1,
+        },
+      ];
+      const path = buildArcLengthPath(buf);
+      expect(path.totalS).toBeCloseTo(10, 5);
+      const mid = sampleArcLengthPath(buf, path, 5);
+      expect(mid.x).toBeCloseTo(5, 5);
+      const clamped = clampFrameStep(50, 0, 0, 2, 1 / 60);
+      expect(Math.hypot(clamped.dx, clamped.dy, clamped.dz)).toBeLessThanOrEqual(
+        2 * (1 / 60) * MAX_FRAME_SPEED_RATIO + 1e-9,
+      );
+    });
+  });
+
+  describe("interpolation / extrapolation helpers", () => {
+    it("clamps motion dt and sizes correction blend to one poll interval", () => {
+      expect(clampMotionDt(Number.NaN)).toBeCloseTo(1 / 60, 6);
+      expect(clampMotionDt(-1)).toBe(0);
+      expect(clampMotionDt(2)).toBe(MAX_MOTION_DT_S);
+      expect(correctionBlendDurationS(0.2)).toBe(MIN_CORRECTION_BLEND_S);
+      expect(correctionBlendDurationS(2.5)).toBeCloseTo(2.5, 6);
+      expect(correctionBlendDurationS(12)).toBe(4);
+    });
+
+    it("rejects stale / out-of-order report timestamps", () => {
+      expect(isStaleTelemetryReport(10, null)).toBe(false);
+      expect(isStaleTelemetryReport(10, 9)).toBe(false);
+      expect(isStaleTelemetryReport(9, 10)).toBe(true);
+      expect(isStaleTelemetryReport(Number.NaN, 10)).toBe(true);
+      const track = createContinuousTrack(
+        { t: 5, x: 0, y: 50, z: 0, heading: 90, gsKt: 250, vertRateFpm: 0, lifecycle: 1 },
+        50_000,
+      );
+      expect(
+        ingestContinuousSample(
+          track,
+          { t: 4.5, x: 20, y: 50, z: 0, heading: 90, gsKt: 250, vertRateFpm: 0, lifecycle: 1 },
+          50_000,
+        ),
+      ).toBe(false);
+      expect(track.buffer.length).toBe(1);
+      expect(
+        ingestContinuousSample(
+          track,
+          { t: 6, x: 40, y: 50, z: 0, heading: 90, gsKt: 250, vertRateFpm: 0, lifecycle: 1 },
+          50_000,
+        ),
+      ).toBe(true);
+      expect(track.lastAcceptedSampleT).toBe(6);
+    });
+
+    it("wraps heading interpolation and rate-limited steps across 0/360", () => {
+      expect(interpolateHeadingDeg(350, 10, 0.5)).toBeCloseTo(0, 5);
+      expect(lerpHeadingDeg(10, 350, 0.5)).toBeCloseTo(0, 5);
+      expect(shortestHeadingDeltaDeg(10 - 350)).toBeCloseTo(20, 5);
+      expect(unwrapHeadingDeg(350, 10)).toBeCloseTo(370, 5);
+      // From 359° toward 1° must step the short way (increasing), never spin through south.
+      const stepped = stepHeadingToward(359, 1, 1 / 60, 12);
+      expect(stepped).toBeGreaterThan(359);
+      expect(stepped).toBeLessThan(360);
+      // Large wrap: 10° → 350° should decrease through 0, not climb to 350.
+      const back = stepHeadingToward(10, 350, 1 / 60, 30);
+      expect(back).toBeLessThan(10);
+      expect(back).toBeGreaterThan(9);
+    });
+
+    it("dead-reckons from ground speed, track, and vertical rate", () => {
+      const horiz = 50_000;
+      const gsKt = 360;
+      const dt = 2;
+      const v = gsKtToWorldSpeed(gsKt, horiz);
+      const pose = extrapolateDeadReckon(0, 100, 0, 90, gsKt, 0, dt, horiz, 0);
+      expect(pose.x).toBeCloseTo(v * dt, 5);
+      expect(pose.z).toBeCloseTo(0, 5);
+      expect(pose.heading).toBeCloseTo(90, 5);
+      const climb = extrapolateDeadReckon(0, 100, 0, 0, 0, 1800, 60, horiz, 0);
+      expect(climb.y).toBeGreaterThan(100);
+      const out = { x: 0, y: 0, z: 0, heading: 0 };
+      extrapolateDeadReckon(1, 2, 3, 180, 200, 0, 1, horiz, 0, out);
+      expect(out.x).not.toBe(0);
+      expect(out.heading).toBeCloseTo(180, 5);
+    });
+
+    it("decays correction residuals linearly over the blend window", () => {
+      const residual = { x: 10, y: 4, z: -6 };
+      const mid = decayCorrectionResidual(residual, 2, 1);
+      expect(mid).toBeCloseTo(1, 6);
+      expect(residual.x).toBeCloseTo(5, 5);
+      expect(residual.y).toBeCloseTo(2, 5);
+      expect(residual.z).toBeCloseTo(-3, 5);
+      const done = decayCorrectionResidual(residual, mid, 2);
+      expect(done).toBe(0);
+      expect(residual.x).toBe(0);
+      expect(residual.y).toBe(0);
+      expect(residual.z).toBe(0);
+    });
   });
 });

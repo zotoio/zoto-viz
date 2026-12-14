@@ -86,8 +86,8 @@ describe("aircraft label route rendering", () => {
         rangeKm: 50,
       },
     });
-    const title = container.querySelector("[data-airspace-location-title='1']") as HTMLElement | null;
-    expect(title?.textContent).toBe("Sydney Kingsford Smith (SYD) · Sydney, Australia");
+    const airportTitle = container.querySelector("[data-airspace-title-airport='1']") as HTMLElement | null;
+    expect(airportTitle?.textContent).toBe("Sydney Kingsford Smith (SYD) · Sydney, Australia");
     const el = container.querySelector("[data-airspace-aircraft-label='1']") as HTMLElement | null;
     expect(el).toBeTruthy();
     return el!;

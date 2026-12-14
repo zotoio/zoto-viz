@@ -30,6 +30,7 @@ import {
   vertRateFromNorm,
 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
 import {
+  clampMotionDt,
   createContinuousTrack,
   dampEase,
   ingestContinuousSample,
@@ -405,6 +406,53 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   const orientQuats = Array.from({ length: MAX_AIR }, () => new THREE.Quaternion());
   const orientReady = new Uint8Array(MAX_AIR);
 
+  // Reused every frame — avoid GC hitches from per-frame Array/Set/object churn.
+  type AirRow = {
+    hash: number;
+    x: number;
+    altHeightWorld: number;
+    z: number;
+    heading: number;
+    gsKt: number;
+    altFt: number;
+    vertFpm: number;
+    lifecycle: number;
+    rssi: number;
+    livery: number;
+    airframe: number;
+    aircraftType: string;
+    onGround: boolean;
+    cr: number;
+    cg: number;
+    cb: number;
+  };
+  const rowPool: AirRow[] = Array.from({ length: MAX_AIR }, () => ({
+    hash: 0,
+    x: 0,
+    altHeightWorld: 0,
+    z: 0,
+    heading: 0,
+    gsKt: 0,
+    altFt: 0,
+    vertFpm: 0,
+    lifecycle: 0,
+    rssi: 0,
+    livery: 0,
+    airframe: 0,
+    aircraftType: "",
+    onGround: false,
+    cr: 0,
+    cg: 0,
+    cb: 0,
+  }));
+  const rowsScratch: AirRow[] = [];
+  const seenHashesScratch = new Set<number>();
+  const usedPoolsScratch = new Set<number>();
+  const nextTrackedScratch: TrackedAircraft[] = [];
+  const nextRenderedScratch: RenderedSlot[] = [];
+  const staleTrackKeys: number[] = [];
+  const acInputsScratch: AircraftLabelInput[] = [];
+
   function acquirePoolIdx(hash: number): number | null {
     const existing = hashToPool.get(hash);
     if (existing !== undefined) return existing;
@@ -705,7 +753,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       typeof performance !== "undefined" && typeof performance.now === "function"
         ? performance.now()
         : Date.now();
-    let safeDt = Math.max(0, Math.min(0.2, Number.isFinite(dt) ? dt : 1 / 60));
+    let safeDt = clampMotionDt(dt);
     if (lastWallMs > 0) {
       const gapS = (wallMs - lastWallMs) / 1000;
       if (gapS > 2) {
@@ -714,7 +762,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         clearPoolIdentity();
         safeDt = Math.min(0.05, safeDt);
       } else if (gapS > 0) {
-        safeDt = Math.min(0.2, gapS);
+        safeDt = clampMotionDt(gapS);
       }
     }
     lastWallMs = wallMs;
@@ -799,7 +847,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     // Lock ground / night-lights / aircraft lights to the sky's live ephemeris (or override).
     const solarEl = weatherSky.effectiveSolarElevation();
     if (locationGateOpen) {
-      earthGround.updateReceiver(sceneryLat, sceneryLon, solarEl, weatherSky.horizonColor(), wx.rangeKm);
+      earthGround.updateReceiver(sceneryLat, sceneryLon, solarEl, weatherSky.horizonColor(), wx.rangeKm, {
+        cloudCover: wx.cloudCover,
+        precip: wx.precipMm > 0.02,
+      });
       airspaceOverlay.syncPlaces(sceneryLat, sceneryLon, wx.rangeKm);
     }
     const surfaceRev = earthGround.surfaceRevision;
@@ -860,28 +911,12 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     }
 
     const horizMetres = Math.max(25_000, Math.min(180_000, wx.rangeKm * 1000));
-    const seenHashes = new Set<number>();
-    type Row = {
-      hash: number;
-      x: number;
-      altHeightWorld: number;
-      z: number;
-      heading: number;
-      gsKt: number;
-      altFt: number;
-      vertFpm: number;
-      lifecycle: number;
-      rssi: number;
-      livery: number;
-      airframe: number;
-      aircraftType: string;
-      onGround: boolean;
-      cr: number;
-      cg: number;
-      cb: number;
-    };
-    const rows: Row[] = [];
+    const seenHashes = seenHashesScratch;
+    seenHashes.clear();
+    const rows = rowsScratch;
+    rows.length = 0;
     const gearWu = gearClearanceWu(horizMetres);
+    let rowCount = 0;
 
     for (let s = 0; s < AIR_SLOTS; s++) {
       for (let j = 0; j < AIR_PER_SLOT; j++) {
@@ -937,25 +972,27 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         const seenPos =
           liveAc?.seenPos != null && Number.isFinite(liveAc.seenPos) ? Number(liveAc.seenPos) : null;
 
-        rows.push({
-          hash: trackKey,
-          x,
-          altHeightWorld,
-          z,
-          heading: headingDeg,
-          gsKt,
-          altFt,
-          vertFpm,
-          lifecycle,
-          rssi,
-          livery: read(slot, base + 5),
-          airframe,
-          aircraftType,
-          onGround,
-          cr: read(slot, base + 10),
-          cg: read(slot, base + 11),
-          cb: read(slot, base + 12),
-        });
+        if (rowCount >= MAX_AIR) continue;
+        const row = rowPool[rowCount]!;
+        row.hash = trackKey;
+        row.x = x;
+        row.altHeightWorld = altHeightWorld;
+        row.z = z;
+        row.heading = headingDeg;
+        row.gsKt = gsKt;
+        row.altFt = altFt;
+        row.vertFpm = vertFpm;
+        row.lifecycle = lifecycle;
+        row.rssi = rssi;
+        row.livery = read(slot, base + 5);
+        row.airframe = airframe;
+        row.aircraftType = aircraftType;
+        row.onGround = onGround;
+        row.cr = read(slot, base + 10);
+        row.cg = read(slot, base + 11);
+        row.cb = read(slot, base + 12);
+        rows.push(row);
+        rowCount++;
 
         let tr = tracks.get(trackKey);
         if (!tr) {
@@ -1001,25 +1038,35 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       }
     }
 
-    for (const key of [...tracks.keys()]) {
-      if (!seenHashes.has(key)) {
-        tracks.delete(key);
-        releasePoolIdx(key);
-      }
+    staleTrackKeys.length = 0;
+    for (const key of tracks.keys()) {
+      if (!seenHashes.has(key)) staleTrackKeys.push(key);
     }
-    for (const key of [...trailRings.keys()]) {
-      if (!seenHashes.has(key)) trailRings.delete(key);
+    for (let i = 0; i < staleTrackKeys.length; i++) {
+      const key = staleTrackKeys[i]!;
+      tracks.delete(key);
+      releasePoolIdx(key);
     }
-    for (const key of [...hashToPool.keys()]) {
-      if (!seenHashes.has(key)) releasePoolIdx(key);
+    staleTrackKeys.length = 0;
+    for (const key of trailRings.keys()) {
+      if (!seenHashes.has(key)) staleTrackKeys.push(key);
     }
+    for (let i = 0; i < staleTrackKeys.length; i++) trailRings.delete(staleTrackKeys[i]!);
+    staleTrackKeys.length = 0;
+    for (const key of hashToPool.keys()) {
+      if (!seenHashes.has(key)) staleTrackKeys.push(key);
+    }
+    for (let i = 0; i < staleTrackKeys.length; i++) releasePoolIdx(staleTrackKeys[i]!);
 
     rows.sort((a, b) => b.rssi - a.rssi);
-    const nextTracked: TrackedAircraft[] = [];
-    const nextRendered: RenderedSlot[] = [];
+    const nextTracked = nextTrackedScratch;
+    nextTracked.length = 0;
+    const nextRendered = nextRenderedScratch;
+    nextRendered.length = 0;
     let ringCount = 0;
     let dropI = 0;
-    const usedPools = new Set<number>();
+    const usedPools = usedPoolsScratch;
+    usedPools.clear();
 
     for (const row of rows) {
       if (ringCount >= MAX_AIR) break;
@@ -1043,7 +1090,13 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       const rangeFade = horizRangeOpacity(pose.x, pose.z, WORLD_SPAN);
       const targetOp = row.lifecycle * rangeFade;
       const prevOp = displayOpacity[poolIdx] ?? 0;
-      const nextOp = prevOp > 0.001 ? dampEase(prevOp, targetOp, safeDt, 0.45) : targetOp;
+      // Fast attack / slower release — appear & leave without a hard pop, and without a
+      // multi-second invisible ease-from-zero that blanked labels on the first frames.
+      const fadeTau = targetOp >= prevOp ? 0.28 : 0.55;
+      let nextOp = dampEase(prevOp, targetOp, safeDt, fadeTau);
+      if (prevOp < 1e-4 && targetOp > 0.08) {
+        nextOp = Math.max(nextOp, Math.min(targetOp, 0.12));
+      }
       displayOpacity[poolIdx] = nextOp;
 
       const mesh = syncAircraftVisual(pool, poolIdx, row.livery, row.airframe);
@@ -1226,7 +1279,7 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     const focusHash = lastFocusHash > 0 ? trackKeyFromHash01(lastFocusHash) : null;
 
     // Cap camera dt like aircraft motion so hitch frames never whip the follow cam.
-    const camDt = Math.max(0, Math.min(0.1, Number.isFinite(ctx.dt) ? ctx.dt : 1 / 60));
+    const camDt = clampMotionDt(ctx.dt);
     const out = director.step({
       dt: camDt,
       aspect: ctx.aspect,
@@ -1276,7 +1329,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     if (spectrum.mesh.visible) return;
     const horizMetres = Math.max(25_000, Math.min(180_000, lastRangeKm * 1000));
     const origin = { lat: lastReceiverLat, lon: lastReceiverLon };
-    const acInputs: AircraftLabelInput[] = [];
+    const acInputs = acInputsScratch;
+    acInputs.length = 0;
     let followedCallsign: string | undefined;
     let followedRoute: string | undefined;
 
@@ -1298,11 +1352,14 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         followedCallsign = callsign;
         followedRoute = routeLine || undefined;
       }
+      const registration =
+        liveAc?.reg && String(liveAc.reg).trim() ? String(liveAc.reg).trim() : undefined;
       acInputs.push({
         hash: rs.hash,
         callsign,
         airlineName: spec.airlineName,
         aircraftType: liveAc?.aircraftType || spec.defaultType,
+        registration,
         hudAccent: spec.hudAccent,
         x: rs.x,
         y: rs.y,

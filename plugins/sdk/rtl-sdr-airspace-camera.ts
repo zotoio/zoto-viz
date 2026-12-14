@@ -63,10 +63,11 @@ export type CameraDirectorConfig = {
 
 export const DEFAULT_DIRECTOR_CONFIG: Readonly<CameraDirectorConfig> = {
   overviewHoldS: 16,
-  followHoldS: 12,
-  transitionS: 2.5,
+  followHoldS: 14,
+  /** Long critically-damped target-switch / overview↔follow blend (3–4 s). */
+  transitionS: 3.5,
   userCooldownS: 18,
-  userResumeS: 2.8,
+  userResumeS: 3.2,
   reducedMotionTimeScale: 1.35,
   /** ~25 m above sea-level origin; scenery also clamps against DEM. */
   minCamAltY: 0.4,
@@ -132,47 +133,51 @@ type FollowShotSpec = {
 };
 
 /**
- * Close chase-cam variants: slightly behind & above, distance from
- * {@link followChaseDistanceWu} (~1.2–3× aircraft size, ~25–40% viewport height
- * for the airframe silhouette). Offsets flatten for low-altitude traffic.
+ * Shot FOV presets — orbit azimuth is continuous; these only vary FOV / lead flavour.
  */
 export const FOLLOW_SHOTS: readonly FollowShotSpec[] = [
-  { kind: "rear-quarter", back: 0.95, side: 0.18, up: 0.16, lead: 0.5, fov: 42 },
-  { kind: "high-wingman", back: 0.86, side: -0.34, up: 0.22, lead: 0.45, fov: 40 },
-  { kind: "nose-three-quarter", back: 0.84, side: 0.28, up: 0.14, lead: 0.5, fov: 41 },
-  { kind: "low-flank", back: 0.92, side: -0.32, up: 0.08, lead: 0.45, fov: 43 },
+  { kind: "rear-quarter", back: 1, side: 0, up: 0.18, lead: 0.45, fov: 42 },
+  { kind: "high-wingman", back: 1, side: 0, up: 0.22, lead: 0.4, fov: 40 },
+  { kind: "nose-three-quarter", back: 1, side: 0, up: 0.16, lead: 0.45, fov: 41 },
+  { kind: "low-flank", back: 1, side: 0, up: 0.12, lead: 0.4, fov: 43 },
 ];
 
-/** Critically-damped follow eye spring ω (rad/s) — calm lag, not bolted-on. */
-export const FOLLOW_CAM_EYE_OMEGA = 2.4;
-/** Critically-damped follow aim spring ω (rad/s). */
-export const FOLLOW_CAM_AIM_OMEGA = 3.0;
+/** Settled follow eye spring ω (rad/s) — ~2 s converge (critically damped). */
+export const FOLLOW_CAM_EYE_OMEGA = 2.0;
+/** Settled follow aim spring ω (rad/s). */
+export const FOLLOW_CAM_AIM_OMEGA = 2.4;
+/** Target-switch / to-follow eye spring ω — ~3.5–4 s calm blend, no whip. */
+export const FOLLOW_SWITCH_EYE_OMEGA = 1.05;
+export const FOLLOW_SWITCH_AIM_OMEGA = 1.25;
 
-/**
- * Minimum chase stand-off as a multiple of characteristic aircraft size.
- * Enforced on the live eye during follow *and* transitions (never under-shoot).
- */
-export const FOLLOW_CHASE_DIST_MIN_MUL = 1.2;
-/** Maximum chase stand-off as a multiple of characteristic aircraft size. */
-export const FOLLOW_CHASE_DIST_MAX_MUL = 3.0;
-/**
- * Target fill of the airframe silhouette along viewport **height** (25–40%).
- * Ideal chase distance is solved from vertical FOV, then clamped.
- */
-export const FOLLOW_CHASE_TARGET_FILL = 0.32;
-/**
- * Vertical silhouette vs characteristic length (fuselage + fin ≈ half the length).
- * Used so height-fill targeting matches on-screen aircraft height, not wing length.
- */
-export const FOLLOW_SILHOUETTE_HEIGHT_FRAC = 0.5;
-/**
- * Follow-cam terrain clearance above DEM (~50 m). Replaces the old overview-era
- * `ground + 26` wu floor that shoved low traffic to 16–40× stand-off.
- */
+/** Soft lower multiple of silhouette extent (near-plane / fill floor helper). */
+export const FOLLOW_CHASE_DIST_MIN_MUL = 1.15;
+/** Soft upper multiple of silhouette extent (not a hard framing driver). */
+export const FOLLOW_CHASE_DIST_MAX_MUL = 8.0;
+/** Mid target for projected silhouette height fill (band 0.28–0.40). */
+export const FOLLOW_CHASE_TARGET_FILL = 0.34;
+export const FOLLOW_CHASE_FILL_MIN = 0.28;
+export const FOLLOW_CHASE_FILL_MAX = 0.4;
+/** Hard cap — projected silhouette must never exceed this fraction of viewport height. */
+export const FOLLOW_CHASE_FILL_HARD_MAX = 0.6;
+/** @deprecated Silhouette now uses max(length, wingspan); retained for callers. */
+export const FOLLOW_SILHOUETTE_HEIGHT_FRAC = 1.0;
+/** Follow-cam terrain clearance above DEM (~50 m). */
 export const FOLLOW_TERRAIN_CLEARANCE_WU = 0.8;
-/** Desired aircraft screen-Y band (fraction from bottom): middle 40–60%. */
+/** Desired aircraft screen-Y band (fraction from bottom). */
 export const FOLLOW_SCREEN_Y_MIN = 0.4;
 export const FOLLOW_SCREEN_Y_MAX = 0.6;
+
+/** Full orbit period around the followed aircraft (60–90 s). */
+export const FOLLOW_ORBIT_PERIOD_S = 75;
+/** Base elevation above the aircraft (degrees). */
+export const FOLLOW_ORBIT_ELEV_BASE_DEG = 14;
+/** Gentle elevation drift amplitude (degrees). */
+export const FOLLOW_ORBIT_ELEV_DRIFT_DEG = 4;
+/** Seconds to ease orbit rate in after follow start / target switch. */
+export const FOLLOW_ORBIT_EASE_IN_S = 3.5;
+/** Minimum elevation when near terrain (degrees). */
+export const FOLLOW_LOW_ALT_ELEV_MIN_DEG = 18;
 
 /** Characteristic aircraft size in world units from visual scale × model length. */
 export function followCharacteristicSizeWu(
@@ -182,6 +187,15 @@ export function followCharacteristicSizeWu(
   const s = Number.isFinite(visualScale) && visualScale > 0 ? visualScale : 0.12;
   const ext = Number.isFinite(modelExtent) && modelExtent > 0 ? modelExtent : MODEL_JET_LENGTH;
   return Math.max(0.12, s * ext);
+}
+
+/**
+ * Projected silhouette extent: larger of model length / wingspan × visual scale.
+ * Used every frame so width-dominant or length-dominant views stay in the height band.
+ */
+export function followSilhouetteExtentWu(visualScale: number): number {
+  const s = Number.isFinite(visualScale) && visualScale > 0 ? visualScale : 0.12;
+  return Math.max(1e-4, s * Math.max(MODEL_JET_LENGTH, MODEL_JET_WINGSPAN));
 }
 
 /** Size-aware follow near clip (world units) — must stay below chase stand-off. */
@@ -225,46 +239,136 @@ export function followChaseFillFractions(
 
 /** Silhouette height fill (viewport height fraction) at a chase distance. */
 export function followSilhouetteHeightFill(
-  sizeWu: number,
+  extentWu: number,
   distWu: number,
   fovDeg: number = 42,
 ): number {
-  return followChaseFillFractions(sizeWu * FOLLOW_SILHOUETTE_HEIGHT_FRAC, distWu, fovDeg, 1).height;
+  return followChaseFillFractions(extentWu, distWu, fovDeg, 1).height;
 }
 
 /**
- * Chase-camera stand-off (world units) so the airframe silhouette fills ~25–40% of
- * viewport **height** (vertical FOV), while also keeping the wingspan inside the
- * horizontal FOV on narrow/portrait panes. Clamped to
- * {@link FOLLOW_CHASE_DIST_MIN_MUL}–{@link FOLLOW_CHASE_DIST_MAX_MUL} × size.
+ * Chase stand-off from vertical FOV so silhouette height fill sits near
+ * {@link FOLLOW_CHASE_TARGET_FILL}, never exceeding {@link FOLLOW_CHASE_FILL_HARD_MAX}.
  */
 export function followChaseDistanceWu(
-  sizeWu: number,
+  extentOrSizeWu: number,
   fovDeg: number = 42,
-  aspect: number = 16 / 9,
+  _aspect: number = 16 / 9,
 ): number {
-  const size = Math.max(1e-4, Number.isFinite(sizeWu) ? sizeWu : 1e-4);
+  const extent = Math.max(1e-4, Number.isFinite(extentOrSizeWu) ? extentOrSizeWu : 1e-4);
   const fov = Math.max(1, Number.isFinite(fovDeg) ? fovDeg : 42);
-  const asp = aspect > 0.1 && Number.isFinite(aspect) ? aspect : 16 / 9;
   const vHalf = Math.tan(((fov * Math.PI) / 180) * 0.5);
-  const hHalf = vHalf * asp;
-  const fill = Math.max(0.15, Math.min(0.5, FOLLOW_CHASE_TARGET_FILL));
-  const silH = size * FOLLOW_SILHOUETTE_HEIGHT_FRAC;
-  const idealH = silH / (2 * vHalf * fill);
-  // Portrait / narrow: push back so the real wingspan stays within ~85% of width.
-  const wingW = size * (MODEL_JET_WINGSPAN / MODEL_JET_LENGTH);
-  const idealW = wingW / (2 * hHalf * 0.85);
-  const ideal = Math.max(idealH, idealW);
-  // Near-plane safety: keep stand-off beyond the follow near clip (~0.2× size).
-  const nearClearance = followNearPlaneWu(size) * 3;
-  const lo = Math.max(size * FOLLOW_CHASE_DIST_MIN_MUL, nearClearance);
-  const hi = Math.max(lo, size * FOLLOW_CHASE_DIST_MAX_MUL);
+  const target = Math.max(FOLLOW_CHASE_FILL_MIN, Math.min(FOLLOW_CHASE_FILL_MAX, FOLLOW_CHASE_TARGET_FILL));
+  const ideal = extent / (2 * vHalf * target);
+  // Hard upper fill bound → minimum distance (never cut off at top).
+  const minForHard = extent / (2 * vHalf * FOLLOW_CHASE_FILL_HARD_MAX);
+  const nearClearance = followNearPlaneWu(extent) * 3;
+  const lo = Math.max(extent * FOLLOW_CHASE_DIST_MIN_MUL, nearClearance, minForHard);
+  const hi = Math.max(lo, extent * FOLLOW_CHASE_DIST_MAX_MUL);
   return Math.max(lo, Math.min(hi, ideal));
 }
 
+/** Full orbit period in seconds (scaled up under reduced motion). */
+export function followOrbitPeriodS(reducedMotion: boolean = false): number {
+  return Math.max(60, FOLLOW_ORBIT_PERIOD_S) * (reducedMotion ? 1.35 : 1);
+}
+
+/** Instantaneous orbit rate in deg/s after ease-in (0 at switch → full rate when settled). */
+export function followOrbitRateDegPerS(orbitEase01: number = 1, reducedMotion: boolean = false): number {
+  const ease = Math.max(0, Math.min(1, Number.isFinite(orbitEase01) ? orbitEase01 : 1));
+  return (360 / followOrbitPeriodS(reducedMotion)) * ease;
+}
+
 /**
- * Push / pull an eye point onto the chase stand-off band around an aircraft.
- * Always respects {@link FOLLOW_CHASE_DIST_MIN_MUL}; soft-caps the max band.
+ * Advance heading-relative orbit azimuth by integrating the eased rate.
+ * Keeps angular velocity ≤ full cruise rate so target-switch easing never whips.
+ */
+export function stepFollowOrbitAzimuthDeg(
+  azimuthDeg: number,
+  dt: number,
+  orbitEase01: number = 1,
+  reducedMotion: boolean = false,
+): number {
+  const az = Number.isFinite(azimuthDeg) ? azimuthDeg : 0;
+  const step = Math.max(0, Number.isFinite(dt) ? dt : 0) * followOrbitRateDegPerS(orbitEase01, reducedMotion);
+  return az + step;
+}
+
+/**
+ * Orbit elevation (with gentle drift) for a heading-relative azimuth.
+ * Azimuth is degrees around the aircraft; one elev cycle per full revolution.
+ */
+export function followOrbitAnglesDeg(
+  orbitAzimuthDeg: number,
+  reducedMotion: boolean = false,
+): { azimuthDeg: number; elevationDeg: number } {
+  const az = ((Number.isFinite(orbitAzimuthDeg) ? orbitAzimuthDeg : 0) % 360 + 360) % 360;
+  const elevDrift =
+    Math.sin((az * Math.PI) / 180) * FOLLOW_ORBIT_ELEV_DRIFT_DEG * (reducedMotion ? 0.4 : 1);
+  const elevationDeg = FOLLOW_ORBIT_ELEV_BASE_DEG + elevDrift;
+  return { azimuthDeg: az, elevationDeg };
+}
+
+export type FollowFramingSolution = {
+  distanceWu: number;
+  azimuthDeg: number;
+  elevationDeg: number;
+  extentWu: number;
+  heightFill: number;
+  fovDeg: number;
+};
+
+/**
+ * Per-frame framing solver: silhouette extent + vFOV → distance in the 0.28–0.40
+ * height band (hard ≤0.6), with orbit azimuth/elevation. Low altitude raises
+ * elevation to clear terrain instead of pushing distance out.
+ */
+export function solveFollowFraming(
+  ac: Pick<TrackedAircraft, "y" | "visualScale">,
+  shotKind: FollowShotKind,
+  orbitAzimuthDeg: number,
+  viewAspect: number | undefined,
+  eyeFloorY: number,
+  reducedMotion: boolean = false,
+): FollowFramingSolution {
+  const spec = FOLLOW_SHOTS.find((s) => s.kind === shotKind) ?? FOLLOW_SHOTS[0]!;
+  const aspect =
+    viewAspect !== undefined && Number.isFinite(viewAspect) && viewAspect > 0.1 ? viewAspect : 16 / 9;
+  const narrowBoost = aspect < 1.35 ? Math.min(10, (1.35 - Math.max(0.55, aspect)) * 14) : 0;
+  const fovDeg = Math.min(52, spec.fov + narrowBoost);
+  const extentWu = followSilhouetteExtentWu(ac.visualScale);
+  let distanceWu = followChaseDistanceWu(extentWu, fovDeg, aspect);
+  const orbit = followOrbitAnglesDeg(orbitAzimuthDeg, reducedMotion);
+  let elevationDeg = orbit.elevationDeg;
+
+  // Near terrain: raise elevation angle so the eye clears the floor at the same distance.
+  const sinNeed = (eyeFloorY - ac.y) / Math.max(distanceWu, 1e-4);
+  if (sinNeed > Math.sin((FOLLOW_LOW_ALT_ELEV_MIN_DEG * Math.PI) / 180)) {
+    const clamped = Math.max(-0.95, Math.min(0.95, sinNeed));
+    elevationDeg = Math.max(elevationDeg, FOLLOW_LOW_ALT_ELEV_MIN_DEG, (Math.asin(clamped) * 180) / Math.PI);
+  } else if (ac.y - eyeFloorY < distanceWu * 0.35) {
+    elevationDeg = Math.max(elevationDeg, FOLLOW_LOW_ALT_ELEV_MIN_DEG);
+  }
+
+  // Recompute fill after distance; enforce hard max by pushing out if needed.
+  let heightFill = followSilhouetteHeightFill(extentWu, distanceWu, fovDeg);
+  if (heightFill > FOLLOW_CHASE_FILL_HARD_MAX) {
+    distanceWu = extentWu / (2 * Math.tan(((fovDeg * Math.PI) / 180) * 0.5) * FOLLOW_CHASE_FILL_HARD_MAX);
+    heightFill = followSilhouetteHeightFill(extentWu, distanceWu, fovDeg);
+  }
+
+  return {
+    distanceWu,
+    azimuthDeg: orbit.azimuthDeg,
+    elevationDeg,
+    extentWu,
+    heightFill,
+    fovDeg,
+  };
+}
+
+/**
+ * Soft stand-off clamp used by the director when springs overshoot the hard fill floor.
  */
 export function clampFollowEyeToStandOff(
   eye: [number, number, number],
@@ -272,11 +376,9 @@ export function clampFollowEyeToStandOff(
   floorY: number,
   maxMul: number = FOLLOW_CHASE_DIST_MAX_MUL,
 ): [number, number, number] {
-  const size = followCharacteristicSizeWu(ac.visualScale);
-  const minD = size * FOLLOW_CHASE_DIST_MIN_MUL;
-  const maxD = Number.isFinite(maxMul)
-    ? size * Math.max(FOLLOW_CHASE_DIST_MIN_MUL, maxMul)
-    : Number.POSITIVE_INFINITY;
+  const extent = followSilhouetteExtentWu(ac.visualScale);
+  const minD = followChaseDistanceWu(extent, 42, 16 / 9) * 0.92;
+  const maxD = Number.isFinite(maxMul) ? extent * Math.max(2, maxMul) : Number.POSITIVE_INFINITY;
   let ex = eye[0];
   let ey = eye[1];
   let ez = eye[2];
@@ -285,8 +387,7 @@ export function clampFollowEyeToStandOff(
   let dz = ez - ac.z;
   let dist = Math.hypot(dx, dy, dz);
   if (dist < 1e-6) {
-    // Degenerate: place behind along -X.
-    return [ac.x - minD, Math.max(floorY, ac.y + minD * 0.08), ac.z];
+    return [ac.x - minD, Math.max(floorY, ac.y + minD * 0.15), ac.z];
   }
   if (dist < minD) {
     const s = minD / dist;
@@ -313,7 +414,6 @@ export function clampFollowEyeToStandOff(
     dy = ey - ac.y;
     dz = ez - ac.z;
     dist = Math.hypot(dx, dy, dz);
-    // Floor lift can shrink horizontal radius — restore min stand-off in XZ.
     if (dist < minD) {
       const horiz = Math.hypot(dx, dz);
       const need = Math.sqrt(Math.max(1e-8, minD * minD - dy * dy));
@@ -488,76 +588,67 @@ export function computeOverviewPose(
 }
 
 /**
- * Desired close chase-cam pose for a single smoothed aircraft: slightly behind & above
- * (or rear/side-level when low), stand-off from {@link followChaseDistanceWu}, with the
- * aim ray through the airframe so it sits in the middle 40–60% of the frame.
+ * Desired follow pose: continuous heading-relative orbit at framing distance,
+ * elevation cleared for terrain, aim through the airframe (centred 40–60% screen Y).
+ *
+ * @param orbitAzimuthDeg Heading-relative orbit azimuth in degrees (director integrates rate).
  */
 export function computeFollowPose(
   ac: TrackedAircraft,
   shotKind: FollowShotKind,
-  holdElapsed: number,
+  orbitAzimuthDeg: number,
   reducedMotion: boolean,
   viewAspect: number | undefined,
   minCamAltY = DEFAULT_DIRECTOR_CONFIG.minCamAltY,
 ): { position: [number, number, number]; target: [number, number, number]; fov: number; near: number } {
   const spec = FOLLOW_SHOTS.find((s) => s.kind === shotKind) ?? FOLLOW_SHOTS[0]!;
-  const aspect =
-    viewAspect !== undefined && Number.isFinite(viewAspect) && viewAspect > 0.1 ? viewAspect : 16 / 9;
-
-  const sizeWu = followCharacteristicSizeWu(ac.visualScale);
-  // Caller passes an absolute eye floor (director: DEM + {@link FOLLOW_TERRAIN_CLEARANCE_WU}).
   const eyeFloor = Number.isFinite(minCamAltY) ? minCamAltY : DEFAULT_DIRECTOR_CONFIG.minCamAltY;
+  const framing = solveFollowFraming(
+    ac,
+    shotKind,
+    orbitAzimuthDeg,
+    viewAspect,
+    eyeFloor,
+    reducedMotion,
+  );
 
-  const narrowBoost = aspect < 1.35 ? Math.min(10, (1.35 - Math.max(0.55, aspect)) * 14) : 0;
-  const fov = Math.min(52, spec.fov + narrowBoost);
-  const chaseDist = followChaseDistanceWu(sizeWu, fov, aspect);
+  const { fwdHoriz } = aircraftBasisFromHeading(ac.heading, ac.pitch);
+  // Orbit azimuth relative to heading: 0° = behind the tail, then continuous 360°.
+  const elevRad = (framing.elevationDeg * Math.PI) / 180;
+  const cosE = Math.cos(elevRad);
+  const sinE = Math.sin(elevRad);
+  const worldAz = ((ac.heading + 180 + framing.azimuthDeg) * Math.PI) / 180;
+  const horizX = Math.sin(worldAz);
+  const horizZ = -Math.cos(worldAz);
 
-  // Low traffic: flatten elevation and bias to side/rear-level so the floor cannot
-  // shove the eye 16–40× above the airframe.
-  const room = ac.y - eyeFloor;
-  const lowFactor = Math.max(0, Math.min(1, room / Math.max(sizeWu * 2.5, chaseDist * 0.55)));
+  let ex = ac.x + horizX * framing.distanceWu * cosE;
+  let ey = ac.y + framing.distanceWu * sinE;
+  let ez = ac.z + horizZ * framing.distanceWu * cosE;
+  if (ey < eyeFloor) {
+    ey = eyeFloor;
+    // Keep distance: expand horizontal radius when elevation was forced by terrain.
+    const dy = ey - ac.y;
+    const horizNeed = Math.sqrt(Math.max(1e-8, framing.distanceWu * framing.distanceWu - dy * dy));
+    ex = ac.x + horizX * horizNeed;
+    ez = ac.z + horizZ * horizNeed;
+  }
 
-  const breathScale = reducedMotion ? 0.15 : 1.0;
-  const swayAngle = Math.sin(holdElapsed * 0.18) * 0.018 * breathScale * (0.4 + 0.6 * lowFactor);
-  const vertFloat =
-    Math.sin(holdElapsed * 0.24 + 0.7) * 0.025 * chaseDist * breathScale * lowFactor;
-  const rollSympathy =
-    ((ac.roll * Math.PI) / 180) * 0.06 * chaseDist * (reducedMotion ? 0.3 : 1.0) * lowFactor;
-
-  const cosS = Math.cos(swayAngle);
-  const sinS = Math.sin(swayAngle);
-  const upFrac = spec.up * (0.12 + 0.88 * lowFactor);
-  const sideFrac = spec.side * (1.0 + 0.35 * (1 - lowFactor));
-  const rawBack = spec.back * chaseDist;
-  const rawSide = sideFrac * chaseDist;
-  const rotBack = rawBack * cosS - rawSide * sinS;
-  const rotSide = rawBack * sinS + rawSide * cosS;
-  const upOff = Math.max(0.02 * chaseDist, Math.min(0.22 * chaseDist, upFrac * chaseDist));
-
-  const { fwdHoriz, fwd3, right } = aircraftBasisFromHeading(ac.heading, ac.pitch);
-
-  let ex = ac.x - fwdHoriz[0] * rotBack + right[0] * rotSide;
-  let ey = ac.y + upOff + vertFloat + Math.abs(rollSympathy) * 0.2;
-  let ez = ac.z - fwdHoriz[2] * rotBack + right[2] * rotSide;
-  [ex, ey, ez] = clampFollowEyeToStandOff([ex, ey, ez], ac, eyeFloor, FOLLOW_CHASE_DIST_MAX_MUL);
-
-  // Aim through the aircraft along the eye→ac ray (keeps subject centred at ~50%
-  // screen Y) with a small forward lead so the chase still reads motion.
-  const lead = Math.max(0.25 * sizeWu, spec.lead * sizeWu);
+  // Aim through the aircraft for optical centre; slight lead along heading.
+  const lead = Math.max(0.2 * framing.extentWu, spec.lead * framing.extentWu);
   const toAcX = ac.x - ex;
   const toAcY = ac.y - ey;
   const toAcZ = ac.z - ez;
   const toAcDist = Math.max(1e-4, Math.hypot(toAcX, toAcY, toAcZ));
   const ahead = 1 + lead / toAcDist;
-  const ax = ex + toAcX * ahead + fwdHoriz[0] * lead * 0.2;
+  const ax = ex + toAcX * ahead + fwdHoriz[0] * lead * 0.15;
   const ay = ey + toAcY * ahead;
-  const az = ez + toAcZ * ahead + fwdHoriz[2] * lead * 0.2;
+  const az = ez + toAcZ * ahead + fwdHoriz[2] * lead * 0.15;
 
   return {
     position: [ex, ey, ez],
     target: [ax, ay, az],
-    fov,
-    near: followNearPlaneWu(sizeWu),
+    fov: framing.fovDeg,
+    near: followNearPlaneWu(framing.extentWu),
   };
 }
 
@@ -593,6 +684,12 @@ export class AirspaceCameraDirector {
   private fov = 46;
   private fovV = 0;
   private followWeight = 0;
+  /** Seconds since current follow target / shot became active (orbit ease-in). */
+  private orbitEaseElapsed = 0;
+  /** Heading-relative orbit azimuth (degrees), rate-integrated each follow frame. */
+  private orbitAzimuthDeg = 0;
+  /** Last followed aircraft world position — used to carry translation into eye/aim. */
+  private followAnchor: [number, number, number] | null = null;
 
   private transFrom: PoseSnap = {
     eye: [0, 720, 1460],
@@ -638,7 +735,48 @@ export class AirspaceCameraDirector {
     this.aimV[0] = this.aimV[1] = this.aimV[2] = 0;
     this.fovV = 0;
     this.followWeight = 0;
+    this.orbitEaseElapsed = 0;
+    this.orbitAzimuthDeg = 0;
+    this.followAnchor = null;
     this.overviewYawAccum = 0;
+  }
+
+  /** Integrate orbit azimuth for this frame (eased rate; no whip above cruise). */
+  private advanceOrbit(dt: number, reducedMotion: boolean): void {
+    this.orbitEaseElapsed += dt;
+    this.orbitAzimuthDeg = stepFollowOrbitAzimuthDeg(
+      this.orbitAzimuthDeg,
+      dt,
+      this.orbitEase01(),
+      reducedMotion,
+    );
+  }
+
+  /**
+   * Carry aircraft translation into the live eye/aim before world-space springs.
+   * Without this, independent eye/aim lag on a moving subject drifts the look
+   * axis off the airframe (especially once the orbit sits alongside / ahead).
+   */
+  private carryFollowSubjectMotion(ac: TrackedAircraft): void {
+    if (this.followAnchor) {
+      const dx = ac.x - this.followAnchor[0];
+      const dy = ac.y - this.followAnchor[1];
+      const dz = ac.z - this.followAnchor[2];
+      if (dx !== 0 || dy !== 0 || dz !== 0) {
+        this.eye[0] += dx;
+        this.eye[1] += dy;
+        this.eye[2] += dz;
+        this.aim[0] += dx;
+        this.aim[1] += dy;
+        this.aim[2] += dz;
+      }
+    }
+    this.followAnchor = [ac.x, ac.y, ac.z];
+  }
+
+  /** Orbit rate ease 0→1 after follow start / target switch. */
+  private orbitEase01(): number {
+    return smootherstep(this.orbitEaseElapsed / Math.max(0.05, FOLLOW_ORBIT_EASE_IN_S));
   }
 
   private snapshotCurrent(): PoseSnap {
@@ -673,7 +811,7 @@ export class AirspaceCameraDirector {
   ): number {
     const followNear =
       followedAc !== undefined
-        ? followNearPlaneWu(followCharacteristicSizeWu(followedAc.visualScale))
+        ? followNearPlaneWu(followSilhouetteExtentWu(followedAc.visualScale))
         : 0.12;
     const w = Math.max(0, Math.min(1, this.followWeight));
     let near = lerp(overviewNear, followNear, w);
@@ -691,33 +829,42 @@ export class AirspaceCameraDirector {
   }
 
   /**
-   * Keep the live eye outside {@link FOLLOW_CHASE_DIST_MIN_MUL}× size whenever a
-   * subject is followed — including mid-transition / target-switch frames.
-   * Does not apply a max clamp (that would teleport overview→follow blends).
+   * Soft hard-fill floor: if springs overshoot closer than the 0.6 height-fill
+   * distance, ease the eye out without teleporting during far overview blends.
    */
-  private enforceFollowMinStandOff(followedAc: TrackedAircraft, floorY: number): void {
+  private enforceFollowFillFloor(followedAc: TrackedAircraft, floorY: number): void {
+    const extent = followSilhouetteExtentWu(followedAc.visualScale);
+    const minD = followChaseDistanceWu(extent, this.fov || 42, 16 / 9) * 0.9;
+    const dist = Math.hypot(
+      this.eye[0] - followedAc.x,
+      this.eye[1] - followedAc.y,
+      this.eye[2] - followedAc.z,
+    );
+    // Only engage when already near the chase sphere (avoid yanking overview→follow).
+    if (dist > minD * 3 || dist >= minD) {
+      if (this.eye[1] < floorY) {
+        this.eye[1] = floorY;
+        if (this.eyeV[1] < 0) this.eyeV[1] = 0;
+      }
+      return;
+    }
     const next = clampFollowEyeToStandOff(
       [this.eye[0], this.eye[1], this.eye[2]],
       followedAc,
       floorY,
       Number.POSITIVE_INFINITY,
     );
-    const moved =
-      next[0] !== this.eye[0] || next[1] !== this.eye[1] || next[2] !== this.eye[2];
     this.eye[0] = next[0];
     this.eye[1] = next[1];
     this.eye[2] = next[2];
-    if (moved) {
-      // Kill inward velocity so the spring cannot re-penetrate the min sphere.
-      const inward =
-        this.eyeV[0] * (followedAc.x - this.eye[0]) +
-        this.eyeV[1] * (followedAc.y - this.eye[1]) +
-        this.eyeV[2] * (followedAc.z - this.eye[2]);
-      if (inward > 0) {
-        this.eyeV[0] = 0;
-        this.eyeV[1] = 0;
-        this.eyeV[2] = 0;
-      }
+    const inward =
+      this.eyeV[0] * (followedAc.x - this.eye[0]) +
+      this.eyeV[1] * (followedAc.y - this.eye[1]) +
+      this.eyeV[2] * (followedAc.z - this.eye[2]);
+    if (inward > 0) {
+      this.eyeV[0] *= 0.3;
+      this.eyeV[1] *= 0.3;
+      this.eyeV[2] *= 0.3;
     }
   }
 
@@ -767,11 +914,15 @@ export class AirspaceCameraDirector {
     this.lastFollowedHash = target.hash;
     this.phase = "to-follow";
     this.phaseElapsed = 0;
+    this.orbitEaseElapsed = 0;
+    // Fresh anchor — do not carry the previous subject's translation onto the new one.
+    this.followAnchor = null;
   }
 
   private enterToOverview(): void {
     this.transFrom = this.snapshotCurrent();
     this.followedHash = null;
+    this.followAnchor = null;
     this.phase = "to-overview";
     this.phaseElapsed = 0;
   }
@@ -854,9 +1005,12 @@ export class AirspaceCameraDirector {
           this.followShotCount += 1;
         }
         this.resumeTargetPhase = chosen ? "follow" : "overview";
+        this.orbitEaseElapsed = 0;
+        this.followAnchor = null;
       } else {
         this.followedHash = null;
         this.resumeTargetPhase = "overview";
+        this.followAnchor = null;
       }
       this.phase = "user-resume";
       this.phaseElapsed = 0;
@@ -945,31 +1099,39 @@ export class AirspaceCameraDirector {
     // 4. Advance active director phase.
     if (this.phase === "user-resume") {
       this.phaseElapsed += dt;
-      const u = smootherstep(this.phaseElapsed / Math.max(0.05, resumeS));
       const wantFollow = this.resumeTargetPhase === "follow" && allowFollow && followedAc !== undefined;
-      const goal = wantFollow
-        ? computeFollowPose(
-            followedAc!,
-            shotKind,
-            0,
-            input.reducedMotion,
-            input.aspect,
-            minAltAt(followedAc!.x, followedAc!.z),
-          )
-        : overviewPose;
-      const gx = lerp(this.transFrom.eye[0], goal.position[0], u);
-      const gz = lerp(this.transFrom.eye[2], goal.position[2], u);
-      const gy = Math.max(minAltAt(gx, gz), lerp(this.transFrom.eye[1], goal.position[1], u));
-      const ax = lerp(this.transFrom.aim[0], goal.target[0], u);
-      const ay = lerp(this.transFrom.aim[1], goal.target[1], u);
-      const az = lerp(this.transFrom.aim[2], goal.target[2], u);
-      const gf = lerp(this.transFrom.fov, goal.fov, u);
-      // Spring-track the blended resume goal so velocities carry into follow/overview.
-      this.stepSprings([gx, gy, gz], [ax, ay, az], gf, 2.4 * motionDamp, 2.8 * motionDamp, dt);
       if (wantFollow && followedAc) {
-        this.enforceFollowMinStandOff(followedAc, minAltAt(this.eye[0], this.eye[2]));
+        this.advanceOrbit(dt, input.reducedMotion);
+        this.carryFollowSubjectMotion(followedAc);
+        const desired = computeFollowPose(
+          followedAc,
+          shotKind,
+          this.orbitAzimuthDeg,
+          input.reducedMotion,
+          input.aspect,
+          minAltAt(followedAc.x, followedAc.z),
+        );
+        this.stepSprings(
+          desired.position,
+          desired.target,
+          desired.fov,
+          FOLLOW_SWITCH_EYE_OMEGA * motionDamp,
+          FOLLOW_SWITCH_AIM_OMEGA * motionDamp,
+          dt,
+        );
+        this.enforceFollowFillFloor(followedAc, minAltAt(this.eye[0], this.eye[2]));
+        this.followWeight = Math.min(1, this.phaseElapsed / Math.max(0.05, resumeS));
+      } else {
+        this.stepSprings(
+          overviewPose.position,
+          overviewPose.target,
+          overviewPose.fov,
+          FOLLOW_SWITCH_EYE_OMEGA * motionDamp,
+          FOLLOW_SWITCH_AIM_OMEGA * motionDamp,
+          dt,
+        );
+        this.followWeight = Math.max(0, 1 - this.phaseElapsed / Math.max(0.05, resumeS));
       }
-      this.followWeight = wantFollow ? u : 0;
       if (this.phaseElapsed >= resumeS) {
         this.phase = wantFollow ? "follow" : "overview";
         this.phaseElapsed = 0;
@@ -997,26 +1159,27 @@ export class AirspaceCameraDirector {
       }
     } else if (this.phase === "to-follow" && followedAc) {
       this.phaseElapsed += dt;
-      const u = smootherstep(this.phaseElapsed / Math.max(0.05, transitionS));
+      this.advanceOrbit(dt, input.reducedMotion);
+      this.carryFollowSubjectMotion(followedAc);
       const desired = computeFollowPose(
         followedAc,
         shotKind,
-        0,
+        this.orbitAzimuthDeg,
         input.reducedMotion,
         input.aspect,
         minAltAt(followedAc.x, followedAc.z),
       );
-      const gx = lerp(this.transFrom.eye[0], desired.position[0], u);
-      const gz = lerp(this.transFrom.eye[2], desired.position[2], u);
-      const gy = Math.max(minAltAt(gx, gz), lerp(this.transFrom.eye[1], desired.position[1], u));
-      const ax = lerp(this.transFrom.aim[0], desired.target[0], u);
-      const ay = lerp(this.transFrom.aim[1], desired.target[1], u);
-      const az = lerp(this.transFrom.aim[2], desired.target[2], u);
-      const gf = lerp(this.transFrom.fov, desired.fov, u);
-      // Critically-damped springs toward the moving blend — no hard snaps, velocities preserved into follow.
-      this.stepSprings([gx, gy, gz], [ax, ay, az], gf, 2.6 * motionDamp, 3.0 * motionDamp, dt);
-      this.enforceFollowMinStandOff(followedAc, minAltAt(this.eye[0], this.eye[2]));
-      this.followWeight = u;
+      // Pure critically-damped blend toward the moving chase pose — no position lerp whip.
+      this.stepSprings(
+        desired.position,
+        desired.target,
+        desired.fov,
+        FOLLOW_SWITCH_EYE_OMEGA * motionDamp,
+        FOLLOW_SWITCH_AIM_OMEGA * motionDamp,
+        dt,
+      );
+      this.enforceFollowFillFloor(followedAc, minAltAt(this.eye[0], this.eye[2]));
+      this.followWeight = Math.min(1, this.phaseElapsed / Math.max(0.05, transitionS));
 
       if (this.phaseElapsed >= transitionS) {
         this.phase = "follow";
@@ -1024,16 +1187,17 @@ export class AirspaceCameraDirector {
       }
     } else if (this.phase === "follow" && followedAc) {
       this.phaseElapsed += dt;
+      this.advanceOrbit(dt, input.reducedMotion);
+      this.carryFollowSubjectMotion(followedAc);
       this.followWeight = 1;
       const desired = computeFollowPose(
         followedAc,
         shotKind,
-        this.phaseElapsed,
+        this.orbitAzimuthDeg,
         input.reducedMotion,
         input.aspect,
         minAltAt(followedAc.x, followedAc.z),
       );
-      // Soft critically-damped follow springs: calm lag, frame-rate independent.
       this.stepSprings(
         desired.position,
         desired.target,
@@ -1042,9 +1206,7 @@ export class AirspaceCameraDirector {
         FOLLOW_CAM_AIM_OMEGA * motionDamp,
         dt,
       );
-      const floorY = minAltAt(this.eye[0], this.eye[2]);
-      // Min only — springs pull toward the chase pose; never yank with a max clamp.
-      this.enforceFollowMinStandOff(followedAc, floorY);
+      this.enforceFollowFillFloor(followedAc, minAltAt(this.eye[0], this.eye[2]));
       if (!pinnedAc && this.phaseElapsed >= followHoldS) {
         if (input.cameraMode === "follow") {
           const next = this.pickNextAircraft(candidates, this.followedHash);
@@ -1059,16 +1221,15 @@ export class AirspaceCameraDirector {
       }
     } else if (this.phase === "to-overview") {
       this.phaseElapsed += dt;
-      const u = smootherstep(this.phaseElapsed / Math.max(0.05, transitionS));
-      const gx = lerp(this.transFrom.eye[0], overviewPose.position[0], u);
-      const gz = lerp(this.transFrom.eye[2], overviewPose.position[2], u);
-      const gy = Math.max(minAltAt(gx, gz), lerp(this.transFrom.eye[1], overviewPose.position[1], u));
-      const ax = lerp(this.transFrom.aim[0], overviewPose.target[0], u);
-      const ay = lerp(this.transFrom.aim[1], overviewPose.target[1], u);
-      const az = lerp(this.transFrom.aim[2], overviewPose.target[2], u);
-      const gf = lerp(this.transFrom.fov, overviewPose.fov, u);
-      this.stepSprings([gx, gy, gz], [ax, ay, az], gf, 2.2 * motionDamp, 2.5 * motionDamp, dt);
-      this.followWeight = 1 - u;
+      this.stepSprings(
+        overviewPose.position,
+        overviewPose.target,
+        overviewPose.fov,
+        FOLLOW_SWITCH_EYE_OMEGA * motionDamp,
+        FOLLOW_SWITCH_AIM_OMEGA * motionDamp,
+        dt,
+      );
+      this.followWeight = Math.max(0, 1 - this.phaseElapsed / Math.max(0.05, transitionS));
 
       if (this.phaseElapsed >= transitionS) {
         this.phase = "overview";

@@ -5,6 +5,9 @@ export const RS_WORLD_SPAN = 800;
 /** Minimum world Y clearance above terrain relief for aircraft (legacy overview padding). */
 export const RS_ALT_BASE_Y = 22;
 
+/** Mean Earth radius (IUGG / WGS84 spherical mean), metres. */
+export const RS_EARTH_MEAN_RADIUS_M = 6_371_000;
+
 /**
  * Shared modest vertical scale for DEM relief and aircraft altitude.
  * 1.0 = true geometric metres; 0.85 keeps Blue Mountains readable without
@@ -22,11 +25,11 @@ export const RS_FT_TO_METRES = 0.3048;
 export const RS_VERT_SCENE_METRES = 14_000;
 
 /**
- * Effective planetary curvature radius in world units (~3.6× gentle planetary exaggeration so
- * Earth's curved horizon limb is unmistakably visible from overview & follow cameras while
- * keeping the 50 km inner radar basin natural with ~11.4 u drop at 50 km).
+ * Curvature exaggeration relative to true Earth. Cap at 1.0 — anything above invents a
+ * bowling-ball horizon from aircraft / overview altitudes. Kept as a named constant so a
+ * future artistic nudge can be discussed without hunting magic numbers.
  */
-export const RS_EARTH_CURV_RADIUS_WORLD = 28_000;
+export const RS_EARTH_CURVATURE_EXAGGERATION = 1.0;
 
 /** Metres per world unit (50,000 m / 800 u = 62.5 m/u) at the default radar span. */
 export const RS_METRES_PER_WORLD_UNIT = RS_HORIZ_METRES / RS_WORLD_SPAN;
@@ -38,9 +41,20 @@ export const RS_WORLD_UNITS_PER_METRE = RS_WORLD_SPAN / RS_HORIZ_METRES;
 export const RS_GEAR_CLEARANCE_METRES = 1.8;
 
 /**
+ * Effective planetary curvature radius in world units from real Earth radius and the shared
+ * metres-per-world-unit scale (`6_371_000 / 62.5 ≈ 101_936`). With exaggeration capped at 1.0
+ * the 50 km radar basin drops only ~3.1 wu — almost flat from aircraft altitudes.
+ */
+export const RS_EARTH_CURV_RADIUS_WORLD =
+  RS_EARTH_MEAN_RADIUS_M /
+  RS_METRES_PER_WORLD_UNIT /
+  Math.max(1e-6, Math.min(1, RS_EARTH_CURVATURE_EXAGGERATION));
+
+/**
  * Parabolic Earth curvature drop in world Y units (`<= 0`) at horizontal world offset `(worldX, worldZ)`
- * from the active receiver origin. Shared by curved satellite Earth rings, radar rings, aircraft
- * altitude heights, drop-lines, ground footprints, and town label stalks.
+ * from the active receiver origin. Matches the small-angle sphere formula `drop = −r² / (2R)`
+ * with `R = RS_EARTH_CURV_RADIUS_WORLD`. Shared by curved satellite Earth rings, radar rings,
+ * aircraft altitude heights, drop-lines, ground footprints, and town label stalks.
  */
 export function earthCurvatureDropWorld(worldX: number, worldZ: number): number {
   const x = Number.isFinite(worldX) ? worldX : 0;
@@ -58,6 +72,65 @@ export function earthCurvatureNormal(worldX: number, worldZ: number): [number, n
   const nz = z / RS_EARTH_CURV_RADIUS_WORLD;
   const len = Math.hypot(nx, 1, nz) || 1;
   return [nx / len, 1 / len, nz / len];
+}
+
+/**
+ * Geometric horizon distance (metres) for an eye height above a sphere of radius `earthRadiusM`.
+ * `sqrt(h·(2R + h))` — used to size the far terrain / horizon skirt.
+ */
+export function geometricHorizonMetres(
+  eyeHeightM: number,
+  earthRadiusM: number = RS_EARTH_MEAN_RADIUS_M,
+): number {
+  const h = Math.max(0, Number.isFinite(eyeHeightM) ? eyeHeightM : 0);
+  const R = Math.max(1, Number.isFinite(earthRadiusM) ? earthRadiusM : RS_EARTH_MEAN_RADIUS_M);
+  return Math.sqrt(h * (2 * R + h));
+}
+
+/** World-unit horizon distance for an eye height in metres (default-span metres-per-wu scale). */
+export function geometricHorizonWorld(
+  eyeHeightM: number,
+  earthRadiusM: number = RS_EARTH_MEAN_RADIUS_M,
+): number {
+  return geometricHorizonMetres(eyeHeightM, earthRadiusM) / RS_METRES_PER_WORLD_UNIT;
+}
+
+/** LOD ring identifiers for concentric satellite / DEM terrain. */
+export type EarthLodRingId = "near" | "mid" | "far" | "skirt";
+
+export type EarthLodRingSpec = {
+  id: EarthLodRingId;
+  /** Preferred WebMercator zoom (higher = sharper). */
+  targetZoom: number;
+  /** Square coverage diameter in metres centred on the receiver. */
+  spanM: number;
+  /** Hard tile budget (`across²`) — zoom drops if the preferred level would exceed this. */
+  maxTiles: number;
+  /** Soft documentation floor; {@link pickEarthZoom} may go lower at polar latitudes. */
+  minZoom: number;
+};
+
+/**
+ * Concentric LOD rings: z13 near harbour detail, z11 regional, z9 toward the horizon,
+ * plus a low-detail skirt that reaches cruise-altitude geometric horizon (~±600 km).
+ */
+export const EARTH_LOD_RINGS: Readonly<Record<EarthLodRingId, EarthLodRingSpec>> = {
+  near: { id: "near", targetZoom: 13, spanM: 40_000, maxTiles: 121, minZoom: 11 },
+  mid: { id: "mid", targetZoom: 11, spanM: 160_000, maxTiles: 121, minZoom: 9 },
+  far: { id: "far", targetZoom: 9, spanM: 500_000, maxTiles: 81, minZoom: 7 },
+  skirt: { id: "skirt", targetZoom: 6, spanM: 1_200_000, maxTiles: 16, minZoom: 4 },
+};
+
+/**
+ * Pick the WebMercator zoom for a LOD ring: keep `targetZoom` when it fits `maxTiles`,
+ * otherwise fall back to {@link pickEarthZoom}.
+ */
+export function selectEarthLodZoom(lat: number, ring: EarthLodRingSpec | EarthLodRingId): number {
+  const spec = typeof ring === "string" ? EARTH_LOD_RINGS[ring] : ring;
+  const mpp = metresPerPixel(lat, spec.targetZoom);
+  const tilesAcross = Math.ceil(spec.spanM / (mpp * 256)) + 1;
+  if (tilesAcross * tilesAcross <= spec.maxTiles) return spec.targetZoom;
+  return pickEarthZoom(lat, spec.spanM, spec.maxTiles, spec.minZoom);
 }
 
 /** True geometric altitude in metres (MSL / geometric), ignoring world projection. */
