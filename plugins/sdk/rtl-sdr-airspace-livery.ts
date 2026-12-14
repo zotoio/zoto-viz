@@ -4,7 +4,7 @@
  * Slot divisor for packing liveryId into a Float32 UBO field (`liveryId / RS_LIVERY_COUNT`).
  * Must equal `RS_LIVERY_MAX_ID` so id 0..MAX round-trip via `Math.round(v * COUNT)`.
  */
-export const RS_LIVERY_MAX_ID = 54;
+export const RS_LIVERY_MAX_ID = 55;
 export const RS_LIVERY_COUNT = RS_LIVERY_MAX_ID;
 
 /** Stable numeric ids — keep 0..10 identical to the historical Sydney-core set for packed-slot continuity. */
@@ -64,6 +64,8 @@ export enum LiveryId {
   Hawaiian = 52,
   Allegiant = 53,
   RegionalExpressLink = 54,
+  /** Scoot (Singapore low-cost; ICAO TGW) — common SYD/MEL/SIN traffic. */
+  Scoot = 55,
 }
 
 export enum AirframeClass {
@@ -121,8 +123,10 @@ const DEFAULT_LIVERIES: Record<LiveryId, LiveryRow> = {
     airlineName: "Commercial Airliner",
     defaultType: "B738",
     titleText: "AIRLINE",
+    // Use the text emblem path (not stripe+overlay) so Default gets the same
+    // dual-map LTR treatment as Virgin / AirAsia / Scoot.
     tailText: "AIR",
-    tailEmblem: "stripe",
+    tailEmblem: "text",
     fuselage: "#eff3f8",
     tail: "#2c5f8a",
     accent: "#5aa8e8",
@@ -1113,6 +1117,25 @@ const DEFAULT_LIVERIES: Record<LiveryId, LiveryRow> = {
     fuselageRoughness: 0.23,
     hudAccent: "#f5c542",
   },
+  [LiveryId.Scoot]: {
+    airlineName: "Scoot",
+    defaultType: "A320",
+    titleText: "SCOOT",
+    subtitleText: "flyscoot",
+    tailText: "Scoot",
+    tailEmblem: "text",
+    fuselage: "#f7f4ef",
+    tail: "#ffe14f",
+    accent: "#111111",
+    belly: "#ece7de",
+    engine: "#111111",
+    cheatline: "#111111",
+    windowBand: "#1a1a1a",
+    winglet: "#ffe14f",
+    fuselageMetalness: 0.14,
+    fuselageRoughness: 0.26,
+    hudAccent: "#ffe14f",
+  },
 };
 
 /** ICAO telephony / operator 3-letter callsign prefixes → livery id. */
@@ -1127,6 +1150,7 @@ export const CALLSIGN_PREFIX_LIVERY: Readonly<Record<string, LiveryId>> = {
   JST: LiveryId.Jetstar,
   JSA: LiveryId.Jetstar,
   JJP: LiveryId.Jetstar,
+  TGW: LiveryId.Scoot,
   RXA: LiveryId.Rex,
   SLK: LiveryId.Rex,
   RXL: LiveryId.RegionalExpressLink,

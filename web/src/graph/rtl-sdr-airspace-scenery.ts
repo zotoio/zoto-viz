@@ -9,6 +9,11 @@ import {
   type TrackedAircraft,
 } from "../../../plugins/sdk/rtl-sdr-airspace-camera";
 import {
+  contrailAlpha,
+  contrailHalfWidthWu,
+  contrailVisible,
+} from "../../../plugins/sdk/rtl-sdr-airspace-exhaust";
+import {
   altFtToWorldHeight,
   earthCurvatureNormal,
   gearClearanceWu,
@@ -561,7 +566,6 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
   const viewDir = new THREE.Vector3();
   const sideVec = new THREE.Vector3();
   const camVec = new THREE.Vector3();
-  const col = new THREE.Color();
 
   function setLiveFeed(feed: VizRtlSdrFeed | undefined): void {
     liveFeed = feed;
@@ -633,25 +637,22 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
       }
 
       const pts = rs.trail;
+      // Condensation trails only at high cruise (≳ 8000 m); engine jet-wash is on the airframe.
+      if (!contrailVisible(rs.altFt, rs.airframe) || rs.opacity < 0.04) continue;
+
       const aBase = activeRibbonCount * ribbonVertsPerAir;
-      // High-altitude jets (> 18,000 ft) form full crisp condensation contrails; lower-altitude
-      // regional turboprops leave only a delicate translucent slipstream wake.
-      const altTrailFactor =
-        rs.airframe >= 0.5
-          ? 0.22
-          : Math.max(0.28, Math.min(1.0, (rs.altFt - 8_000) / 16_000));
-      const baseHalfW =
-        Math.max(1.0, Math.min(4.4, s * 0.145)) *
-        (0.65 + 0.35 * altTrailFactor) *
-        (1 - 0.18 * lastFollowWeight);
-      col.setRGB(rs.cr, rs.cg, rs.cb);
-      const cr = 0.72 + col.r * 0.28;
-      const cg = 0.76 + col.g * 0.24;
-      const cb = 0.84 + col.b * 0.16;
+      // Thin white trail; slight follow-cam tuck so close shots stay scale-correct.
+      const followTuck = 1 - 0.12 * lastFollowWeight;
+      // Near-white condensation (ignore airframe chrome tint — avoids coloured “geometry” ribbons).
+      const cr = 0.96;
+      const cg = 0.97;
+      const cb = 0.99;
 
       for (let i = 0; i < TRAIL_LEN; i++) {
         const pt = pts[i]!;
         const f = i / (TRAIL_LEN - 1);
+        // age01: 0 = fresh at engines (newest spine sample), 1 = oldest far behind.
+        const age01 = 1 - f;
         const prevPt = i > 0 ? pts[i - 1]! : pt;
         const nextPt = i < TRAIL_LEN - 1 ? pts[i + 1]! : pt;
         tangent.subVectors(nextPt, prevPt);
@@ -668,10 +669,8 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
         }
         sideVec.normalize();
 
-        const widthProfile = 0.32 + 0.68 * Math.pow(f, 0.62);
-        const halfW = baseHalfW * widthProfile;
-        const ageAlpha = Math.pow(f, 1.55) * (f > 0.94 ? ((1 - f) / 0.06) * 0.35 + 0.65 : 1);
-        const alpha = ageAlpha * rs.opacity * dayScale * 0.62 * altTrailFactor;
+        const halfW = contrailHalfWidthWu(age01, scaleHorizMetres) * followTuck;
+        const alpha = contrailAlpha(age01, rs.opacity, dayScale);
 
         const vL = aBase + i * 2;
         const vR = vL + 1;

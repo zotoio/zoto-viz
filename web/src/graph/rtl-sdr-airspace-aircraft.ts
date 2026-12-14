@@ -7,6 +7,11 @@ import {
   packLiverySlot,
   type LiverySpec,
 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
+import {
+  attachEngineExhaust,
+  disposeExhaustTextures,
+  updateExhaustVisuals,
+} from "./rtl-sdr-airspace-exhaust-fx";
 import { disposeAllLiveryTextures, getLiveryTextures } from "./rtl-sdr-airspace-livery-textures";
 
 export type AircraftPool = {
@@ -250,19 +255,24 @@ export function tailFinUv(side: 1 | -1, chordFrac: number, heightFrac: number): 
 /**
  * Sample one outward fin triangle: world-space face normal, mesh +U (dP/du), and the
  * outward-viewer camera-right axis. With a non-mirrored albedo, LTR reading from outside
- * requires `plusU · cameraRight > 0`. Starboard uses a mirrored albedo, so the *glyph*
+ * requires `plusU · cameraRight > 0`. Port (−Z) uses a mirrored albedo, so the *glyph*
  * reading direction is −plusU; callers should apply that when asserting LTR.
+ *
+ * Does **not** silently flip an inward winding normal — `windingOutward` reports whether
+ * the geometric winding already faces the flank (FrontSide cull relies on that).
  */
 export function sampleTailFinUvOrientation(
   geo: THREE.BufferGeometry,
   side: 1 | -1,
 ): {
   outwardNormal: THREE.Vector3;
+  /** True when the triangle winding already faces the flank (no corrective negate). */
+  windingOutward: boolean;
   plusUWorld: THREE.Vector3;
   plusUDotNose: number;
   cameraRight: THREE.Vector3;
   plusUDotCameraRight: number;
-  /** Glyph reading dir · cameraRight after accounting for mirrored starboard albedo. */
+  /** Glyph reading dir · cameraRight after accounting for mirrored port albedo. */
   effectiveReadingDotCameraRight: number;
 } {
   const pos = geo.getAttribute("position") as THREE.BufferAttribute;
@@ -288,11 +298,12 @@ export function sampleTailFinUvOrientation(
   const vb = uv.getY(ib);
   const vc = uv.getY(ic);
 
-  // Geometric face normal from winding; flip if it points inward (away from side).
+  // Geometric face normal from winding.
   const ab = new THREE.Vector3().subVectors(b, a);
   const ac = new THREE.Vector3().subVectors(c, a);
-  const outwardNormal = new THREE.Vector3().crossVectors(ab, ac).normalize();
-  if (outwardNormal.z * side < 0) outwardNormal.negate();
+  const windingNormal = new THREE.Vector3().crossVectors(ab, ac).normalize();
+  const windingOutward = windingNormal.z * side > 0;
+  const outwardNormal = windingOutward ? windingNormal : windingNormal.clone().negate();
 
   // Solve dP/du from the triangle (P = P0 + u*Pu + v*Pv).
   // [ub-ua, vb-va; uc-ua, vc-va] * [Pu; Pv] = [B-A; C-A]
@@ -332,6 +343,7 @@ export function sampleTailFinUvOrientation(
 
   return {
     outwardNormal,
+    windingOutward,
     plusUWorld,
     plusUDotNose,
     cameraRight,
@@ -600,12 +612,16 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     tailMatPort,
   );
   finPort.position.set(0, 0.24, 0);
+  finPort.userData.tailSide = -1 as const;
+  finPort.userData.role = "tail-fin";
   const finStbd = addPart(
     g,
     buildTexturedTailFinSide(-1.12, -2.28, -1.92, -2.48, 1.24, 0.125, 0.045, 1),
     tailMatStarboard,
   );
   finStbd.position.set(0, 0.24, 0);
+  finStbd.userData.tailSide = 1 as const;
+  finStbd.userData.role = "tail-fin";
 
   // 7. Twin underwing high-bypass turbofans with sculpted cowling, chrome lip, spinning fan blades & core cone
   const cowlingGeo = buildTurbofanCowling();
@@ -640,6 +656,9 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     const corePlug = addPart(g, new THREE.ConeGeometry(0.082, 0.28, 14), darkMetalMat);
     corePlug.rotation.z = Math.PI / 2;
     corePlug.position.set(ex - 0.68, ey, ez);
+
+    // Soft radial jet-wash + subtle heat shimmer (mesh-local; stays ≪ nacelle under true scale)
+    attachEngineExhaust(g, ex - 0.72, ey, ez, "jet");
   }
 
   // 8. Realistic aviation navigation, strobe, beacon & landing lights
@@ -785,12 +804,16 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
     tailMatPort,
   );
   finPort.position.set(0, 0.18, 0);
+  finPort.userData.tailSide = -1 as const;
+  finPort.userData.role = "tail-fin";
   const finStbd = addPart(
     g,
     buildTexturedTailFinSide(-0.98, -1.86, -1.56, -2.02, 1.04, 0.1, 0.038, 1),
     tailMatStarboard,
   );
   finStbd.position.set(0, 0.18, 0);
+  finStbd.userData.tailSide = 1 as const;
+  finStbd.userData.role = "tail-fin";
 
   for (const side of [-1, 1] as const) {
     const stabGroup = new THREE.Group();
@@ -825,6 +848,9 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
     const propDisc = addPart(g, new THREE.CircleGeometry(0.42, 24), propMat, AIRCRAFT_GLOW_RENDER_ORDER);
     propDisc.rotation.y = Math.PI / 2;
     propDisc.position.set(0.62, ey, ez);
+
+    // Turboprop: subtle heat haze only at the nacelle aft (no jet plume / contrail wash)
+    attachEngineExhaust(g, -0.34, ey, ez, "turboprop");
   }
 
   // 5. Navigation & anti-collision lights
@@ -869,6 +895,24 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
   topBeacon.position.set(-1.68, 1.24, 0);
 
   return g;
+}
+
+/** Live mesh fin parts tagged by {@link buildJetMesh} / {@link buildRegionalMesh}. */
+export type AircraftTailFin = {
+  mesh: THREE.Mesh;
+  side: 1 | -1;
+};
+
+/** Collect vertical-fin meshes from a pooled/synced aircraft (via `userData.tailSide`). */
+export function listAircraftTailFins(root: THREE.Object3D): AircraftTailFin[] {
+  const out: AircraftTailFin[] = [];
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const side = mesh.userData.tailSide;
+    if (side === 1 || side === -1) out.push({ mesh, side });
+  });
+  return out;
 }
 
 const prototypeCache = new Map<string, THREE.Group>();
@@ -927,27 +971,38 @@ export function createAircraftPool(count: number): AircraftPool {
       prototypeCache.forEach((p) => p.traverse((o) => disposeObj(o)));
       prototypeCache.clear();
       disposeAllLiveryTextures();
+      disposeExhaustTextures();
     },
   };
 }
 
 function disposeObj(o: THREE.Object3D): void {
   const m = o as THREE.Mesh;
-  if (m.geometry) m.geometry.dispose();
-  if (m.material) {
-    if (Array.isArray(m.material)) m.material.forEach((x) => x.dispose());
-    else m.material.dispose();
+  const spr = o as THREE.Sprite;
+  if (m.isMesh) {
+    if (m.geometry) m.geometry.dispose();
+    if (m.material) {
+      if (Array.isArray(m.material)) m.material.forEach((x) => x.dispose());
+      else m.material.dispose();
+    }
+    return;
+  }
+  if (spr.isSprite && spr.material) {
+    spr.material.dispose();
   }
 }
 
 function disposeMaterialsOnly(root: THREE.Object3D): void {
   root.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    if (Array.isArray(mesh.material)) {
-      mesh.material.forEach((x) => x.dispose());
-    } else {
-      mesh.material.dispose();
+    const spr = o as THREE.Sprite;
+    if (mesh.isMesh && mesh.material) {
+      if (Array.isArray(mesh.material)) mesh.material.forEach((x) => x.dispose());
+      else mesh.material.dispose();
+      return;
+    }
+    if (spr.isSprite && spr.material) {
+      spr.material.dispose();
     }
   });
 }
@@ -955,11 +1010,17 @@ function disposeMaterialsOnly(root: THREE.Object3D): void {
 function cloneMaterialRecursive(root: THREE.Object3D): void {
   root.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    if (Array.isArray(mesh.material)) {
-      mesh.material = mesh.material.map((m) => m.clone());
-    } else {
-      mesh.material = mesh.material.clone();
+    const spr = o as THREE.Sprite;
+    if (mesh.isMesh && mesh.material) {
+      if (Array.isArray(mesh.material)) {
+        mesh.material = mesh.material.map((m) => m.clone());
+      } else {
+        mesh.material = mesh.material.clone();
+      }
+      return;
+    }
+    if (spr.isSprite && spr.material) {
+      spr.material = spr.material.clone();
     }
   });
 }
@@ -1057,4 +1118,6 @@ export function updateAircraftLighting(
       mat.emissiveIntensity = baseEmissive * (1 + nightFactor * 1.15);
     }
   });
+
+  updateExhaustVisuals(aircraft, opacity, packClock, phaseOffset, reducedMotion);
 }
