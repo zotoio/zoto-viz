@@ -7,6 +7,11 @@ import {
   packLiverySlot,
   type LiverySpec,
 } from "../../../plugins/sdk/rtl-sdr-airspace-livery";
+import {
+  attachEngineExhaust,
+  disposeExhaustTextures,
+  updateExhaustVisuals,
+} from "./rtl-sdr-airspace-exhaust-fx";
 import { disposeAllLiveryTextures, getLiveryTextures } from "./rtl-sdr-airspace-livery-textures";
 
 export type AircraftPool = {
@@ -651,6 +656,9 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     const corePlug = addPart(g, new THREE.ConeGeometry(0.082, 0.28, 14), darkMetalMat);
     corePlug.rotation.z = Math.PI / 2;
     corePlug.position.set(ex - 0.68, ey, ez);
+
+    // Soft radial jet-wash + subtle heat shimmer (mesh-local; stays ≪ nacelle under true scale)
+    attachEngineExhaust(g, ex - 0.72, ey, ez, "jet");
   }
 
   // 8. Realistic aviation navigation, strobe, beacon & landing lights
@@ -840,6 +848,9 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
     const propDisc = addPart(g, new THREE.CircleGeometry(0.42, 24), propMat, AIRCRAFT_GLOW_RENDER_ORDER);
     propDisc.rotation.y = Math.PI / 2;
     propDisc.position.set(0.62, ey, ez);
+
+    // Turboprop: subtle heat haze only at the nacelle aft (no jet plume / contrail wash)
+    attachEngineExhaust(g, -0.34, ey, ez, "turboprop");
   }
 
   // 5. Navigation & anti-collision lights
@@ -960,27 +971,38 @@ export function createAircraftPool(count: number): AircraftPool {
       prototypeCache.forEach((p) => p.traverse((o) => disposeObj(o)));
       prototypeCache.clear();
       disposeAllLiveryTextures();
+      disposeExhaustTextures();
     },
   };
 }
 
 function disposeObj(o: THREE.Object3D): void {
   const m = o as THREE.Mesh;
-  if (m.geometry) m.geometry.dispose();
-  if (m.material) {
-    if (Array.isArray(m.material)) m.material.forEach((x) => x.dispose());
-    else m.material.dispose();
+  const spr = o as THREE.Sprite;
+  if (m.isMesh) {
+    if (m.geometry) m.geometry.dispose();
+    if (m.material) {
+      if (Array.isArray(m.material)) m.material.forEach((x) => x.dispose());
+      else m.material.dispose();
+    }
+    return;
+  }
+  if (spr.isSprite && spr.material) {
+    spr.material.dispose();
   }
 }
 
 function disposeMaterialsOnly(root: THREE.Object3D): void {
   root.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    if (Array.isArray(mesh.material)) {
-      mesh.material.forEach((x) => x.dispose());
-    } else {
-      mesh.material.dispose();
+    const spr = o as THREE.Sprite;
+    if (mesh.isMesh && mesh.material) {
+      if (Array.isArray(mesh.material)) mesh.material.forEach((x) => x.dispose());
+      else mesh.material.dispose();
+      return;
+    }
+    if (spr.isSprite && spr.material) {
+      spr.material.dispose();
     }
   });
 }
@@ -988,11 +1010,17 @@ function disposeMaterialsOnly(root: THREE.Object3D): void {
 function cloneMaterialRecursive(root: THREE.Object3D): void {
   root.traverse((o) => {
     const mesh = o as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    if (Array.isArray(mesh.material)) {
-      mesh.material = mesh.material.map((m) => m.clone());
-    } else {
-      mesh.material = mesh.material.clone();
+    const spr = o as THREE.Sprite;
+    if (mesh.isMesh && mesh.material) {
+      if (Array.isArray(mesh.material)) {
+        mesh.material = mesh.material.map((m) => m.clone());
+      } else {
+        mesh.material = mesh.material.clone();
+      }
+      return;
+    }
+    if (spr.isSprite && spr.material) {
+      spr.material = spr.material.clone();
     }
   });
 }
@@ -1090,4 +1118,6 @@ export function updateAircraftLighting(
       mat.emissiveIntensity = baseEmissive * (1 + nightFactor * 1.15);
     }
   });
+
+  updateExhaustVisuals(aircraft, opacity, packClock, phaseOffset, reducedMotion);
 }

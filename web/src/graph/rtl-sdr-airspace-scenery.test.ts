@@ -85,13 +85,14 @@ describe("rtl-sdr-airspace scenery", () => {
     expect(history.rows.length).toBe(1);
   });
 
-  it("shows aircraft ground rings and tapered contrail ribbons when air slots carry traffic", () => {
+  it("shows ground rings and soft engine exhaust; contrails only at high cruise", () => {
     const sc = buildRtlSdrAirspaceScenery();
     expect(sc.root.name).toBe("rtl-sdr-airspace-scenery");
     const slots: number[][] = Array.from({ length: 6 }, () => new Array(64).fill(0));
     slots[0]![0] = 0;
     slots[0]![4] = 1;
     slots[0]![10] = 12;
+    // Low altitude (~5000 ft via raw alt slot) — jet wash on the airframe, no condensation trail.
     fillAircraft(slots, 1, 0, {
       0: 0.1,
       1: 0.2,
@@ -109,8 +110,32 @@ describe("rtl-sdr-airspace scenery", () => {
 
     const trails = sc.root.getObjectByName("adsb-trails") as THREE.Mesh;
     expect(trails.isMesh).toBe(true);
-    expect(trails.geometry.drawRange.count).toBeGreaterThan(0);
     expect(trails.geometry.attributes.color!.itemSize).toBe(4);
+    expect(trails.geometry.drawRange.count).toBe(0);
+
+    // Soft radial exhaust sprites ride on the visible jet mesh (2 engines × blobs+heat).
+    let exhaustGroups = 0;
+    let exhaustSprites = 0;
+    sc.root.traverse((o) => {
+      if (o.name === "engine-exhaust") exhaustGroups += 1;
+      if ((o as THREE.Sprite).isSprite && o.parent?.name === "engine-exhaust") exhaustSprites += 1;
+    });
+    expect(exhaustGroups).toBeGreaterThanOrEqual(2);
+    expect(exhaustSprites).toBeGreaterThanOrEqual(8);
+
+    // Climb to cruise (~36,000 ft via altFt slot) — thin white contrail ribbon appears.
+    fillAircraft(slots, 1, 0, {
+      0: 0.1,
+      1: 0.2,
+      2: 0.05,
+      3: 0.9,
+      10: 0.8,
+      11: 0.7,
+      12: 0.6,
+      15: 36000 / 50000,
+    });
+    for (let f = 0; f < 120; f++) sc.update(read, 1 / 60);
+    expect(trails.geometry.drawRange.count).toBeGreaterThan(0);
     sc.dispose();
   });
 
