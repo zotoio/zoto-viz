@@ -21,6 +21,7 @@ import {
   isStormCode,
   type ParsedWeatherMeta,
 } from "../../../plugins/sdk/rtl-sdr-airspace-weather-meta";
+import { aerialFogDensity } from "./rtl-sdr-airspace-terrain";
 
 const SKY_RADIUS = 24_000;
 const STAR_RADIUS = 22_000;
@@ -551,8 +552,12 @@ export function createWeatherSkyScenery(): WeatherSkyScenery {
     moonLight.intensity = damp(moonLight.intensity, moonVis * look.moonLightScale, stepDt, 1.2);
 
     fog.color.copy(skyUni.uHorizon.value);
-    const targetFog =
-      0.000042 + skyUni.uHaze.value * 0.00012 + (isPrecipCode(w.weatherCode) ? 0.00009 : 0);
+    const targetFog = aerialFogDensity({
+      visibilityM: w.visibilityM,
+      cloudCover: w.cloudCover,
+      solarElevationDeg: el,
+      precip: isPrecipCode(w.weatherCode) || w.precipMm > 0.02,
+    });
     fog.density = damp(fog.density, targetFog, stepDt, 2.2);
   }
 

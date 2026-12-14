@@ -847,7 +847,10 @@ export function buildRtlSdrAirspaceScenery(): RtlSdrAirspaceScenery {
     // Lock ground / night-lights / aircraft lights to the sky's live ephemeris (or override).
     const solarEl = weatherSky.effectiveSolarElevation();
     if (locationGateOpen) {
-      earthGround.updateReceiver(sceneryLat, sceneryLon, solarEl, weatherSky.horizonColor(), wx.rangeKm);
+      earthGround.updateReceiver(sceneryLat, sceneryLon, solarEl, weatherSky.horizonColor(), wx.rangeKm, {
+        cloudCover: wx.cloudCover,
+        precip: wx.precipMm > 0.02,
+      });
       airspaceOverlay.syncPlaces(sceneryLat, sceneryLon, wx.rangeKm);
     }
     const surfaceRev = earthGround.surfaceRevision;

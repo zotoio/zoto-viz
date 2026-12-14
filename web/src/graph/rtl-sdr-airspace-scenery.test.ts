@@ -361,6 +361,7 @@ describe("rtl-sdr-airspace satellite earth ground loader", () => {
     const earth = createEarthGroundScenery({ enabled: false });
     expect(earth.group.getObjectByName("earth-ground")).toBeDefined();
     expect(earth.group.getObjectByName("earth-ground-mid")).toBeDefined();
+    expect(earth.group.getObjectByName("earth-ground-far")).toBeDefined();
     expect(earth.group.getObjectByName("earth-ground-outer")).toBeDefined();
     expect(earth.sampleSurfaceYAt(0, 0)).toBeGreaterThan(earth.sampleSurfaceYAt(1200, 0));
     earth.dispose();
