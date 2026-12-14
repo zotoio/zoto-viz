@@ -1065,4 +1065,82 @@ describe("rtl-sdr-airspace camera director", () => {
     expect(after).toBeLessThan(before * 2.5 + 40);
     expect(after2).toBeLessThan(before * 2.8 + 60);
   });
+
+  it("keeps look axis on a translating aircraft while the orbit runs (no world-spring drift)", () => {
+    const scale = trueScaleForAircraft("A320");
+    const speedWuPerS = 4; // ~250 m/s eastbound
+    const acAt = (t: number): TrackedAircraft => ({
+      hash: 42,
+      x: t * speedWuPerS,
+      y: 80,
+      z: 0,
+      heading: 90,
+      pitch: 0,
+      roll: 0,
+      rssi: 0.9,
+      lifecycle: 1,
+      visualScale: scale,
+    });
+
+    const dir = new AirspaceCameraDirector({
+      overviewHoldS: 0.2,
+      followHoldS: 90,
+      transitionS: 0.5,
+    });
+    const dt = 1 / 30;
+    let last = dir.step({
+      dt: 0,
+      mode: 0,
+      cameraMode: "follow",
+      reducedMotion: false,
+      yaw: 0,
+      aspect: 16 / 9,
+      aircraft: [acAt(0)],
+      userActive: false,
+      userInputSeq: 0,
+      userResetSeq: 0,
+      focusHash: 42,
+    });
+
+    const offAxisDeg = (pose: typeof last, ac: TrackedAircraft): number => {
+      const lx = pose.target[0] - pose.position[0];
+      const ly = pose.target[1] - pose.position[1];
+      const lz = pose.target[2] - pose.position[2];
+      const lLen = Math.hypot(lx, ly, lz);
+      const tx = ac.x - pose.position[0];
+      const ty = ac.y - pose.position[1];
+      const tz = ac.z - pose.position[2];
+      const tLen = Math.hypot(tx, ty, tz);
+      if (lLen < 1e-6 || tLen < 1e-6) return 180;
+      const cos = Math.max(-1, Math.min(1, (lx * tx + ly * ty + lz * tz) / (lLen * tLen)));
+      return (Math.acos(cos) * 180) / Math.PI;
+    };
+
+    let t = 0;
+    let at20 = 180;
+    let at40 = 180;
+    for (let i = 0; i < 40 / dt; i++) {
+      t += dt;
+      const ac = acAt(t);
+      last = dir.step({
+        dt,
+        mode: 0,
+        cameraMode: "follow",
+        reducedMotion: false,
+        yaw: 0,
+        aspect: 16 / 9,
+        aircraft: [ac],
+        userActive: false,
+        userInputSeq: 0,
+        userResetSeq: 0,
+        focusHash: 42,
+      });
+      if (Math.abs(t - 20) < dt * 0.6) at20 = offAxisDeg(last, ac);
+      if (Math.abs(t - 40) < dt * 0.6) at40 = offAxisDeg(last, ac);
+    }
+
+    // Without subject-motion carry, orbit + independent springs drifted 40°+ / 140°+.
+    expect(at20).toBeLessThan(12);
+    expect(at40).toBeLessThan(12);
+  });
 });

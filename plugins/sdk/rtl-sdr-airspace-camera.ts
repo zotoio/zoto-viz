@@ -688,6 +688,8 @@ export class AirspaceCameraDirector {
   private orbitEaseElapsed = 0;
   /** Heading-relative orbit azimuth (degrees), rate-integrated each follow frame. */
   private orbitAzimuthDeg = 0;
+  /** Last followed aircraft world position — used to carry translation into eye/aim. */
+  private followAnchor: [number, number, number] | null = null;
 
   private transFrom: PoseSnap = {
     eye: [0, 720, 1460],
@@ -735,6 +737,7 @@ export class AirspaceCameraDirector {
     this.followWeight = 0;
     this.orbitEaseElapsed = 0;
     this.orbitAzimuthDeg = 0;
+    this.followAnchor = null;
     this.overviewYawAccum = 0;
   }
 
@@ -747,6 +750,28 @@ export class AirspaceCameraDirector {
       this.orbitEase01(),
       reducedMotion,
     );
+  }
+
+  /**
+   * Carry aircraft translation into the live eye/aim before world-space springs.
+   * Without this, independent eye/aim lag on a moving subject drifts the look
+   * axis off the airframe (especially once the orbit sits alongside / ahead).
+   */
+  private carryFollowSubjectMotion(ac: TrackedAircraft): void {
+    if (this.followAnchor) {
+      const dx = ac.x - this.followAnchor[0];
+      const dy = ac.y - this.followAnchor[1];
+      const dz = ac.z - this.followAnchor[2];
+      if (dx !== 0 || dy !== 0 || dz !== 0) {
+        this.eye[0] += dx;
+        this.eye[1] += dy;
+        this.eye[2] += dz;
+        this.aim[0] += dx;
+        this.aim[1] += dy;
+        this.aim[2] += dz;
+      }
+    }
+    this.followAnchor = [ac.x, ac.y, ac.z];
   }
 
   /** Orbit rate ease 0→1 after follow start / target switch. */
@@ -890,11 +915,14 @@ export class AirspaceCameraDirector {
     this.phase = "to-follow";
     this.phaseElapsed = 0;
     this.orbitEaseElapsed = 0;
+    // Fresh anchor — do not carry the previous subject's translation onto the new one.
+    this.followAnchor = null;
   }
 
   private enterToOverview(): void {
     this.transFrom = this.snapshotCurrent();
     this.followedHash = null;
+    this.followAnchor = null;
     this.phase = "to-overview";
     this.phaseElapsed = 0;
   }
@@ -978,9 +1006,11 @@ export class AirspaceCameraDirector {
         }
         this.resumeTargetPhase = chosen ? "follow" : "overview";
         this.orbitEaseElapsed = 0;
+        this.followAnchor = null;
       } else {
         this.followedHash = null;
         this.resumeTargetPhase = "overview";
+        this.followAnchor = null;
       }
       this.phase = "user-resume";
       this.phaseElapsed = 0;
@@ -1072,6 +1102,7 @@ export class AirspaceCameraDirector {
       const wantFollow = this.resumeTargetPhase === "follow" && allowFollow && followedAc !== undefined;
       if (wantFollow && followedAc) {
         this.advanceOrbit(dt, input.reducedMotion);
+        this.carryFollowSubjectMotion(followedAc);
         const desired = computeFollowPose(
           followedAc,
           shotKind,
@@ -1129,6 +1160,7 @@ export class AirspaceCameraDirector {
     } else if (this.phase === "to-follow" && followedAc) {
       this.phaseElapsed += dt;
       this.advanceOrbit(dt, input.reducedMotion);
+      this.carryFollowSubjectMotion(followedAc);
       const desired = computeFollowPose(
         followedAc,
         shotKind,
@@ -1156,6 +1188,7 @@ export class AirspaceCameraDirector {
     } else if (this.phase === "follow" && followedAc) {
       this.phaseElapsed += dt;
       this.advanceOrbit(dt, input.reducedMotion);
+      this.carryFollowSubjectMotion(followedAc);
       this.followWeight = 1;
       const desired = computeFollowPose(
         followedAc,
