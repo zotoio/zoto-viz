@@ -16,6 +16,9 @@
  *  - Between reports the rendered pose dead-reckons from ground speed / track / vertical rate.
  *    Discontinuities (new poll vs prediction) blend linearly over ~one poll interval — never a
  *    critically-damped spring yank toward the raw fix (that was the visible rubber-band / jerk).
+ *  - Spatial advance is arc-length reparameterised over the capture buffer at a robust, slowly
+ *    slewed cruise ground speed (≤ ~1.5 kt/s accel). Per-frame speed is never taken from
+ *    report-to-report deltas — irregular ADS-B gaps/bursts must not surge or stall the sky.
  */
 
 import {
@@ -202,6 +205,13 @@ export type ContinuousTrackState = {
   horizMetres: number;
   /** Low-pass filtered rendered yaw rate (deg/s) driving bank angle. */
   yawRateDegPerS: number;
+  /**
+   * Slewed robust cruise ground speed (kt) from the capture buffer median.
+   * Drives arc-length advancement — not instantaneous report-to-report deltas.
+   */
+  cruiseGsKt: number;
+  /** Arc-length progress (world units) along the buffered path polyline. */
+  pathS: number;
 };
 
 /** Legacy helper default for {@link sampleDelayedPose}. */
@@ -251,6 +261,13 @@ export const MAX_CORRECTION_BLEND_S = 4.0;
 export const MAX_HEADING_RATE_DEG_S = 12;
 /** Lifecycle fade time-constant (seconds) for appear / leave. */
 export const LIFECYCLE_FADE_TAU_S = 0.55;
+/**
+ * Max cruise ground-speed slew for airliners (kt/s). ~1–2 kt/s keeps accel believable
+ * while still tracking real ADS-B speed changes over the buffer.
+ */
+export const MAX_CRUISE_ACCEL_KT_S = 1.5;
+/** Hard cap on a single frame's spatial step vs cruise·dt (blocks 10–58× surge bugs). */
+export const MAX_FRAME_SPEED_RATIO = 2.5;
 
 /** Mutable XYZ used by allocation-free residual decay. */
 export type ResidualXYZ = { x: number; y: number; z: number };
@@ -420,6 +437,228 @@ export function stepHeadingToward(
   }
   const step = Math.abs(delta) <= maxStep ? delta : Math.sign(delta) * maxStep;
   return normalizeHeadingDeg(currentDeg + step);
+}
+
+/** Robust cruise target: median of positive finite ground speeds in the capture buffer. */
+export function robustMedianGsKt(samples: readonly { gsKt: number }[]): number {
+  const vals: number[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i]!.gsKt;
+    if (Number.isFinite(v) && v > 0) vals.push(v);
+  }
+  if (vals.length === 0) return 0;
+  vals.sort((a, b) => a - b);
+  const mid = Math.floor(vals.length / 2);
+  return vals.length % 2 === 1 ? vals[mid]! : 0.5 * (vals[mid - 1]! + vals[mid]!);
+}
+
+/** Slew cruise ground speed toward target with an airliner-realistic accel cap (kt/s). */
+export function slewGroundSpeedKt(
+  current: number,
+  target: number,
+  dt: number,
+  maxAccelKtPerS: number = MAX_CRUISE_ACCEL_KT_S,
+): number {
+  const cur = Math.max(0, Number.isFinite(current) ? current : 0);
+  const tgt = Math.max(0, Number.isFinite(target) ? target : 0);
+  const safeDt = Math.max(0, Number.isFinite(dt) ? dt : 0);
+  const maxStep = Math.max(0, maxAccelKtPerS) * safeDt;
+  const delta = tgt - cur;
+  if (Math.abs(delta) <= maxStep) return tgt;
+  return Math.max(0, cur + Math.sign(delta) * maxStep);
+}
+
+export type ArcLengthPath = {
+  /** Cumulative arc length at each buffer knot (world units); cumS[0] === 0. */
+  cumS: number[];
+  totalS: number;
+};
+
+/** True when the buffer has no usable spatial extent for arc-length playback. */
+export function pathIsDegenerate(buf: readonly BufferedTelemetrySample[]): boolean {
+  if (buf.length < 2) return true;
+  let span = 0;
+  for (let i = 1; i < buf.length; i++) {
+    const a = buf[i - 1]!;
+    const b = buf[i]!;
+    span += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+    if (span > 1e-4) return false;
+  }
+  return true;
+}
+
+/** Polyline arc-length table over buffered positions (allocation: one number[] per call). */
+export function buildArcLengthPath(buf: readonly BufferedTelemetrySample[]): ArcLengthPath {
+  const n = buf.length;
+  const cumS = new Array<number>(n);
+  cumS[0] = 0;
+  let total = 0;
+  for (let i = 1; i < n; i++) {
+    const a = buf[i - 1]!;
+    const b = buf[i]!;
+    total += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+    cumS[i] = total;
+  }
+  return { cumS, totalS: total };
+}
+
+export type ArcLengthSample = {
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  gsKt: number;
+  vertRateFpm: number;
+  t: number;
+  lifecycle: number;
+  /** Unit tangent in XZ (and vertical rate separately). */
+  tx: number;
+  ty: number;
+  tz: number;
+};
+
+/** Module scratch for arc-length sampling — avoid per-frame object churn. */
+const _arcSampleScratch: ArcLengthSample = {
+  x: 0,
+  y: 0,
+  z: 0,
+  heading: 0,
+  gsKt: 0,
+  vertRateFpm: 0,
+  t: 0,
+  lifecycle: 0,
+  tx: 0,
+  ty: 0,
+  tz: 0,
+};
+
+/** Sample the buffered polyline at arc length `s` (clamped). Allocation-free via optional `out`. */
+export function sampleArcLengthPath(
+  buf: readonly BufferedTelemetrySample[],
+  path: ArcLengthPath,
+  s: number,
+  out?: ArcLengthSample,
+): ArcLengthSample {
+  const n = buf.length;
+  const result = out ?? {
+    x: 0,
+    y: 0,
+    z: 0,
+    heading: 0,
+    gsKt: 0,
+    vertRateFpm: 0,
+    t: 0,
+    lifecycle: 0,
+    tx: 0,
+    ty: 0,
+    tz: 0,
+  };
+  if (n === 0) return result;
+  if (n === 1 || path.totalS <= 1e-9) {
+    const p = buf[n - 1]!;
+    result.x = p.x;
+    result.y = p.y;
+    result.z = p.z;
+    result.heading = p.heading;
+    result.gsKt = p.gsKt;
+    result.vertRateFpm = p.vertRateFpm;
+    result.t = p.t;
+    result.lifecycle = p.lifecycle;
+    const [ux, uz] = headingToUnitXZ(p.heading);
+    result.tx = ux;
+    result.ty = 0;
+    result.tz = uz;
+    return result;
+  }
+  const target = Math.max(0, Math.min(path.totalS, s));
+  let i = 0;
+  for (; i < n - 2; i++) {
+    if (path.cumS[i + 1]! >= target) break;
+  }
+  const s0 = path.cumS[i]!;
+  const s1 = path.cumS[i + 1]!;
+  const a = buf[i]!;
+  const b = buf[i + 1]!;
+  const span = Math.max(1e-9, s1 - s0);
+  const u = (target - s0) / span;
+  result.x = a.x + (b.x - a.x) * u;
+  result.y = a.y + (b.y - a.y) * u;
+  result.z = a.z + (b.z - a.z) * u;
+  result.t = a.t + (b.t - a.t) * u;
+  result.lifecycle = a.lifecycle + (b.lifecycle - a.lifecycle) * u;
+  result.gsKt = a.gsKt + (b.gsKt - a.gsKt) * u;
+  result.vertRateFpm = a.vertRateFpm + (b.vertRateFpm - a.vertRateFpm) * u;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const dz = b.z - a.z;
+  const len = Math.hypot(dx, dy, dz);
+  if (len > 1e-9) {
+    result.tx = dx / len;
+    result.ty = dy / len;
+    result.tz = dz / len;
+    result.heading = normalizeHeadingDeg((Math.atan2(result.tx, -result.tz) * 180) / Math.PI);
+  } else {
+    result.heading = lerpHeadingDeg(a.heading, b.heading, u);
+    const [ux, uz] = headingToUnitXZ(result.heading);
+    result.tx = ux;
+    result.ty = 0;
+    result.tz = uz;
+  }
+  return result;
+}
+
+/** Nearest arc length on the polyline to a world point (for buffer compaction re-anchor). */
+export function nearestArcLengthOnPath(
+  buf: readonly BufferedTelemetrySample[],
+  path: ArcLengthPath,
+  x: number,
+  y: number,
+  z: number,
+): number {
+  if (buf.length < 2 || path.totalS <= 1e-9) return 0;
+  let bestS = 0;
+  let bestD = Infinity;
+  for (let i = 0; i < buf.length - 1; i++) {
+    const a = buf[i]!;
+    const b = buf[i + 1]!;
+    const abx = b.x - a.x;
+    const aby = b.y - a.y;
+    const abz = b.z - a.z;
+    const ab2 = abx * abx + aby * aby + abz * abz;
+    let u = 0;
+    if (ab2 > 1e-12) {
+      u = Math.max(0, Math.min(1, ((x - a.x) * abx + (y - a.y) * aby + (z - a.z) * abz) / ab2));
+    }
+    const px = a.x + abx * u;
+    const py = a.y + aby * u;
+    const pz = a.z + abz * u;
+    const d = Math.hypot(x - px, y - py, z - pz);
+    if (d < bestD) {
+      bestD = d;
+      bestS = path.cumS[i]! + Math.sqrt(ab2) * u;
+    }
+  }
+  return bestS;
+}
+
+/**
+ * Cap a proposed world-space step so a single frame cannot exceed {@link MAX_FRAME_SPEED_RATIO}×
+ * cruise·dt (guards against 10–58× median speed spikes observed on live zoto).
+ */
+export function clampFrameStep(
+  dx: number,
+  dy: number,
+  dz: number,
+  cruiseWuPerS: number,
+  dt: number,
+): { dx: number; dy: number; dz: number } {
+  const safeDt = Math.max(0, Number.isFinite(dt) ? dt : 0);
+  const cruise = Math.max(0, Number.isFinite(cruiseWuPerS) ? cruiseWuPerS : 0);
+  const maxStep = Math.max(1e-4, cruise * safeDt * MAX_FRAME_SPEED_RATIO);
+  const step = Math.hypot(dx, dy, dz);
+  if (!(step > maxStep) || step < 1e-12) return { dx, dy, dz };
+  const k = maxStep / step;
+  return { dx: dx * k, dy: dy * k, dz: dz * k };
 }
 
 /** ~4.5 m dead-band at the default 50 km radar span (see {@link positionDedupWu}). */
@@ -733,6 +972,8 @@ export function createContinuousTrack(
     recentDisplaceZ0: first.z,
     horizMetres,
     yawRateDegPerS: 0,
+    cruiseGsKt: Math.max(0, first.gsKt),
+    pathS: 0,
   };
   const seedS = Math.max(0, Number.isFinite(opts?.seedHistoryS) ? Number(opts!.seedHistoryS) : 0);
   if (seedS > 0.5) {
@@ -796,6 +1037,11 @@ export function seedContinuousTrackHistory(
 
   // Sync rendered / residual state to the same evaluator step() will use — no startup surge.
   syncTrackPoseToPlayout(tr);
+  const path = buildArcLengthPath(tr.buffer);
+  tr.cruiseGsKt = Math.max(0, newest.gsKt);
+  // Start behind the tip by the seeded adaptive delay so cruise advance keeps ~constant headroom.
+  const behind = gsKtToWorldSpeed(tr.cruiseGsKt, horizMetres) * tr.adaptiveDelayS;
+  tr.pathS = Math.max(0, path.totalS - behind);
 }
 
 /** Snap rendered state to the current playout sample (Hermite ± centered zero-phase). */
@@ -863,6 +1109,11 @@ function syncTrackPoseToPlayout(tr: ContinuousTrackState): void {
   tr.recentDisplaceZ0 = pose.z;
   tr.recentDisplaceT0 = tr.playoutT;
   tr.recentDisplaceWu = 0;
+  {
+    const path = buildArcLengthPath(buf);
+    tr.pathS = nearestArcLengthOnPath(buf, path, pose.x, pose.y, pose.z);
+    tr.cruiseGsKt = robustMedianGsKt(buf) || pose.gsKt;
+  }
 }
 
 /** True when the centered smoother has support on both sides of playoutT (avoids edge bias). */
@@ -1442,29 +1693,21 @@ export function stepContinuousTrack(
     spanAvailable,
   );
 
-  // Grow/shrink delay in lockstep with the playout clock (Codex P2):
-  //   playoutAdvance = dt − delayDelta  ⇒  adaptiveDelayS === nowT − playoutT always.
-  // Expand rate ≤ 1 so playout never runs backwards; during ramp-in aircraft still
-  // crawl (~0.5×) instead of freezing while the 30s window fills.
+  // Robust cruise from the capture buffer (median), slewed with airliner accel limits.
+  // Visible speed must NOT follow report-to-report chord deltas / Hermite time warps.
+  const medianGs = robustMedianGsKt(buf);
+  const cruiseTarget = medianGs > 0 ? medianGs : Math.max(0, tr.gsKt);
+  tr.cruiseGsKt = slewGroundSpeedKt(
+    tr.cruiseGsKt > 0 ? tr.cruiseGsKt : cruiseTarget,
+    cruiseTarget,
+    safeDt,
+  );
+  const cruiseWu = gsKtToWorldSpeed(tr.cruiseGsKt, tr.horizMetres || RS_HORIZ_METRES);
+
+  // Delay telemetry still tracks buffer headroom, but spatial advance is arc-length@cruise
+  // (no 0.5× crawl that surges/stalls when knots arrive irregularly).
   const spanCap = spanAvailable * 0.95;
   const desiredDelay = buf.length >= 2 ? Math.min(tr.targetDelayS, spanCap) : 0;
-  const actualDelay = Math.max(0, nowT - tr.playoutT);
-  let delayDelta = 0;
-  if (desiredDelay > actualDelay) {
-    // "Filling" means still chasing the *current* span-capped desired — not the eventual
-    // 30s target. Seeded tracks already at spanCap must cruise at full rate (not 0.5×).
-    const filling = actualDelay < desiredDelay * 0.92;
-    const expandRate = Math.min(
-      1,
-      filling ? DELAY_RAMP_EXPAND_SLEW_PER_S : DELAY_EXPAND_SLEW_PER_S,
-    );
-    delayDelta = Math.min(desiredDelay - actualDelay, expandRate * safeDt);
-  } else if (desiredDelay < actualDelay) {
-    delayDelta = -Math.min(actualDelay - desiredDelay, DELAY_SHRINK_SLEW_PER_S * safeDt);
-  }
-  const playoutAdvance = Math.max(0, safeDt - delayDelta);
-  tr.playoutT += playoutAdvance;
-  tr.adaptiveDelayS = Math.max(0, nowT - tr.playoutT);
 
   const prevMode = tr.playoutMode;
   let base: {
@@ -1481,74 +1724,132 @@ export function stepContinuousTrack(
     vertRateFpm: number;
   };
 
-  if (buf.length === 1) {
+  if (buf.length < 2 || pathIsDegenerate(buf)) {
     tr.playoutMode = "warmup";
-    base = evalCircularDeadReckon(newest, tr.turnRateDegPerS, Math.max(0, tr.playoutT - newest.t));
-  } else if (tr.playoutT <= oldest.t) {
-    tr.playoutMode = "interpolating";
-    base = evalHermiteInterval(buf[0]!, buf[1]!, oldest.t);
-  } else if (tr.playoutT <= newest.t) {
-    tr.playoutMode = "interpolating";
-    const [s0, s1] = findBracket(buf, tr.playoutT);
-    base = evalHermiteInterval(s0, s1, tr.playoutT);
-    // Centered zero-phase low-pass over the playout buffer for silky (x,y,z).
-    // Skip when the window is one-sided (near buffer edges) to avoid forward/back bias surges.
-    const smooth = evalZeroPhaseTrajectory(buf, tr.playoutT);
-    if (smooth && zeroPhaseWindowBalanced(buf, tr.playoutT)) {
-      const horiz = Math.hypot(smooth.vx, smooth.vz);
-      const tangentMin = gsKtToWorldSpeed(TANGENT_HEADING_MIN_KT);
-      let heading = base.heading;
-      if (horiz > tangentMin) {
-        heading = normalizeHeadingDeg((Math.atan2(smooth.vx, -smooth.vz) * 180) / Math.PI);
-        tr.frozenHeading = heading;
-        tr.headingConfident = true;
-      } else if (tr.headingConfident) {
-        heading = tr.frozenHeading;
-      }
-      // Softly blend Hermite ↔ zero-phase. Reject position blends that would rubber-band
-      // backwards along the current track (Gaussian mean can lag when a new knot arrives).
-      const blend = Math.min(0.85, (buf.length - 2) / 12);
-      let sx = base.x * (1 - blend) + smooth.x * blend;
-      let sy = base.y * (1 - blend) + smooth.y * blend;
-      let sz = base.z * (1 - blend) + smooth.z * blend;
-      const spd = Math.hypot(base.vx, base.vz);
-      if (spd > 0.08 && tr.hasLastBase) {
-        const stepDot = (sx - tr.x) * base.vx + (sz - tr.z) * base.vz;
-        const hermiteDot = (base.x - tr.x) * base.vx + (base.z - tr.z) * base.vz;
-        if (stepDot < -1e-4 && hermiteDot >= -1e-4) {
-          sx = base.x;
-          sy = base.y;
-          sz = base.z;
-        }
-      }
-      // Rate-limit zero-phase contribution so a newly ingested knot cannot discontinuity-spike
-      // the rendered pose (Hann taper covers playoutT continuity; this covers buffer-set changes).
-      if (tr.hasLastBase && safeDt > 0) {
-        const maxStep = Math.max(0.04, Math.max(spd, gsKtToWorldSpeed(base.gsKt)) * safeDt * 1.65);
-        const jump = Math.hypot(sx - tr.x, sy - tr.y, sz - tr.z);
-        if (jump > maxStep) {
-          const k = maxStep / jump;
-          sx = tr.x + (sx - tr.x) * k;
-          sy = tr.y + (sy - tr.y) * k;
-          sz = tr.z + (sz - tr.z) * k;
-        }
-      }
+    const lead = Math.max(0, safeDt);
+    const anchor: BufferedTelemetrySample = {
+      ...newest,
+      gsKt: tr.cruiseGsKt,
+      speedWorld: cruiseWu,
+      vx: headingToUnitXZ(newest.heading)[0]! * cruiseWu,
+      vy: vertRateFpmToWorldVy(newest.vertRateFpm, tr.horizMetres || RS_HORIZ_METRES),
+      vz: headingToUnitXZ(newest.heading)[1]! * cruiseWu,
+    };
+    base = evalCircularDeadReckon(anchor, tr.turnRateDegPerS, lead);
+    // Warmup pose continues from last rendered when available (constant cruise, no snap).
+    if (tr.hasLastBase && lead > 0) {
+      const [ux, uz] = headingToUnitXZ(tr.headingConfident ? tr.frozenHeading : newest.heading);
       base = {
         ...base,
-        x: sx,
-        y: sy,
-        z: sz,
-        vx: base.vx * (1 - blend) + smooth.vx * blend,
-        vy: base.vy * (1 - blend) + smooth.vy * blend,
-        vz: base.vz * (1 - blend) + smooth.vz * blend,
-        heading,
-        // Knot-to-knot ADS-B turn rate is noisy; bank uses filtered rendered yaw instead.
-        turnRateDegS: 0,
+        x: tr.lastBaseX + ux * cruiseWu * lead,
+        y: Math.max(0, tr.lastBaseY + base.vy * lead),
+        z: tr.lastBaseZ + uz * cruiseWu * lead,
+        vx: ux * cruiseWu,
+        vz: uz * cruiseWu,
+        heading: tr.headingConfident ? tr.frozenHeading : base.heading,
+        gsKt: tr.cruiseGsKt,
       };
     }
+    tr.playoutT = newest.t;
+    tr.adaptiveDelayS = Math.max(0, nowT - tr.playoutT);
+    tr.pathS = 0;
   } else {
-    tr.playoutMode = "dead-reckoning";
-    base = evalCircularDeadReckon(newest, tr.turnRateDegPerS, tr.playoutT - newest.t);
+    const path = buildArcLengthPath(buf);
+    if (tr.pathS > path.totalS) tr.pathS = path.totalS;
+    if (tr.hasLastBase && path.totalS > 1e-6) {
+      // Leaving dead-reckoning when the path grows: pick up at the DR pose projected onto the
+      // new segment — never snap back to the old tip (that caused 2.5× clamp surges).
+      if (prevMode === "dead-reckoning" && path.totalS > tr.pathS + 1e-6) {
+        tr.pathS = nearestArcLengthOnPath(buf, path, tr.lastBaseX, tr.lastBaseY, tr.lastBaseZ);
+      } else {
+        const probed = sampleArcLengthPath(
+          buf,
+          path,
+          Math.min(tr.pathS, path.totalS),
+          _arcSampleScratch,
+        );
+        const err = Math.hypot(
+          probed.x - tr.lastBaseX,
+          probed.y - tr.lastBaseY,
+          probed.z - tr.lastBaseZ,
+        );
+        // Buffer compaction / teleport: re-anchor arc length to the last stable base.
+        if (err > Math.max(8, cruiseWu * 0.75)) {
+          tr.pathS = nearestArcLengthOnPath(buf, path, tr.lastBaseX, tr.lastBaseY, tr.lastBaseZ);
+        }
+      }
+    }
+
+    // Delay headroom is established by seeding / starting behind the tip — never by yanking
+    // pathS backward (that rubber-banded) or by crawling slower than cruise (Andrew: no stall).
+    // `desiredDelay` still drives targetDelayS / telemetry via computeTargetPlayoutDelay above.
+    const _headroomTargetS = desiredDelay;
+
+    const ds = cruiseWu * safeDt;
+    const nextS = tr.pathS + ds;
+    if (nextS >= path.totalS - 1e-6) {
+      tr.playoutMode = "dead-reckoning";
+      const overshoot = Math.max(0, nextS - path.totalS);
+      tr.pathS = path.totalS;
+      const tip = sampleArcLengthPath(buf, path, path.totalS, _arcSampleScratch);
+      const leadS = cruiseWu > 1e-6 ? overshoot / cruiseWu : 0;
+      const anchor: BufferedTelemetrySample = {
+        t: tip.t,
+        x: tip.x,
+        y: tip.y,
+        z: tip.z,
+        heading: tip.heading,
+        headingKnown: true,
+        gsKt: tr.cruiseGsKt,
+        vertRateFpm: tip.vertRateFpm,
+        speedWorld: cruiseWu,
+        vx: tip.tx * cruiseWu,
+        vy: vertRateFpmToWorldVy(tip.vertRateFpm, tr.horizMetres || RS_HORIZ_METRES),
+        vz: tip.tz * cruiseWu,
+        lifecycle: tip.lifecycle,
+      };
+      base = evalCircularDeadReckon(anchor, tr.turnRateDegPerS, leadS);
+      base = { ...base, gsKt: tr.cruiseGsKt, vx: tip.tx * cruiseWu, vz: tip.tz * cruiseWu };
+      tr.playoutT = tip.t + leadS;
+    } else {
+      tr.playoutMode = "interpolating";
+      tr.pathS = nextS;
+      const smp = sampleArcLengthPath(buf, path, tr.pathS, _arcSampleScratch);
+      const vy = vertRateFpmToWorldVy(smp.vertRateFpm, tr.horizMetres || RS_HORIZ_METRES);
+      base = {
+        x: smp.x,
+        y: smp.y,
+        z: smp.z,
+        vx: smp.tx * cruiseWu,
+        vy,
+        vz: smp.tz * cruiseWu,
+        heading: smp.heading,
+        turnRateDegS: 0,
+        lifecycle: smp.lifecycle,
+        gsKt: tr.cruiseGsKt,
+        vertRateFpm: smp.vertRateFpm,
+      };
+      tr.playoutT = smp.t;
+      if (Math.hypot(smp.tx, smp.tz) > 0.25) {
+        tr.frozenHeading = smp.heading;
+        tr.headingConfident = true;
+      }
+    }
+    tr.adaptiveDelayS = Math.max(0, nowT - tr.playoutT);
+  }
+
+  // Hard frame-step cap vs cruise·dt — last line of defence against 10–58× median surges.
+  if (tr.hasLastBase && safeDt > 0) {
+    const rawDx = base.x - tr.lastBaseX;
+    const rawDy = base.y - tr.lastBaseY;
+    const rawDz = base.z - tr.lastBaseZ;
+    const clamped = clampFrameStep(rawDx, rawDy, rawDz, Math.max(cruiseWu, 1e-4), safeDt);
+    base = {
+      ...base,
+      x: tr.lastBaseX + clamped.dx,
+      y: Math.max(0, tr.lastBaseY + clamped.dy),
+      z: tr.lastBaseZ + clamped.dz,
+    };
   }
 
   // Slow / ground guard at playout time: freeze heading & kill phantom horizontal velocity.
