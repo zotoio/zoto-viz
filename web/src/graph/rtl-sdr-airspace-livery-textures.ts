@@ -784,11 +784,20 @@ function buildTailTexture(spec: LiverySpec, mirrorX = false): THREE.CanvasTextur
 
   if (mirrorX) {
     const flipped = makeCanvas(S, S);
-    if (!flipped) return makeTex(canvas, true);
-    flipped.ctx.translate(S, 0);
-    flipped.ctx.scale(-1, 1);
-    flipped.ctx.drawImage(canvas, 0, 0);
-    return makeTex(flipped.canvas, true);
+    if (flipped) {
+      flipped.ctx.translate(S, 0);
+      flipped.ctx.scale(-1, 1);
+      flipped.ctx.drawImage(canvas, 0, 0);
+      return makeTex(flipped.canvas, true);
+    }
+    // Fail closed: never hand the port flank an unflipped albedo (that reads as mirrored
+    // glyphs from outside). Fall back to a GPU-side horizontal mirror of the same canvas.
+    const tex = makeTex(canvas, true);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.repeat.x = -1;
+    tex.offset.x = 1;
+    tex.needsUpdate = true;
+    return tex;
   }
 
   return makeTex(canvas, true);

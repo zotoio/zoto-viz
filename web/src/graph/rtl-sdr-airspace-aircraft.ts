@@ -250,19 +250,24 @@ export function tailFinUv(side: 1 | -1, chordFrac: number, heightFrac: number): 
 /**
  * Sample one outward fin triangle: world-space face normal, mesh +U (dP/du), and the
  * outward-viewer camera-right axis. With a non-mirrored albedo, LTR reading from outside
- * requires `plusU · cameraRight > 0`. Starboard uses a mirrored albedo, so the *glyph*
+ * requires `plusU · cameraRight > 0`. Port (−Z) uses a mirrored albedo, so the *glyph*
  * reading direction is −plusU; callers should apply that when asserting LTR.
+ *
+ * Does **not** silently flip an inward winding normal — `windingOutward` reports whether
+ * the geometric winding already faces the flank (FrontSide cull relies on that).
  */
 export function sampleTailFinUvOrientation(
   geo: THREE.BufferGeometry,
   side: 1 | -1,
 ): {
   outwardNormal: THREE.Vector3;
+  /** True when the triangle winding already faces the flank (no corrective negate). */
+  windingOutward: boolean;
   plusUWorld: THREE.Vector3;
   plusUDotNose: number;
   cameraRight: THREE.Vector3;
   plusUDotCameraRight: number;
-  /** Glyph reading dir · cameraRight after accounting for mirrored starboard albedo. */
+  /** Glyph reading dir · cameraRight after accounting for mirrored port albedo. */
   effectiveReadingDotCameraRight: number;
 } {
   const pos = geo.getAttribute("position") as THREE.BufferAttribute;
@@ -288,11 +293,12 @@ export function sampleTailFinUvOrientation(
   const vb = uv.getY(ib);
   const vc = uv.getY(ic);
 
-  // Geometric face normal from winding; flip if it points inward (away from side).
+  // Geometric face normal from winding.
   const ab = new THREE.Vector3().subVectors(b, a);
   const ac = new THREE.Vector3().subVectors(c, a);
-  const outwardNormal = new THREE.Vector3().crossVectors(ab, ac).normalize();
-  if (outwardNormal.z * side < 0) outwardNormal.negate();
+  const windingNormal = new THREE.Vector3().crossVectors(ab, ac).normalize();
+  const windingOutward = windingNormal.z * side > 0;
+  const outwardNormal = windingOutward ? windingNormal : windingNormal.clone().negate();
 
   // Solve dP/du from the triangle (P = P0 + u*Pu + v*Pv).
   // [ub-ua, vb-va; uc-ua, vc-va] * [Pu; Pv] = [B-A; C-A]
@@ -332,6 +338,7 @@ export function sampleTailFinUvOrientation(
 
   return {
     outwardNormal,
+    windingOutward,
     plusUWorld,
     plusUDotNose,
     cameraRight,
@@ -600,12 +607,16 @@ function buildJetMesh(spec: LiverySpec): THREE.Group {
     tailMatPort,
   );
   finPort.position.set(0, 0.24, 0);
+  finPort.userData.tailSide = -1 as const;
+  finPort.userData.role = "tail-fin";
   const finStbd = addPart(
     g,
     buildTexturedTailFinSide(-1.12, -2.28, -1.92, -2.48, 1.24, 0.125, 0.045, 1),
     tailMatStarboard,
   );
   finStbd.position.set(0, 0.24, 0);
+  finStbd.userData.tailSide = 1 as const;
+  finStbd.userData.role = "tail-fin";
 
   // 7. Twin underwing high-bypass turbofans with sculpted cowling, chrome lip, spinning fan blades & core cone
   const cowlingGeo = buildTurbofanCowling();
@@ -785,12 +796,16 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
     tailMatPort,
   );
   finPort.position.set(0, 0.18, 0);
+  finPort.userData.tailSide = -1 as const;
+  finPort.userData.role = "tail-fin";
   const finStbd = addPart(
     g,
     buildTexturedTailFinSide(-0.98, -1.86, -1.56, -2.02, 1.04, 0.1, 0.038, 1),
     tailMatStarboard,
   );
   finStbd.position.set(0, 0.18, 0);
+  finStbd.userData.tailSide = 1 as const;
+  finStbd.userData.role = "tail-fin";
 
   for (const side of [-1, 1] as const) {
     const stabGroup = new THREE.Group();
@@ -869,6 +884,24 @@ function buildRegionalMesh(spec: LiverySpec): THREE.Group {
   topBeacon.position.set(-1.68, 1.24, 0);
 
   return g;
+}
+
+/** Live mesh fin parts tagged by {@link buildJetMesh} / {@link buildRegionalMesh}. */
+export type AircraftTailFin = {
+  mesh: THREE.Mesh;
+  side: 1 | -1;
+};
+
+/** Collect vertical-fin meshes from a pooled/synced aircraft (via `userData.tailSide`). */
+export function listAircraftTailFins(root: THREE.Object3D): AircraftTailFin[] {
+  const out: AircraftTailFin[] = [];
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const side = mesh.userData.tailSide;
+    if (side === 1 || side === -1) out.push({ mesh, side });
+  });
+  return out;
 }
 
 const prototypeCache = new Map<string, THREE.Group>();

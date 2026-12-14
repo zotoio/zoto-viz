@@ -20,6 +20,7 @@ describe("rtl-sdr-airspace livery mapping", () => {
     ["QLK123", LiveryId.Qantas, AirframeClass.Jet],
     ["VOZ876", LiveryId.VirginAustralia, AirframeClass.Jet],
     ["JST414", LiveryId.Jetstar, AirframeClass.Jet],
+    ["TGW779", LiveryId.Scoot, AirframeClass.Jet],
     ["RXA123", LiveryId.Rex, AirframeClass.Regional],
     ["SIA221", LiveryId.Singapore, AirframeClass.Jet],
     ["ANZ101", LiveryId.AirNewZealand, AirframeClass.Jet],
