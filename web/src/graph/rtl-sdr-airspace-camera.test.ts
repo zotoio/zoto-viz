@@ -1209,7 +1209,22 @@ describe("rtl-sdr-airspace camera director", () => {
     expect(last.followedHash).toBe(near.hash);
 
     const dists: number[] = [];
+    const offAxis: number[] = [];
     let switched = false;
+    const lookOffAxisDeg = (pose: typeof last, ac: TrackedAircraft): number => {
+      const lx = pose.target[0] - pose.position[0];
+      const ly = pose.target[1] - pose.position[1];
+      const lz = pose.target[2] - pose.position[2];
+      const lLen = Math.hypot(lx, ly, lz);
+      const tx = ac.x - pose.position[0];
+      const ty = ac.y - pose.position[1];
+      const tz = ac.z - pose.position[2];
+      const tLen = Math.hypot(tx, ty, tz);
+      if (lLen < 1e-6 || tLen < 1e-6) return 180;
+      const cos = Math.max(-1, Math.min(1, (lx * tx + ly * ty + lz * tz) / (lLen * tLen)));
+      return (Math.acos(cos) * 180) / Math.PI;
+    };
+    const cam = new THREE.PerspectiveCamera(42, 16 / 9, 0.05, 32000);
     for (let i = 0; i < 120; i++) {
       last = step([near, far], far.hash, 0.05);
       if (last.followedHash === far.hash && last.phase === "to-follow") {
@@ -1220,6 +1235,18 @@ describe("rtl-sdr-airspace camera director", () => {
           last.position[2] - far.z,
         );
         dists.push(d);
+        offAxis.push(lookOffAxisDeg(last, far));
+        cam.fov = last.fov;
+        cam.near = Math.max(0.04, last.near);
+        cam.position.set(...last.position);
+        cam.lookAt(...last.target);
+        cam.updateProjectionMatrix();
+        cam.updateMatrixWorld(true);
+        const ndc = new THREE.Vector3(far.x, far.y, far.z).project(cam);
+        // New subject must stay in front of the camera and inside the frustum.
+        expect(ndc.z, `ndc.z@${i}`).toBeLessThan(1);
+        expect(Math.abs(ndc.x), `ndc.x@${i}`).toBeLessThan(1.15);
+        expect(Math.abs(ndc.y), `ndc.y@${i}`).toBeLessThan(1.15);
       }
       if (switched && last.phase === "follow" && last.followedHash === far.hash) break;
     }
@@ -1244,5 +1271,10 @@ describe("rtl-sdr-airspace camera director", () => {
       expect(fill).toBeLessThanOrEqual(FOLLOW_CHASE_FILL_HARD_MAX + 0.05);
       expect(d / extent).toBeGreaterThanOrEqual(FOLLOW_CHASE_DIST_MIN_MUL - 0.05);
     }
+    // Aim must stay coupled to the new subject (Codex: was ~170° looking at the old plane).
+    for (const ang of offAxis) {
+      expect(ang).toBeLessThan(25);
+    }
+    expect(Math.max(...offAxis)).toBeLessThan(20);
   });
 });

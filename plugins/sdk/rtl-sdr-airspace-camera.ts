@@ -1035,6 +1035,40 @@ export class AirspaceCameraDirector {
     }
   }
 
+  /**
+   * After a shallow-arc eye move/cap, keep aim looking through the new subject.
+   * Independent aim springs otherwise stay pointed at the previous aircraft and
+   * the new plane ends up behind the camera for most of the blend.
+   */
+  private realignFollowSwitchAim(
+    followedAc: TrackedAircraft,
+    desiredAim: readonly [number, number, number],
+  ): void {
+    const toX = followedAc.x - this.eye[0];
+    const toY = followedAc.y - this.eye[1];
+    const toZ = followedAc.z - this.eye[2];
+    const dist = Math.hypot(toX, toY, toZ);
+    if (dist < 1e-4) {
+      this.aim[0] = desiredAim[0];
+      this.aim[1] = desiredAim[1];
+      this.aim[2] = desiredAim[2];
+    } else {
+      const desiredDist = Math.hypot(
+        desiredAim[0] - this.eye[0],
+        desiredAim[1] - this.eye[1],
+        desiredAim[2] - this.eye[2],
+      );
+      // Aim through the subject; prefer the settled chase aim depth when it still
+      // points forward along eye→aircraft.
+      const along = Math.max(dist * 0.92, Math.min(desiredDist > 1e-4 ? desiredDist : dist * 1.05, dist * 1.4));
+      const s = along / dist;
+      this.aim[0] = this.eye[0] + toX * s;
+      this.aim[1] = this.eye[1] + toY * s;
+      this.aim[2] = this.eye[2] + toZ * s;
+    }
+    this.aimV[0] = this.aimV[1] = this.aimV[2] = 0;
+  }
+
   private enterToOverview(): void {
     this.transFrom = this.snapshotCurrent();
     this.followedHash = null;
@@ -1327,6 +1361,7 @@ export class AirspaceCameraDirector {
         this.enforceFollowSwitchDistanceCap(followedAc, envelope, floorY);
         // Keep the hard-fill floor so the arc never collapses inside MIN stand-off.
         this.enforceFollowFillFloor(followedAc, floorY);
+        this.realignFollowSwitchAim(followedAc, desired.target);
       } else {
         // Overview→follow: pure critically-damped blend toward the moving chase pose.
         this.stepSprings(
