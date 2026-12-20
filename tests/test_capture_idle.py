@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import pytest
-
 from service import capture_idle, display_session
 
 
@@ -77,29 +75,33 @@ def test_display_idle_pauses_without_viewer() -> None:
     assert "display" in ctrl.status.reason or ctrl.status.reason == "viewer"
 
 
-@pytest.mark.asyncio
-async def test_gate_sleep_returns_when_paused() -> None:
-    gate = capture_idle.CaptureIdleGate()
-    gate.pause()
-    task = asyncio.create_task(gate.sleep(30.0, step=0.05))
-    await asyncio.sleep(0.05)
-    gate.resume()
-    await asyncio.wait_for(task, timeout=1.0)
+def test_gate_sleep_returns_when_paused() -> None:
+    async def run() -> None:
+        gate = capture_idle.CaptureIdleGate()
+        gate.pause()
+        task = asyncio.create_task(gate.sleep(30.0, step=0.05))
+        await asyncio.sleep(0.05)
+        gate.resume()
+        await asyncio.wait_for(task, timeout=1.0)
+
+    asyncio.run(run())
 
 
-@pytest.mark.asyncio
-async def test_gate_wait_running_unblocks_on_resume() -> None:
-    gate = capture_idle.CaptureIdleGate()
-    gate.pause()
-    done = asyncio.Event()
+def test_gate_wait_running_unblocks_on_resume() -> None:
+    async def run() -> None:
+        gate = capture_idle.CaptureIdleGate()
+        gate.pause()
+        done = asyncio.Event()
 
-    async def worker() -> None:
-        await gate.wait_running()
-        done.set()
+        async def worker() -> None:
+            await gate.wait_running()
+            done.set()
 
-    task = asyncio.create_task(worker())
-    await asyncio.sleep(0.02)
-    assert done.is_set() is False
-    gate.resume()
-    await asyncio.wait_for(done.wait(), timeout=1.0)
-    await task
+        task = asyncio.create_task(worker())
+        await asyncio.sleep(0.02)
+        assert done.is_set() is False
+        gate.resume()
+        await asyncio.wait_for(done.wait(), timeout=1.0)
+        await task
+
+    asyncio.run(run())
