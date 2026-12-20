@@ -67,6 +67,7 @@ from . import sdm
 from . import source_consent
 from . import sources
 from . import walls
+from . import capture_idle
 from . import idle
 from . import plugin_catalog
 from . import sysconfig
@@ -125,6 +126,7 @@ DISCOVERY_EVERY_S = 60
 PERSIST_EVERY_S = 30
 _PUBLISH_CACHE_S = 1.0
 _publish_memo: tuple[float, dict] | None = None
+_capture_idle_ctrl: capture_idle.CaptureIdleController | None = None
 TLS_PORTS = {"443", "8443", "853", "993", "995", "465", "5223", "5228"}
 
 
@@ -1421,9 +1423,11 @@ async def _kill_group(proc: asyncio.subprocess.Process) -> None:
     await _close_proc(proc)
 
 
-async def capture_loop(state: State, bpf: str, wifi_keys: Path) -> None:
+async def capture_loop(state: State, bpf: str, wifi_keys: Path, gate: capture_idle.CaptureIdleGate) -> None:
     backoff = 2
     while True:
+        await gate.wait_running()
+        gate.clear_interrupt()
         # re-read before every start: an interface that vanished while tshark was down (a USB radio re-plugged)
         # would otherwise stay in the list and make every start fail
         state.refresh_interfaces()
@@ -1445,7 +1449,7 @@ async def capture_loop(state: State, bpf: str, wifi_keys: Path) -> None:
             )
         except FileNotFoundError:
             log(f"capture: {cmd[0]} not found on PATH; install tshark (`zoto-viz install --yes`)")
-            await asyncio.sleep(60)
+            await gate.sleep(60)
             continue
         assert proc.stdout
 
@@ -1465,6 +1469,10 @@ async def capture_loop(state: State, bpf: str, wifi_keys: Path) -> None:
         recycled = False
         try:
             while True:
+                if gate.should_interrupt():
+                    await _kill_group(proc)
+                    recycled = True
+                    break
                 now = time.time()
                 if now - rss_at >= 60:
                     rss_at = now
@@ -1475,7 +1483,9 @@ async def capture_loop(state: State, bpf: str, wifi_keys: Path) -> None:
                         await _kill_group(proc)
                         break
                 try:
-                    raw = await proc.stdout.readline()
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
                 except ValueError:
                     # a line past the limit: readline() has dropped it and reading continues with the next
                     oversize += 1
@@ -1526,14 +1536,16 @@ async def capture_loop(state: State, bpf: str, wifi_keys: Path) -> None:
             backoff = 2 if time.time() - t0 > 60 else min(backoff * 2, 60)
         from . import signals
 
-        signals.capture_restart(restart_reason, rc)
-        await asyncio.sleep(backoff)
+        if gate.running:
+            signals.capture_restart(restart_reason, rc)
+        await gate.sleep(backoff)
 
 
-async def wifi_scan_loop(state: State) -> None:
+async def wifi_scan_loop(state: State, gate: capture_idle.CaptureIdleGate) -> None:
     """Periodic NetworkManager scan fills in SSIDs/APs on every channel; monitor-mode frames decode the current one."""
     rescan = True
     while True:
+        await gate.wait_running()
         try:
             rows = await asyncio.to_thread(rf.nmcli_scan, rescan)
             iface = next((n for n in state.ifaces if is_wifi_radio(n) and n not in state.wlan), "")
@@ -1550,7 +1562,7 @@ async def wifi_scan_loop(state: State) -> None:
         except Exception as e:  # noqa: BLE001
             log(f"wifi scan failed: {e}")
         rescan = True
-        await asyncio.sleep(45)
+        await gate.sleep(45)
 
 
 def refresh_hop_plan(state: State) -> None:
@@ -1632,10 +1644,10 @@ def _bt_addr(raw: str) -> str:
     return ""
 
 
-async def bluetooth_loop(state: State) -> None:
+async def bluetooth_loop(state: State, gate: capture_idle.CaptureIdleGate) -> None:
     """HCI capture (decoded advertisements) in parallel with bluetoothctl inquiry (names)."""
-    tshark_task = asyncio.create_task(_bt_tshark_loop(state))
-    scan_task = asyncio.create_task(_bt_scan_loop(state))
+    tshark_task = asyncio.create_task(_bt_tshark_loop(state, gate))
+    scan_task = asyncio.create_task(_bt_scan_loop(state, gate))
     try:
         await asyncio.gather(tshark_task, scan_task)
     except asyncio.CancelledError:
@@ -1645,9 +1657,11 @@ async def bluetooth_loop(state: State) -> None:
         raise
 
 
-async def _bt_tshark_loop(state: State) -> None:
+async def _bt_tshark_loop(state: State, gate: capture_idle.CaptureIdleGate) -> None:
     backoff, warned = 2, False
     while True:
+        await gate.wait_running()
+        gate.clear_interrupt()
         cmd = wrap_privileged(bt_tshark_cmd())
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1662,7 +1676,16 @@ async def _bt_tshark_loop(state: State) -> None:
         assert proc.stdout
         n = 0
         try:
-            async for raw in proc.stdout:
+            while True:
+                if gate.should_interrupt():
+                    await _kill_group(proc)
+                    break
+                try:
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+                if not raw:
+                    break
                 line = raw.decode(errors="replace").rstrip("\n")
                 if not line:
                     continue
@@ -1694,21 +1717,22 @@ async def _bt_tshark_loop(state: State) -> None:
             log("bluetooth0 capture unavailable" + (f" ({err.splitlines()[-1][:160]})" if err else "") + "; names still come from bluetoothctl")
             warned = True
         backoff = 2 if n else min(backoff * 2, 60)
-        await asyncio.sleep(backoff)
+        await gate.sleep(backoff)
 
 
-async def _bt_scan_loop(state: State) -> None:
+async def _bt_scan_loop(state: State, gate: capture_idle.CaptureIdleGate) -> None:
     if not shutil.which("bluetoothctl"):
         log("bluetoothctl not found; Bluetooth plugin will stay empty without HCI capture")
         return
     while True:
+        await gate.wait_running()
         try:
             await _bluetoothctl_scan(state)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
             log(f"bluetoothctl scan failed: {e}")
-        await asyncio.sleep(8)
+        await gate.sleep(8)
 
 
 async def _bluetoothctl_scan(state: State) -> None:
@@ -1787,16 +1811,17 @@ def discover_once(state: State) -> None:
         state.add_name(state.local_ip, os.uname().nodename, "self")
 
 
-async def discovery_loop(state: State, pool: ThreadPoolExecutor) -> None:
+async def discovery_loop(state: State, pool: ThreadPoolExecutor, gate: capture_idle.CaptureIdleGate) -> None:
     loop = asyncio.get_running_loop()
     while True:
+        await gate.wait_running()
         t0 = time.time()
         try:
             await loop.run_in_executor(pool, discover_once, state)
             log(f"discovery pass: {len(state.devices)} devices ({time.time() - t0:.1f}s)")
         except Exception as e:  # noqa: BLE001
             log(f"discovery failed: {e}")
-        await asyncio.sleep(DISCOVERY_EVERY_S)
+        await gate.sleep(DISCOVERY_EVERY_S)
 
 
 async def cert_probe_loop(state: State, pool: ThreadPoolExecutor) -> None:
@@ -1837,7 +1862,7 @@ def publish_state(state: State, *, refresh: bool = False) -> dict:
     thousands of devices on the event loop and starve other requests.
     The broadcast tick passes ``refresh=True`` so the socket still moves.
     """
-    global _publish_memo
+    global _publish_memo, _capture_idle_ctrl
     now = time.time()
     if not refresh and _publish_memo and now - _publish_memo[0] < _PUBLISH_CACHE_S:
         return _publish_memo[1]
@@ -1848,6 +1873,8 @@ def publish_state(state: State, *, refresh: bool = False) -> dict:
     rev = repo_sync.repo_rev()
     if rev:
         msg["repoRev"] = rev
+    if _capture_idle_ctrl is not None:
+        msg["captureIdle"] = _capture_idle_ctrl.status.public()
     _publish_memo = (now, msg)
     return msg
 
@@ -1995,8 +2022,15 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(heartbeat=20)
     await ws.prepare(request)
     meta = _ws_meta(request.app)
+    idle_ctrl: capture_idle.CaptureIdleController | None = request.app.get("capture_idle")
+    viewer_id = idle_ctrl.register_client() if idle_ctrl is not None else 0
     # delta clients start with a full frame on the next tick (they need a seq-aligned base)
-    meta[ws] = {"delta": state_delta.wants_delta(request.query), "paused": False, "need_full": True}
+    meta[ws] = {
+        "delta": state_delta.wants_delta(request.query),
+        "paused": False,
+        "need_full": True,
+        "viewer_id": viewer_id,
+    }
     request.app["clients"].add(ws)
     log(f"client connected ({len(request.app['clients'])})")
     try:
@@ -2015,9 +2049,19 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
             elif kind in ("resume", "resync"):
                 meta[ws]["paused"] = False
                 meta[ws]["need_full"] = True
+            elif kind == "viewer" and isinstance(cmd, dict) and idle_ctrl is not None:
+                idle_ctrl.set_viewer(
+                    viewer_id,
+                    visible=bool(cmd["visible"]) if "visible" in cmd else None,
+                    focused=bool(cmd["focused"]) if "focused" in cmd else None,
+                )
+                idle_ctrl.tick()
     finally:
         request.app["clients"].discard(ws)
         meta.pop(ws, None)
+        if idle_ctrl is not None:
+            idle_ctrl.unregister_client(viewer_id)
+            idle_ctrl.tick()
         log(f"client disconnected ({len(request.app['clients'])})")
     return ws
 
@@ -2126,9 +2170,27 @@ async def index(request: web.Request) -> web.StreamResponse:
 
 
 async def on_startup(app: web.Application) -> None:
+    global _capture_idle_ctrl
     state: State = app["state"]
     pool = ThreadPoolExecutor(max_workers=20)
     app["pool"] = pool
+    grace = float(app.get("capture_idle_grace_s", capture_idle.DEFAULT_GRACE_S))
+    gate = capture_idle.CaptureIdleGate()
+    idle_ctrl = capture_idle.CaptureIdleController(gate, grace)
+    last_paused: list[bool] = [False]
+
+    def _idle_log(st: capture_idle.CaptureIdleStatus) -> None:
+        if st.paused == last_paused[0]:
+            return
+        last_paused[0] = st.paused
+        capture_idle.log_transition(st, log=log)
+
+    idle_ctrl.add_change_listener(_idle_log)
+    _capture_idle_ctrl = idle_ctrl
+    app["capture_idle"] = idle_ctrl
+    app["capture_gate"] = gate
+    if idle_ctrl.enabled:
+        log(f"capture idle: grace {int(grace)} s (0 disables; env {capture_idle.GRACE_ENV})")
     hooks.bind(lambda pid: hooks.Host(pid, state=state))
     # Compile the catalog before the port listens. scan() is GIL-heavy (~7s);
     # running it after bind (even in a worker thread) starves HTTP so curl
@@ -2142,15 +2204,16 @@ async def on_startup(app: web.Application) -> None:
     except Exception as e:  # noqa: BLE001
         log(f"plugin service load: {e}")
     app["tasks"] = [
-        asyncio.create_task(capture_loop(state, app["bpf"], app["wifi_keys"])),
-        asyncio.create_task(wifi_scan_loop(state)),
+        asyncio.create_task(capture_loop(state, app["bpf"], app["wifi_keys"], gate)),
+        asyncio.create_task(wifi_scan_loop(state, gate)),
         asyncio.create_task(hop_status_loop(state)),
         asyncio.create_task(gateway_probe_loop(state)),
-        asyncio.create_task(bluetooth_loop(state)),
-        asyncio.create_task(discovery_loop(state, pool)),
+        asyncio.create_task(bluetooth_loop(state, gate)),
+        asyncio.create_task(discovery_loop(state, pool, gate)),
         asyncio.create_task(cert_probe_loop(state, pool)),
         asyncio.create_task(housekeeping_loop(state)),
         asyncio.create_task(broadcast_loop(app)),
+        asyncio.create_task(idle_ctrl.loop()),
         asyncio.create_task(page_health.watchdog_loop(app)),
         asyncio.create_task(plugin_watch_loop(app)),
         asyncio.create_task(local_drop_watch_loop(app)),
@@ -2226,6 +2289,7 @@ def make_app(
     insecure_lan: bool = False,
     operator_token: str = "",
     setup_request_guard: bool = True,
+    capture_idle_grace_s: float | None = None,
 ) -> web.Application:
     from . import pack_asset_frames
 
@@ -2239,6 +2303,11 @@ def make_app(
             app, bind=bind, port=port, allowed_hosts=allowed_hosts or [],
         )
     app["state"], app["bpf"], app["clients"], app["wifi_keys"] = state, bpf, set(), wifi_keys
+    app["capture_idle_grace_s"] = (
+        float(capture_idle_grace_s)
+        if capture_idle_grace_s is not None
+        else capture_idle.DEFAULT_GRACE_S
+    )
     app["csrf"] = access.new_token()
     app["pack_asset_secret"] = access.new_pack_asset_secret()
     app["insecure_lan"] = insecure_lan
@@ -2394,6 +2463,14 @@ def main() -> None:
         default=None,
         help="hold idle/sleep so the display does not blank (default on; off when headless/CI; sys-config.yml)",
     )
+    p.add_argument(
+        "--capture-idle-grace",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="pause capture after this many seconds without a focused tab or with display off/locked "
+        f"(default: sys-config.yml / {int(capture_idle.DEFAULT_GRACE_S)} s; 0 disables)",
+    )
     p.add_argument("-f", "--filter", default="", help="BPF capture filter, e.g. 'not port 22'")
     p.add_argument("--fresh", action="store_true", help="ignore persisted state")
     p.add_argument("--wifi-keys", type=Path, default=WIFI_KEYS_FILE, metavar="FILE",
@@ -2452,6 +2529,7 @@ def main() -> None:
     # shutdown_timeout bounds the wait for in-flight requests; the unit gives us 10 s in total
     try:
         extra_hosts = [str(h) for h in (listen.get("allowed_hosts") or [])]
+        grace = sysconfig.capture_idle_grace_s(cfg, override=args.capture_idle_grace)
         app = make_app(
             state,
             args.filter,
@@ -2461,6 +2539,7 @@ def main() -> None:
             allowed_hosts=extra_hosts,
             insecure_lan=listen["insecure_lan"],
             operator_token=operator_token,
+            capture_idle_grace_s=grace,
         )
         web.run_app(app, host=listen["bind"], port=listen["port"], **run_app_kwargs())
     finally:
