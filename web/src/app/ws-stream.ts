@@ -8,12 +8,19 @@
  *  - requests a resync when a delta does not line up with the last applied sequence.
  */
 import { applyPatch, type Patch } from "./state-delta";
+import { attachViewerPresence } from "./viewer-presence";
 
 /** The bit of `document` the stream needs (tests pass a tiny fake). */
 export type VisDoc = {
   visibilityState: DocumentVisibilityState;
+  hasFocus?(): boolean;
   addEventListener(type: "visibilitychange", fn: () => void): void;
   removeEventListener(type: "visibilitychange", fn: () => void): void;
+};
+
+type FocusWin = {
+  addEventListener(type: "focus" | "blur", fn: () => void): void;
+  removeEventListener(type: "focus" | "blur", fn: () => void): void;
 };
 
 export type StreamConfig = {
@@ -51,6 +58,7 @@ export type StreamDeps = {
   now?: () => number;
   random?: () => number;
   doc?: VisDoc;
+  win?: FocusWin;
 };
 
 export type StreamHandlers = {
@@ -87,7 +95,8 @@ export class StateStream {
   /** Opens so far (0 before the first); handlers see whether an open is a reconnect. */
   private opens = 0;
   readonly cfg: StreamConfig;
-  private readonly d: Required<Omit<StreamDeps, "doc">> & { doc: StreamDeps["doc"] };
+  private readonly d: Required<Omit<StreamDeps, "doc" | "win">> & { doc: StreamDeps["doc"]; win: StreamDeps["win"] };
+  private detachViewer: (() => void) | null = null;
 
   constructor(deps: StreamDeps, private readonly h: StreamHandlers, cfg: Partial<StreamConfig> = {}) {
     this.cfg = { ...DEFAULT_STREAM_CONFIG, ...cfg };
@@ -99,8 +108,14 @@ export class StateStream {
       now: deps.now ?? (() => Date.now()),
       random: deps.random ?? Math.random,
       doc: deps.doc ?? (typeof document !== "undefined" ? document : undefined),
+      win: deps.win ?? (typeof window !== "undefined" ? window : undefined),
     };
     this.d.doc?.addEventListener("visibilitychange", this.onVisibility);
+    this.detachViewer = attachViewerPresence({
+      doc: this.d.doc,
+      win: this.d.win,
+      send: (visible, focused) => this.sendViewer(visible, focused),
+    });
   }
 
   /** Reconnect attempts since the last successful frame. */
@@ -115,6 +130,8 @@ export class StateStream {
   stop(): void {
     this.stopped = true;
     this.d.doc?.removeEventListener("visibilitychange", this.onVisibility);
+    this.detachViewer?.();
+    this.detachViewer = null;
     this.clearTimers();
     const ws = this.ws;
     this.ws = null;
@@ -141,6 +158,7 @@ export class StateStream {
       // for this socket's first frame. Until then only a generous first-frame deadline applies.
       this.armStale(this.cfg.staleMs * FIRST_FRAME_STALE_FACTOR);
       if (this.hidden()) this.sendCmd("pause");
+      this.sendViewerFromDoc();
       this.h.onOpen?.(this.opens++ > 0);
     };
     ws.onmessage = (ev) => this.onMessage(ev.data);
@@ -172,6 +190,17 @@ export class StateStream {
     if (type === "resume" || type === "resync") this.paused = false;
   }
 
+  private sendViewer(visible: boolean, focused: boolean): void {
+    try { this.ws?.send(JSON.stringify({ type: "viewer", visible, focused })); } catch { /* closing */ }
+  }
+
+  private sendViewerFromDoc(): void {
+    const doc = this.d.doc;
+    const visible = (doc?.visibilityState ?? "visible") !== "hidden";
+    const focused = typeof doc?.hasFocus === "function" ? doc.hasFocus() : true;
+    this.sendViewer(visible, focused);
+  }
+
   private readonly onVisibility = (): void => {
     if (!this.cfg.pauseWhenHidden || !this.ws) return;
     if (this.d.doc?.visibilityState === "hidden") this.sendCmd("pause");
@@ -180,6 +209,7 @@ export class StateStream {
       this.lastMsgAt = this.d.now();
       this.armStale();
     }
+    this.sendViewerFromDoc();
   };
 
   private armStale(ms = this.cfg.staleMs): void {

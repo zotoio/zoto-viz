@@ -170,7 +170,11 @@ async def api_health(request: web.Request) -> web.Response:
         pid: {"ageSec": round(now - r.last, 1), "flagged": r.flagged, "stale": now - r.last > th.stale_sec, "beat": r.beat}
         for pid, r in _pages(request.app).items()
     }
-    return web.json_response({"ok": True, "thresholds": th.public(), "pages": rows})
+    body: dict[str, Any] = {"ok": True, "thresholds": th.public(), "pages": rows}
+    idle_ctrl = request.app.get("capture_idle")
+    if idle_ctrl is not None:
+        body["captureIdle"] = idle_ctrl.status.public()
+    return web.json_response(body)
 
 
 def sweep_stale(app: web.Application, now: float | None = None) -> list[str]:
