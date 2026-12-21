@@ -640,6 +640,8 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
   let lastHudSig = "";
   let lastTitleMode: "airport" | "follow" | "hidden" = "hidden";
   let lastFollowIdentitySig = "";
+  /** Hash of the aircraft whose title is currently shown — forces atomic refresh on retarget. */
+  let lastFollowTitleHash: number | null = null;
   let lastFollowLiveMs = 0;
   let lastFollowLiveSig = "";
 
@@ -981,6 +983,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
 
     lastTitleMode = "hidden";
     lastFollowIdentitySig = "";
+    lastFollowTitleHash = null;
     lastFollowLiveMs = 0;
     lastFollowLiveSig = "";
 
@@ -1080,20 +1083,25 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
       };
       const parts = formatFollowTitleParts(fields);
       const idSig = `${parts.identity}|${parts.route}`;
-      if (idSig !== lastFollowIdentitySig) {
+      // Retarget or first enter: identity + live must flip together (no stale altitude).
+      const aircraftChanged = lastFollowTitleHash !== followed.hash;
+      const forceAll = lastTitleMode !== "follow" || aircraftChanged;
+      if (forceAll || idSig !== lastFollowIdentitySig) {
         lastFollowIdentitySig = idSig;
+        lastFollowTitleHash = followed.hash;
         if (locationTitleIdEl) locationTitleIdEl.textContent = parts.identity;
         if (locationTitleRouteEl) {
           locationTitleRouteEl.textContent = parts.route;
           locationTitleRouteEl.hidden = !parts.route;
         }
       }
-      writeFollowLiveSlots(fields, lastTitleMode !== "follow", nowMs);
+      writeFollowLiveSlots(fields, forceAll, nowMs);
       setTitleMode("follow");
       return;
     }
 
     lastFollowIdentitySig = "";
+    lastFollowTitleHash = null;
     lastFollowLiveSig = "";
     if (!pending && hud.mode === "adsb" && airportTitle) {
       if (locationTitleAirportEl.textContent !== airportTitle) {
@@ -1472,6 +1480,7 @@ export function createAirspaceOverlay(): AirspaceOverlayController {
     lastOverlayMs = 0;
     lastTitleMode = "hidden";
     lastFollowIdentitySig = "";
+    lastFollowTitleHash = null;
     lastFollowLiveMs = 0;
     lastFollowLiveSig = "";
   }
