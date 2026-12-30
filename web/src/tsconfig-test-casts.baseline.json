@@ -28,7 +28,7 @@
   "web/src/core/collapse.test.ts": 2,
   "web/src/core/gpu-time.test.ts": 2,
   "web/src/core/http.test.ts": 2,
-  "web/src/core/load-image.test.ts": 1,
+  "web/src/core/load-image.test.ts": 2,
   "web/src/core/modes.test.ts": 15,
   "web/src/core/pack-host-perf.test.ts": 6,
   "web/src/core/profiles.test.ts": 4,

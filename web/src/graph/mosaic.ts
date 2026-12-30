@@ -16,7 +16,7 @@ import {
   inspectPaneStartup, nextGraphTile, nextHostSky, paneRecovery,
 } from "./pane-health";
 import {
-  assignTiles, clampRatio, closeLeaf, defaultTree, leafIds, mosaicPaneIdsWithViewChange, nextPaneTiles, nextPaneTilesForPicker, parseMosaicNode,
+  assignTiles, clampRatio, closeLeaf, defaultTree, heroLeafId, leafIds, mosaicPaneIdsWithViewChange, nextPaneTiles, nextPaneTilesForPicker, parseMosaicNode,
   parseMosaicTiles, structureKey, swapLeaves, type MosaicDir, type MosaicNode,
   setMosaicViewPool,
 } from "./mosaic-layout";
@@ -542,6 +542,9 @@ export class Mosaic {
     }
     const tiles = parseMosaicTiles(stored?.tiles);
     let parsed = parseMosaicNode(stored?.tree);
+    if (parsed && this.on && this.hero !== hero && !tiles.length) {
+      parsed = null;
+    }
     const preset = Number(size);
     // A leftover tree from another preset (or a center-hero wall) should not
     // survive a size chip / MCP size change unless the operator already closed
@@ -576,7 +579,7 @@ export class Mosaic {
       && ids.filter(isGraph).every((id) => this.paneBound(id));
     this.size = size;
     this.hero = hero;
-    this.heroId = hero !== "off" ? ids[0] ?? "" : "";
+    this.heroId = hero !== "off" ? heroLeafId(tree, hero) : "";
     this.tree = tree;
     this.maximized = max;
     document.body.classList.add("mosaic");
@@ -694,6 +697,14 @@ export class Mosaic {
     this.paintPanes(this.cfg.sync().theme);
     this.relayoutAll();
     this.emitLayout();
+  }
+
+  /** Escape / restore button: leave single-pane fill and show the full mosaic again. */
+  restoreMax(): boolean {
+    const id = this.maximized;
+    if (!id || !this.panes.has(id)) return false;
+    this.toggleMax(id);
+    return true;
   }
 
   toggleMax(id: string): void {

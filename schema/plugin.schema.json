@@ -153,10 +153,24 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 5000000
+          },
+          "role": {
+            "enum": ["mesh", "environment"],
+            "description": "mesh (default) is a host-mesh model. environment is an equirect .jpg/.png/.webp the web host turns into a PMREM env map for image-based lighting when the HD model set is on; it never takes a mesh slot. At most one per pack."
+          }
+        },
+        "if": {
+          "properties": { "role": { "const": "environment" } },
+          "required": ["role"]
+        },
+        "then": {
+          "properties": {
+            "path": { "pattern": "\\.(jpe?g|png|webp)$" },
+            "triangles": false
           }
         }
       },
-      "description": "Host-loaded mesh/texture assets (GLB/glTF/etc.). Digested into consent as assets_sha256."
+      "description": "Host-loaded mesh/texture assets (GLB/glTF/etc.). Digested into consent as assets_sha256. An entry with role: environment is the pack's HD image-based-lighting image."
     },
     "render": {
       "type": "object",
@@ -1116,6 +1130,156 @@
         }
       }
     },
+    "vizRtlSdrAircraft": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "icao",
+        "lat",
+        "lon"
+      ],
+      "properties": {
+        "icao": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 8
+        },
+        "callsign": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lon": {
+          "type": "number"
+        },
+        "altFt": {
+          "type": "number"
+        },
+        "track": {
+          "type": "number"
+        },
+        "gsKt": {
+          "type": "number"
+        },
+        "vertRateFpm": {
+          "type": "number"
+        },
+        "rssi": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "onGround": {
+          "type": "boolean"
+        },
+        "seenPos": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "squawk": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "aircraftType": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "reg": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "originCity": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "destinationCity": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "originIata": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3
+        },
+        "destinationIata": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3
+        }
+      }
+    },
+    "vizRtlSdrFeed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "live",
+        "simulated",
+        "receiver",
+        "aircraft",
+        "spectrum"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "adsb",
+            "spectrum"
+          ]
+        },
+        "feed": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "simulated": {
+          "type": "boolean"
+        },
+        "band": {
+          "enum": [
+            "fm",
+            "ism915"
+          ]
+        },
+        "receiver": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lat",
+            "lon"
+          ],
+          "properties": {
+            "lat": {
+              "type": "number"
+            },
+            "lon": {
+              "type": "number"
+            }
+          }
+        },
+        "aircraft": {
+          "type": "array",
+          "maxItems": 24,
+          "items": {
+            "$ref": "#/$defs/vizRtlSdrAircraft"
+          }
+        },
+        "spectrum": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        }
+      }
+    },
     "vizIdleSeed": {
       "title": "Inline viz idle seed",
       "description": "Static demo slices merged when the live monitor frame has empty packets/rf/talkers/headlines. Live non-empty slices always win.",
@@ -1154,6 +1318,9 @@
           "items": {
             "$ref": "#/$defs/vizHeadline"
           }
+        },
+        "rtlsdr": {
+          "$ref": "#/$defs/vizRtlSdrFeed"
         }
       },
       "anyOf": [
@@ -1175,6 +1342,11 @@
         {
           "required": [
             "headlines"
+          ]
+        },
+        {
+          "required": [
+            "rtlsdr"
           ]
         }
       ]

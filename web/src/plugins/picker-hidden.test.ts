@@ -15,6 +15,7 @@ import { pickPaneDiceView } from "../graph/pane-dice";
 import { applyPluginCatalog, dreamCycleModes, fillViewSelect, isPickerHidden, viewSelectOptions, type PluginView } from "./plugin";
 import { toPluginView } from "./plugin-visualisation";
 import type { ProfileSettings } from "../core/profiles";
+import { stagedShippedPackIds } from "../../test-support/staged-packs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const HIDDEN = [
@@ -75,14 +76,17 @@ describe("picker: hidden — the 7 fixture packs", () => {
     expect(inPane, "mosaic pane pickers list none either").toEqual([]);
   });
 
-  it("(b) pick-every-view: 70 view packs before, 63 after (picker rows drop by the 7 as well)", () => {
+  it("(b) pick-every-view: view packs before/after hidden picker filter (7 picker:hidden rows drop)", () => {
     applyPluginCatalog(shippedCatalog(true));
     const beforeRows = viewSelectOptions().length;
     const beforePacks = new Set(viewSelectOptions().map((o) => packOf(o.value))).size;
     applyPluginCatalog(shippedCatalog());
     const afterRows = viewSelectOptions().length;
     const afterPacks = new Set(viewSelectOptions().map((o) => packOf(o.value))).size;
-    expect({ beforePacks, afterPacks, dropped: beforeRows - afterRows }).toEqual({ beforePacks: 70, afterPacks: 63, dropped: 7 });
+    const visibleShipped = shippedCatalog(true).filter((p) => p.picker !== "hidden").length;
+    const visibleMenu = shippedCatalog().filter((p) => p.picker !== "hidden").length;
+    expect({ beforePacks, afterPacks, dropped: beforeRows - afterRows })
+      .toEqual({ beforePacks: visibleShipped, afterPacks: visibleMenu, dropped: 7 });
     expect(allModes().filter((m) => HIDDEN.includes(m.pluginId ?? "")).length, "still in the catalog").toBe(7);
   });
 

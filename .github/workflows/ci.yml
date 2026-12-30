@@ -109,7 +109,11 @@ jobs:
           pnpm approve-builds esbuild
       - name: Playwright Chromium (media-ask focus, starter pack smoke)
         working-directory: web
-        run: pnpm exec playwright install chromium --with-deps
+        run: |
+          # --with-deps can fail when a runner apt mirror 403s (e.g. packages.microsoft.com
+          # on Ubuntu resolute). Fall back to browser-only so the web job still proceeds.
+          pnpm exec playwright install chromium --with-deps \
+            || pnpm exec playwright install chromium
       - name: Revert-proof self-test (head runner, head tests)
         run: bash scripts/revert-proof-ci-selftest.sh head
       - name: Revert-proof self-test (head runner, base tests)

@@ -70,4 +70,34 @@ describe("applyAgentPatch with live consent news (QE K4b)", () => {
     expect(p.settings().mode).toBe("plugin:voxel-world");
     expect(p.host.writeAi).toHaveBeenCalledTimes(1);
   });
+
+  it("dispatches viewAction without rebuilding the frame when no other settings keys are present", async () => {
+    const p = page();
+    const runViewAction = vi.fn();
+    p.host.runViewAction = runViewAction;
+    await p.apply({ viewAction: { action: "reset_camera" } });
+    expect(runViewAction).toHaveBeenCalledWith({ action: "reset_camera" });
+    expect(p.host.applySettings).toHaveBeenCalledTimes(0);
+  });
+
+  it("deep-merges nested plugins and modeOptions knobs without clobbering sibling settings", async () => {
+    const p = page("plugin:rtl-sdr-airspace");
+    await p.apply({
+      plugins: { "rtl-sdr-airspace": { cameraMode: "overview", showGroundLabels: "1", showAircraftLabels: "1" } },
+      modeOptions: { "plugin:rtl-sdr-airspace": { cameraMode: "overview", showGroundLabels: "1" } },
+    });
+    await p.apply({
+      plugins: { "rtl-sdr-airspace": { cameraMode: "follow" } },
+      modeOptions: { "plugin:rtl-sdr-airspace": { cameraMode: "follow" } },
+    });
+    expect(p.settings().plugins["rtl-sdr-airspace"]).toEqual({
+      cameraMode: "follow",
+      showGroundLabels: "1",
+      showAircraftLabels: "1",
+    });
+    expect(p.settings().modeOptions["plugin:rtl-sdr-airspace"]).toEqual({
+      cameraMode: "follow",
+      showGroundLabels: "1",
+    });
+  });
 });

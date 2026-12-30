@@ -1,0 +1,13 @@
+engine: graph
+base: talkers
+look:
+  theme: dusk
+  backdrop: plugin
+  stageOnly: true
+  skyOpacity: 0.35
+  skyBright: 0.85
+  skySpeed: 0.35
+  skyAudio: false
+  gridOpacity: 0
+  mosaicSharedTheme: true
+options: []

@@ -9,16 +9,40 @@ import {
   hostMeshMatrixYawPos,
   type HostMeshInstanceExtras,
 } from "../../../plugins/sdk/host-mesh-frame";
+import { HostMeshEnv } from "./host-mesh-env";
 
 export type HostMeshAssetDecl = {
   id: string;
   path: string;
   sha256?: string;
+  /** `environment`: an equirect image for HD image-based lighting, never loaded as a mesh. */
+  role?: string;
 };
 
 export type HostMeshInstanceFrame = {
   assetId: string;
   matrices: Float32Array;
+};
+
+export type SceneryCameraContext = {
+  read: (slot: number, index: number) => number;
+  dt: number;
+  aspect: number;
+  userActive: boolean;
+  manualSeq: number;
+  resetSeq: number;
+  currentPosition: readonly [number, number, number];
+  currentTarget: readonly [number, number, number];
+  currentFov: number;
+};
+
+export type SceneryCameraPoseResult = {
+  yielded: boolean;
+  position: [number, number, number];
+  target: [number, number, number];
+  near: number;
+  far?: number;
+  fov?: number;
 };
 
 export const HOST_MESH_MAX_INSTANCES_DEFAULT = 48;
@@ -473,6 +497,7 @@ export class HostMeshLane {
   private motion: HostMeshMotionProfile = "standard";
   private hdLights: THREE.Group | null = null;
   private readonly finUniforms: FinRippleUniforms = { uFinTime: { value: 0 }, uFinAmp: { value: 0 } };
+  readonly env = new HostMeshEnv(this.group);
 
   constructor() {
     this.group.name = "HostMeshLane";
@@ -524,9 +549,24 @@ export class HostMeshLane {
     return true;
   }
 
+  /** Light the lane's scene from the pack's environment image (HD), or turn that lighting off. */
+  setEnvironment(packId: string, decl: HostMeshAssetDecl | null): Promise<boolean> {
+    if (!decl) {
+      this.env.clear();
+      return Promise.resolve(false);
+    }
+    return this.env.load(this.assetUrl(packId, decl.path, decl.sha256));
+  }
+
+  /** Rebuild GPU-generated state (the HD environment PMREM) after a WebGL context restore. */
+  contextRestored(): void {
+    this.env.contextRestored();
+  }
+
   clear(): void {
     this.loadEpoch += 1;
     this.pendingByAsset.clear();
+    this.env.clear();
     this.disposeScenery();
     this.clearLive();
     for (const t of this.templates.values()) {
@@ -809,6 +849,33 @@ export class HostMeshLane {
     this.group.add(root);
   }
 
+  /** Scenery with its own light rig (a night scene) sets `userData.ownLights`; the graph's lights step aside. */
+  sceneryOwnsLights(): boolean {
+    return this.scenery?.userData.ownLights === true;
+  }
+
+  /** Scenery with its own weather/atmosphere fog sets `userData.sceneFog`. */
+  sceneryFog(): THREE.Fog | THREE.FogExp2 | null {
+    const f = this.scenery?.userData.sceneFog as THREE.Fog | THREE.FogExp2 | undefined;
+    return f ?? null;
+  }
+
+  /** True when the active scenery owns a stateful camera director (`userData.cameraPose`). */
+  hasSceneryCamera(): boolean {
+    return typeof this.scenery?.userData.cameraPose === "function";
+  }
+
+  /**
+   * Step a scenery-owned camera director (e.g. RTL-SDR Airspace overview/follow auto-director).
+   * Returns `null` when the active scenery has no camera hook.
+   */
+  sceneryCameraPose(ctx: SceneryCameraContext): SceneryCameraPoseResult | null {
+    const fn = this.scenery?.userData.cameraPose as
+      | ((c: SceneryCameraContext) => SceneryCameraPoseResult | null | undefined)
+      | undefined;
+    return fn ? (fn(ctx) ?? null) : null;
+  }
+
   /**
    * Hand the scenery the pack's slot reader once a frame. Scenery that reacts to the pack
    * (the aquarium's eat puff) sets `userData.onSlots(read, dt)`.
@@ -818,10 +885,33 @@ export class HostMeshLane {
     fn?.(read, dt);
   }
 
+  /** Project 2D HUD / telemetry / ground-label overlays synchronized with the active frame's camera. */
+  updateSceneryOverlay(camera: THREE.Camera, container: HTMLElement): void {
+    const fn = this.scenery?.userData.updateOverlay as
+      | ((c: THREE.Camera, el: HTMLElement) => void)
+      | undefined;
+    fn?.(camera, container);
+  }
+
+  /** Forward structured live telemetry feed (e.g. RTL-SDR aircraft callsigns/squawks/location) to scenery. */
+  setSceneryFeed(feed: unknown): void {
+    const fn = this.scenery?.userData.setLiveFeed as ((f: unknown) => void) | undefined;
+    fn?.(feed);
+  }
+
+  /** Reset a scenery-owned camera director back to its default overview framing. */
+  resetSceneryCamera(): void {
+    const fn = this.scenery?.userData.resetCamera as (() => void) | undefined;
+    fn?.();
+  }
+
   private disposeScenery(): void {
     const root = this.scenery;
     this.scenery = null;
     if (!root) return;
+    if (typeof root.userData.dispose === "function") {
+      (root.userData.dispose as () => void)();
+    }
     root.removeFromParent();
     disposeHostMeshObject3D(root);
   }

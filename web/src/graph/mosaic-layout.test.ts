@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
-  assignTiles, centerSplit, closeLeaf, defaultTree, equalize, gridTree, leafIds, mosaicPaneIdsWithViewChange,
+  assignTiles, centerSplit, closeLeaf, defaultTree, equalize, gridTree, heroLeafId, leafIds, mosaicPaneIdsWithViewChange,
   nextPaneTiles, parseMosaicNode, parseMosaicTiles, setRatio, structureKey, swapLeaves,
   movePaneTileView, placePaneTileView,
 } from "./mosaic-layout";
@@ -25,6 +25,16 @@ describe("grid / default trees", () => {
     expect(t.dir).toBe("h");
     expect(t.a).toEqual({ type: "leaf", id: "hero" });
     expect(leafIds(t.b)).toEqual(["a", "b", "c", "d"]);
+    expect(heroLeafId(t, "left")).toBe("hero");
+    expect(heroLeafId(t, "center")).not.toBe("hero");
+  });
+
+  it("marks the right and center hero tiles from the split tree", () => {
+    const right = defaultTree(["hero", "a", "b", "c", "d"], "right");
+    expect(heroLeafId(right, "right")).toBe("hero");
+    const center = defaultTree(["hero", "a", "b", "c", "d", "e", "f"], "center");
+    expect(heroLeafId(center, "center")).toBe("hero");
+    expect(leafIds(center!).indexOf("hero")).toBeGreaterThan(0);
   });
 
   it("splits a center hero 4+2 for six leftover tiles", () => {

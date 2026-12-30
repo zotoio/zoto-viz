@@ -150,6 +150,84 @@ export interface VizDataFrame {
   sys?: VizSysTelemetry;
   /** Optional spectrum bins (low frequency first) for analyser skies. */
   spectrum?: number[];
+  /** RTL-SDR plugin feed (ADS-B aircraft + optional spectrum sweep metadata). */
+  rtlsdr?: VizRtlSdrFeed;
+}
+
+export interface VizRtlSdrAircraft {
+  icao: string;
+  callsign: string;
+  lat: number;
+  lon: number;
+  altFt: number;
+  /**
+   * True track / heading in degrees. May be omitted or null when ADS-B has no
+   * track — consumers must NOT treat missing as 0° (North).
+   */
+  track?: number | null;
+  gsKt: number;
+  vertRateFpm: number;
+  /** Normalised signal strength 0..1. */
+  rssi: number;
+  /** True when alt_baro == "ground" or the provider marks the aircraft on the ground. */
+  onGround?: boolean;
+  /** Seconds since the last position fix (`seen_pos` from readsb / ADS-B). */
+  seenPos?: number | null;
+  /** Optional 4-digit transponder squawk code. */
+  squawk?: string;
+  /** Optional ICAO aircraft type designator (e.g. B738, A320, SF34). */
+  aircraftType?: string;
+  /** Optional registration tail number (e.g. VH-VXM). */
+  reg?: string;
+  /** Optional published route origin city (from callsign lookup; never fabricated for live traffic). */
+  originCity?: string;
+  /** Optional published route destination city. */
+  destinationCity?: string;
+  /** Optional origin IATA airport code. */
+  originIata?: string;
+  /** Optional destination IATA airport code. */
+  destinationIata?: string;
+}
+
+export interface VizRtlSdrWeather {
+  weatherCode: number;
+  cloudCover: number;
+  isDay: boolean;
+  precipMm: number;
+  visibilityM: number;
+  windSpeedKmh: number;
+  solarElevationDeg: number;
+  description: string;
+}
+
+export interface VizRtlSdrFeed {
+  mode: "adsb" | "spectrum";
+  feed?: string;
+  live: boolean;
+  simulated: boolean;
+  band?: "fm" | "ism915" | "dab" | "tv" | "cell900" | "airband";
+  /** Active receiver source mode ("local" | "virtual" | "sim"). */
+  source?: "local" | "virtual" | "sim";
+  /** Human-readable place name for active receiver location. */
+  locationName?: string;
+  /** Airport name for the airspace title overlay. */
+  locationAirport?: string;
+  /** IATA code for the airspace title overlay. */
+  locationIata?: string;
+  /** City for the airspace title overlay. */
+  locationCity?: string;
+  /** Country for the airspace title overlay. */
+  locationCountry?: string;
+  /** Formatted title: `Airport (IATA) · City, Country`. */
+  locationTitle?: string;
+  /** Active radar / web ADS-B fetch radius in nautical miles. */
+  rangeNm?: number;
+  receiver: { lat: number; lon: number };
+  weather?: VizRtlSdrWeather;
+  aircraft: VizRtlSdrAircraft[];
+  spectrum: number[];
+  stats?: Record<string, unknown>;
+  ts?: number;
 }
 
 /** Shared empty links slice for v2 frames when collection is on but no pairs qualify (no per-frame allocation). Always frozen in dev and production builds. */

@@ -95,7 +95,11 @@ export type ApplyModeHost = {
   getFallbackKeptModeId: () => string;
   markModeConsented: (modeId: string) => void;
   showRollbackMessage: (kind: "declined" | "failed", declined: ViewMode, keptModeId: string) => string | null;
-  retryDeclinedMode?: (modeId: string) => void;
+  /**
+   * Re-apply a declined / failed pick. May return a Promise: auto-retry waits for it so backoff
+   * only rearms after the try has really settled (not while ensureReviewed / load is still in flight).
+   */
+  retryDeclinedMode?: (modeId: string) => unknown;
   focusModePicker: () => void;
   /** The tile's own sky wait is running (it owns "starting" until the sky lands or times out). */
   tileSkyStarting?: (tileId: string) => boolean;
@@ -201,7 +205,11 @@ export function showPickCouldntStart(
     m.id,
     spec?.name || host.modeLabel(m),
     { kind: "couldnt-start", reason, packId, ...(log ? { log } : {}) },
-    { onRetry: () => host.retryDeclinedMode?.(m.id) },
+    {
+      onRetry: () => host.retryDeclinedMode?.(m.id),
+      // The pick is still this tile's view: a solo wall still on it, or its pane still on the wall.
+      autoRetryWhile: () => (tile === SOLO_TILE ? host.modeSel.value === m.id : host.mosaicHasTile(m.id)),
+    },
   );
 }
 
@@ -221,7 +229,7 @@ function scheduleConsentFinalize(
   paneSpec: PluginView | null,
   prevLive: string,
   signal: AbortSignal,
-): void {
+): Promise<void> {
   const targetId = m.id;
   const commitScene = (): void => {
     const skyStage = host.computeSkyStage(m, spec, host.optsFor(m));
@@ -233,7 +241,7 @@ function scheduleConsentFinalize(
     }
     host.applyViewLook({ skyAfterReady: host.shouldLoadPluginRuntime(m) });
   };
-  void (async () => {
+  return (async () => {
     let result: ConsentReviewResult = "failed";
     try {
       result = await host.ensureReviewed(spec, signal);
@@ -302,7 +310,7 @@ export function applyModeImpl(
   id: string,
   flags: ApplyModeFlags = {},
   signal: AbortSignal,
-): void {
+): Promise<void> {
   const m = host.modeById(id);
   const opts = host.optsFor(m);
   const prevLive = host.getLiveMode();
@@ -346,20 +354,19 @@ export function applyModeImpl(
       if (!slot || !host.mosaicSetPaneView(slot, m.id)) {
         const kept = host.getLastConsentedModeId() || prevLive;
         rollbackSwitch(host, kept, m, prevPresent, mosaicSnap, null, "failed", signal);
-        return;
+        return Promise.resolve();
       }
     }
     host.applyMosaicModeVisuals(m, opts, spec, tileStage);
     host.applyViewLook({ skyAfterReady: !gateScene && host.shouldLoadPluginRuntime(m) });
     if (gateScene && spec) gateUntilOk(host, m, spec, signal);
-    scheduleConsentFinalize(host, m, spec, paneSpec, prevLive, signal);
-    return;
+    return scheduleConsentFinalize(host, m, spec, paneSpec, prevLive, signal);
   }
 
   host.applySoloModeVisuals(m, opts, spec, tileStage);
   host.applyViewLook({ skyAfterReady: !gateScene && host.shouldLoadPluginRuntime(m) });
   if (gateScene && spec) gateUntilOk(host, m, spec, signal);
-  scheduleConsentFinalize(host, m, spec, paneSpec, prevLive, signal);
+  return scheduleConsentFinalize(host, m, spec, paneSpec, prevLive, signal);
 }
 
 /**

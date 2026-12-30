@@ -11,6 +11,9 @@ Listen and display keys (optional; defaults keep today's loopback-only monitor):
 - ``insecure_lan`` — required acknowledgement when ``bind`` is not loopback
 - ``inhibit_screensaver`` — hold idle/sleep so the display does not blank (default on
   for live monitor; off when ``ZOTO_VIZ_HEADLESS`` / ``ZOTO_VIZ_NO_SCREENSAVER_INHIBIT`` / CI / pytest)
+- ``capture_idle_grace_s`` — pause tshark/discovery after this many seconds without a
+  focused visible browser tab or with the display off/locked (default ``600``; ``0`` disables).
+  Override with env ``ZOTO_VIZ_CAPTURE_IDLE_GRACE_S``.
 """
 from __future__ import annotations
 
@@ -41,6 +44,7 @@ HEADER = (
     "# port: 7020\n"
     "# insecure_lan: false             # required when bind is not loopback (reads open; writes need operator token)\n"
     "# inhibit_screensaver: true       # hold idle/sleep so the display does not blank (default on)\n"
+    "# capture_idle_grace_s: 600       # pause capture when unfocused or display off (0 = off)\n"
     "# viz_frame_links: true           # emit viz frame v2 links[] + talkers[].failed (default on)\n"
     "# viz_frame_links_max: 64         # cap directional link rows per frame (1..256)\n"
     "# allowed_hosts: []               # extra Host names (hostname, IPv4, or [IPv6], optional :port)\n"
@@ -137,6 +141,17 @@ def _inhibit_screensaver(raw: dict[str, Any]) -> bool:
     return _bool(raw.get("inhibit_screensaver"))
 
 
+def capture_idle_grace_s(raw: dict[str, Any] | None, *, override: float | None = None) -> float:
+    from . import capture_idle
+
+    if override is not None:
+        return capture_idle.resolve_grace_s(override)
+    raw = raw or {}
+    if "capture_idle_grace_s" in raw:
+        return capture_idle.resolve_grace_s(raw.get("capture_idle_grace_s"))
+    return capture_idle.resolve_grace_s(None)
+
+
 def viz_frame_opts(cfg: dict[str, Any] | None) -> dict[str, Any]:
     """Resolved viz data-frame collection switches for the web host."""
     raw = cfg or {}
@@ -221,6 +236,7 @@ def load(path: Path | None = None) -> dict[str, Any]:
         "ssids": _ssids(raw.get("ssids")),
     }
     out.update(listen_opts(raw))
+    out["capture_idle_grace_s"] = capture_idle_grace_s(raw)
     out["vizFrame"] = viz_frame_opts(raw)
     return out
 
@@ -237,6 +253,7 @@ def dump(cfg: dict[str, Any]) -> str:
         "port": int(opts["port"]),
         "insecure_lan": bool(opts["insecure_lan"]),
         "inhibit_screensaver": bool(opts["inhibit_screensaver"]),
+        "capture_idle_grace_s": capture_idle_grace_s(cfg),
         "viz_frame_links": bool(viz_frame_opts(cfg).get("links")),
         "viz_frame_links_max": int(viz_frame_opts(cfg).get("linksMax")),
         "allowed_hosts": list(opts.get("allowed_hosts") or []),
@@ -385,6 +402,7 @@ def merge(existing: dict[str, Any], detected: dict[str, Any]) -> dict[str, Any]:
         out[key] = have if _present(have) else (found if _present(found) else (have or found or ([] if key == "ssids" else "")))
     out["ssids"] = _ssids(out.get("ssids"))
     out.update(listen_opts(existing))
+    out["capture_idle_grace_s"] = capture_idle_grace_s(existing)
     out["vizFrame"] = viz_frame_opts(existing)
     return out
 

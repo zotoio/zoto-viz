@@ -25,7 +25,9 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from yarl import URL
 
 from . import agent_assets
+from . import http_headers
 from . import nasa_api
+from . import noaa_kp
 from . import paths
 from . import source_fields
 
@@ -309,6 +311,8 @@ def normalize(raw: Any, *, taken: set[str] | None = None) -> dict[str, Any]:
     else:
         url = agent_assets.check_url(str(raw.get("url") or ""))
         row["url"] = nasa_api.public_url(url)
+        if noaa_kp.matches(row["url"]):
+            row["interval"] = max(noaa_kp.MIN_INTERVAL, interval)
     fields = source_fields.normalize_fields(raw.get("fields"))
     if fields:
         expand = str(fields.get("expand") or "")
@@ -980,7 +984,11 @@ async def _http_body(url: str) -> tuple[str, str]:
         if key in seen:
             raise ValueError("too many redirects")
         seen.add(key)
-        async with sess.get(URL(current, encoded=True), allow_redirects=False) as r:
+        async with sess.get(
+            URL(current, encoded=True),
+            allow_redirects=False,
+            headers=http_headers.outbound_headers(current, accept=http_headers.FEED_ACCEPT),
+        ) as r:
             ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             loc = (r.headers.get("Location") or "").strip()
             if r.status in (301, 302, 303, 307, 308) and loc:
@@ -1009,7 +1017,7 @@ async def session() -> ClientSession:
     if _session is None or _session.closed:
         _session = ClientSession(
             timeout=ClientTimeout(total=FETCH_S),
-            headers={"User-Agent": "zoto-viz/1.0", "Accept": "application/rss+xml, application/atom+xml, application/json, text/xml, */*"},
+            headers=http_headers.feed_session_headers(),
         )
     return _session
 
@@ -1173,6 +1181,8 @@ async def _fetch_live(row: dict[str, Any]) -> dict[str, Any]:
             parsed = parse_rss(body)
             _record(row, ok=True, payload=parsed)
             _schedule_prefetch(parsed.get("items") or [])
+        elif noaa_kp.matches(str(row.get("url") or "")):
+            _record(row, ok=True, payload=await noaa_kp.fetch(await session()))
         elif DATE_TOKEN in str(row.get("url") or ""):
             await _fetch_dated(row)
         else:
@@ -1248,8 +1258,10 @@ async def poll(now: float | None = None) -> dict[str, dict[str, Any]]:
         for row in due:
             wait = int(row.get("interval") or DEFAULT_INTERVAL)
             live = _live.get(row["id"]) or {}
-            if not live.get("ok"):
-                wait = min(wait, 30)
+            noaa = noaa_kp.matches(str(row.get("url") or ""))
+            # A NOAA failure with a cached reading stays ok (views keep the last Kp) but is still a failure.
+            if not live.get("ok") or (noaa and live.get("stale")):
+                wait = min(wait, noaa_kp.RETRY_S if noaa else 30)
             _due[row["id"]] = t + wait
     return snapshot()
 

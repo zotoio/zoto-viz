@@ -445,6 +445,18 @@ function pickDice(raw: unknown): DicePatch | undefined {
   return Object.keys(out).length ? out : undefined;
 }
 
+function mergeNestedRecord(
+  base: Record<string, Record<string, string>> | undefined,
+  patch?: Record<string, Record<string, string>>,
+): Record<string, Record<string, string>> {
+  if (!patch) return base ?? {};
+  const out: Record<string, Record<string, string>> = { ...(base ?? {}) };
+  for (const [k, v] of Object.entries(patch)) {
+    out[k] = { ...(base?.[k] ?? {}), ...v };
+  }
+  return out;
+}
+
 export function mergeAgentPatch(base: ProfileSettings, patch: AgentPatch): ProfileSettings {
   return {
     ...base,
@@ -463,9 +475,9 @@ export function mergeAgentPatch(base: ProfileSettings, patch: AgentPatch): Profi
     show: { ...base.show, ...patch.show },
     filters: { ...base.filters, ...patch.filters },
     anim: { ...base.anim, ...patch.anim },
-    modeOptions: patch.modeOptions ? { ...base.modeOptions, ...patch.modeOptions } : base.modeOptions,
+    modeOptions: mergeNestedRecord(base.modeOptions, patch.modeOptions),
     arcade: patch.arcade ? { ...base.arcade, ...patch.arcade } : base.arcade,
-    plugins: patch.plugins ? { ...base.plugins, ...patch.plugins } : base.plugins,
+    plugins: mergeNestedRecord(base.plugins, patch.plugins),
     agent: patch.agent ? mergeAgentLook(base.agent ?? EMPTY_LOOK, patch.agent) : (base.agent ?? EMPTY_LOOK),
     dice: patch.dice ? mergeDice(base.dice ?? DEFAULT_DICE, patch.dice) : (base.dice ?? DEFAULT_DICE),
   };
