@@ -21,6 +21,8 @@ export interface AgentPatchHost {
   /** Mosaic tile ids and focused tile, or null when the mosaic is off. */
   mosaicTiles(): { tileIds: string[]; focusedId: string } | null;
   writeAi(s: ProfileSettings): Promise<void>;
+  /** Execute a view-specific live action queued via MCP trigger_view_action. */
+  runViewAction?(action: { action: string; target?: string; pane?: number; mode?: string; enabled?: boolean }): void;
 }
 
 export function createApplyAgentPatch(host: AgentPatchHost): (patch: Record<string, unknown>) => Promise<void> {
@@ -36,6 +38,12 @@ export function createApplyAgentPatch(host: AgentPatchHost): (patch: Record<stri
     }
     // Consent news never re-applies the mode (that replaced Koi's frame on every auto-consent).
     if (livePatchIsConsentOnly(patch)) return;
+    const va = patch.viewAction;
+    if (va && typeof va === "object" && typeof (va as { action?: unknown }).action === "string") {
+      host.runViewAction?.(va as { action: string; target?: string; pane?: number; mode?: string; enabled?: boolean });
+      const restKeys = Object.keys(patch).filter((k) => k !== "viewAction" && k !== "reloadPlugins");
+      if (restKeys.length === 0) return;
+    }
     const p = pickAgentSettings(patch, host.modeIds());
     if (p.dice) {
       const wasOn = host.diceOn();

@@ -3,7 +3,7 @@ name: Koi Pond
 version: 1
 hint: Tranquil pond — talkers are koi, destinations are lily pads and lotus blooms.
 description: >-
-  Top-down koi pond (procedural GLSL). Data mapping is declared in
+  Koi pond with a Blender scape (basin, kerb, fountain, flowering lilies, rocks), skinned host-mesh koi, reflective water, and an occasional follow camera. Data mapping is declared in
   data-mapping.yml (talkers→koi, packets→ripples, sys.failed→murk).
   Talkers map to koi by id with #22 slot hysteresis; roles pick colour patterns;
   packet events spawn ripples. Endpoints
@@ -16,6 +16,11 @@ capabilities:
   - viz.write
   - config.read
 assets:
+  - id: koi-pond-scape
+    path: assets/koi-pond-scape.glb
+    sha256: 584c3a5a30cb7ac01cab8afa23c7594b8adbd54c901cd426275516032660635e
+    bytes: 781144
+    triangles: 15108
   - id: koi-kohaku
     path: assets/koi-kohaku.glb
     sha256: d9fc3a5cca789f3c6e1ad5ee0e694a5f1dfcfa9f5044960a923f2383f9b9d021
@@ -41,39 +46,51 @@ assets:
     sha256: 3b910d506fab10a46e434350afcafb1659de53e517dbb4a150c9b01ce0ace5a2
     bytes: 604576
     triangles: 9216
+  - id: koi-pond-scape-hd
+    path: assets/koi-pond-scape-hd.glb
+    sha256: 8e6e92e7e624fa42bc99bd1c6eb6dd04459719c51f9a3feb930a8dccb67ed807
+    bytes: 315164
+    triangles: 3384
   - id: koi-kohaku-hd
     path: assets/koi-kohaku-hd.glb
-    sha256: 18236a89096fa696b6c85ae2e6156fe4a85382372a6768a6b31f4b418b765836
-    bytes: 63732
-    triangles: 8640
+    sha256: 83c6870b1319f1b50c9f52f0c9b06a9e2a457e93a960f1f18af4b27a412fd022
+    bytes: 339800
+    triangles: 5876
   - id: koi-showa-hd
     path: assets/koi-showa-hd.glb
-    sha256: ae1172a37d0f8ac1a147a5c9239ae238e614879331f3c9bbea927693fde7770f
-    bytes: 63732
-    triangles: 8640
+    sha256: e6f16dba36293cf3a05d62c1dd40585c2db37b84d5a0534d7d2bf978cf1a277f
+    bytes: 335608
+    triangles: 5876
   - id: koi-ogon-hd
     path: assets/koi-ogon-hd.glb
-    sha256: 12e063d80ab08daac4c32181cc9d5ec6013382a4ad5dd3d18644ce5a26b57b3b
-    bytes: 63728
-    triangles: 8640
+    sha256: 62487df292f032a058d9c2f406571f122095232bf398be4e6951dde4aa19a1d2
+    bytes: 375780
+    triangles: 5876
   - id: lily-pads-hd
     path: assets/lily-pads-hd.glb
-    sha256: d63ff13707ac97894903289309b575bdd2124ff54e953fb659a247e9c595879d
-    bytes: 9708
-    triangles: 124
+    sha256: 5d4bb319f41dc489ebcce6a4be6ba0871ee1ce92134925f2bdc8ebe7293364e0
+    bytes: 347760
+    triangles: 17796
   - id: pond-rocks-hd
     path: assets/pond-rocks-hd.glb
-    sha256: b1fb981832d9b902e1ac31dcd7d9532a057960b69a04525b69791bb474504f6c
-    bytes: 9252
-    triangles: 320
+    sha256: c95dcd264c000a6bfb8b81b85f4b0b9377f581d25ce26d7fce4980a80c873614
+    bytes: 636800
+    triangles: 16393
+  # HD image-based lighting (Poly Haven "Ninomaru Teien", CC0); see ASSETS.md
+  - id: env-hd
+    path: assets/env-hd.jpg
+    role: environment
+    sha256: 74cc3a18b21c81676fa5dc6fc7843f6d7d7df20073d2ac4f1a546e43760d7334
+    bytes: 269194
 viz:
   graphWalk: false
   idle:
     fixture: host
   maxBuffers: 8
   maxBufferFloats: 64
-  hostMeshSlot: 3
-  hostMeshSlotCount: 6
+  # slot 3 = occasional follow cam; host meshes start at 4 (scape + 3 fish varieties)
+  hostMeshSlot: 4
+  hostMeshSlotCount: 4
   maxParticles: 36
   uniforms:
     - uTime
@@ -82,5 +99,6 @@ viz:
     - uBg
     - uBright
     - uOpacity
+
 frontend:
   entry: frontend/index.ts

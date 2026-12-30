@@ -5,19 +5,44 @@ import { clone as cloneSkinnedRoot } from "three/addons/utils/SkeletonUtils.js";
 import {
   decodeHostMeshSlotPacket,
   HOST_MESH_FRAME_V1,
+  HOST_MESH_FRAME_V3,
   hostMeshMatrixYawPos,
   type HostMeshInstanceExtras,
 } from "../../../plugins/sdk/host-mesh-frame";
+import { HostMeshEnv } from "./host-mesh-env";
 
 export type HostMeshAssetDecl = {
   id: string;
   path: string;
   sha256?: string;
+  /** `environment`: an equirect image for HD image-based lighting, never loaded as a mesh. */
+  role?: string;
 };
 
 export type HostMeshInstanceFrame = {
   assetId: string;
   matrices: Float32Array;
+};
+
+export type SceneryCameraContext = {
+  read: (slot: number, index: number) => number;
+  dt: number;
+  aspect: number;
+  userActive: boolean;
+  manualSeq: number;
+  resetSeq: number;
+  currentPosition: readonly [number, number, number];
+  currentTarget: readonly [number, number, number];
+  currentFov: number;
+};
+
+export type SceneryCameraPoseResult = {
+  yielded: boolean;
+  position: [number, number, number];
+  target: [number, number, number];
+  near: number;
+  far?: number;
+  fov?: number;
 };
 
 export const HOST_MESH_MAX_INSTANCES_DEFAULT = 48;
@@ -149,9 +174,10 @@ type LiveSkinned = {
 /**
  * How a lane animates fish beyond their baked swim clip. `aquarium-hd` (aquarium pack, HD model
  * set) adds a fin beat, a median-fin ripple, a spine bend into turns and a brighter tank lamp.
+ * `koi-hd` is the koi-pond HD model set (baked swim clip only; no aquarium fin/lamp overlays).
  * `standard` is the baked clip only, unchanged.
  */
-export type HostMeshMotionProfile = "standard" | "aquarium-hd";
+export type HostMeshMotionProfile = "standard" | "aquarium-hd" | "koi-hd";
 
 /** Rig bones of the designer fish: root → spine_01..03 → tail_01..02 run nose to tail; head carries the pectorals. */
 const FISH_BEND_CHAIN = ["spine_01", "spine_02", "spine_03", "tail_01", "tail_02"] as const;
@@ -478,6 +504,7 @@ export class HostMeshLane {
   private motion: HostMeshMotionProfile = "standard";
   private hdLights: THREE.Group | null = null;
   private readonly finUniforms: FinRippleUniforms = { uFinTime: { value: 0 }, uFinAmp: { value: 0 } };
+  readonly env = new HostMeshEnv(this.group);
 
   constructor() {
     this.group.name = "HostMeshLane";
@@ -529,9 +556,24 @@ export class HostMeshLane {
     return true;
   }
 
+  /** Light the lane's scene from the pack's environment image (HD), or turn that lighting off. */
+  setEnvironment(packId: string, decl: HostMeshAssetDecl | null): Promise<boolean> {
+    if (!decl) {
+      this.env.clear();
+      return Promise.resolve(false);
+    }
+    return this.env.load(this.assetUrl(packId, decl.path, decl.sha256));
+  }
+
+  /** Rebuild GPU-generated state (the HD environment PMREM) after a WebGL context restore. */
+  contextRestored(): void {
+    this.env.contextRestored();
+  }
+
   clear(): void {
     this.loadEpoch += 1;
     this.pendingByAsset.clear();
+    this.env.clear();
     this.disposeScenery();
     this.clearLive();
     for (const t of this.templates.values()) {
@@ -550,9 +592,10 @@ export class HostMeshLane {
     this.finUniforms.uFinTime.value = this.clockSec;
     for (const list of this.skinnedLive.values()) {
       for (const row of list) {
-        row.mixer.time =
-          row.animOffset + this.clockSec * (row.clipDuration > 0 ? 1 : 0);
-        row.mixer.update(0);
+        // Absolute clip phase: assignment + update(0) does not sample tracks; setTime() does.
+        row.mixer.setTime(
+          row.animOffset + this.clockSec * (row.clipDuration > 0 ? 1 : 0),
+        );
         const turn = this.driftDecor(row.root, dtSec);
         if (row.hd) {
           if (turn !== undefined) row.hd.turnRate = turn;
@@ -581,9 +624,33 @@ export class HostMeshLane {
   /**
    * Apply one sandbox host-mesh buffer slot (v2 packet or legacy 16-float matrix).
    */
+  private v3MixedByAsset = new Map<number, { matrix: Float32Array; extras: HostMeshInstanceExtras }[]>();
+
+  private flushV3MixedBatch(): void {
+    for (const [assetIndex, instances] of this.v3MixedByAsset) {
+      const assetId = this.assetOrder[assetIndex];
+      if (!assetId) continue;
+      const tpl = this.templates.get(assetId);
+      if (!tpl?.loadOk) continue;
+      if (tpl.kind === "skinned") this.applySkinnedInstances(tpl, assetId, instances);
+      else this.applyRigidInstances(tpl, assetId, instances);
+    }
+    this.v3MixedByAsset.clear();
+  }
+
   applySlotBuffer(data: ArrayLike<number>, slotAssetIndexOffset = 0): void {
     const pkt = decodeHostMeshSlotPacket(data);
     if (!pkt || pkt.instances.length === 0) return;
+    if (pkt.version === HOST_MESH_FRAME_V3 && pkt.assetIndex === 0) {
+      for (const inst of pkt.instances) {
+        const ai = inst.meshAssetIndex ?? 0;
+        const list = this.v3MixedByAsset.get(ai) ?? [];
+        list.push({ matrix: inst.matrix, extras: inst.extras });
+        this.v3MixedByAsset.set(ai, list);
+      }
+      if (pkt.v3Flush) this.flushV3MixedBatch();
+      return;
+    }
     const assetIndex =
       pkt.version === HOST_MESH_FRAME_V1 ? slotAssetIndexOffset : pkt.assetIndex;
     const assetId = this.assetOrder[assetIndex];
@@ -822,6 +889,33 @@ export class HostMeshLane {
     this.group.add(root);
   }
 
+  /** Scenery with its own light rig (a night scene) sets `userData.ownLights`; the graph's lights step aside. */
+  sceneryOwnsLights(): boolean {
+    return this.scenery?.userData.ownLights === true;
+  }
+
+  /** Scenery with its own weather/atmosphere fog sets `userData.sceneFog`. */
+  sceneryFog(): THREE.Fog | THREE.FogExp2 | null {
+    const f = this.scenery?.userData.sceneFog as THREE.Fog | THREE.FogExp2 | undefined;
+    return f ?? null;
+  }
+
+  /** True when the active scenery owns a stateful camera director (`userData.cameraPose`). */
+  hasSceneryCamera(): boolean {
+    return typeof this.scenery?.userData.cameraPose === "function";
+  }
+
+  /**
+   * Step a scenery-owned camera director (e.g. RTL-SDR Airspace overview/follow auto-director).
+   * Returns `null` when the active scenery has no camera hook.
+   */
+  sceneryCameraPose(ctx: SceneryCameraContext): SceneryCameraPoseResult | null {
+    const fn = this.scenery?.userData.cameraPose as
+      | ((c: SceneryCameraContext) => SceneryCameraPoseResult | null | undefined)
+      | undefined;
+    return fn ? (fn(ctx) ?? null) : null;
+  }
+
   /**
    * Hand the scenery the pack's slot reader once a frame. Scenery that reacts to the pack
    * (the aquarium's eat puff) sets `userData.onSlots(read, dt)`.
@@ -831,10 +925,33 @@ export class HostMeshLane {
     fn?.(read, dt);
   }
 
+  /** Project 2D HUD / telemetry / ground-label overlays synchronized with the active frame's camera. */
+  updateSceneryOverlay(camera: THREE.Camera, container: HTMLElement): void {
+    const fn = this.scenery?.userData.updateOverlay as
+      | ((c: THREE.Camera, el: HTMLElement) => void)
+      | undefined;
+    fn?.(camera, container);
+  }
+
+  /** Forward structured live telemetry feed (e.g. RTL-SDR aircraft callsigns/squawks/location) to scenery. */
+  setSceneryFeed(feed: unknown): void {
+    const fn = this.scenery?.userData.setLiveFeed as ((f: unknown) => void) | undefined;
+    fn?.(feed);
+  }
+
+  /** Reset a scenery-owned camera director back to its default overview framing. */
+  resetSceneryCamera(): void {
+    const fn = this.scenery?.userData.resetCamera as (() => void) | undefined;
+    fn?.();
+  }
+
   private disposeScenery(): void {
     const root = this.scenery;
     this.scenery = null;
     if (!root) return;
+    if (typeof root.userData.dispose === "function") {
+      (root.userData.dispose as () => void)();
+    }
     root.removeFromParent();
     disposeHostMeshObject3D(root);
   }

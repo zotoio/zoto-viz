@@ -68,7 +68,7 @@ export const VIZ_UBO_GLSL = `uniform vec4 ${VIZ_UBO.threeUniform}[${VIZ_UBO.tota
 
 export type VizSkyUniform = (typeof PLUGIN_SKY_UNIFORMS)[number];
 
-export type VizIdleInline = Pick<VizDataFrame, "packets" | "rf" | "talkers" | "headlines"> & {
+export type VizIdleInline = Pick<VizDataFrame, "packets" | "rf" | "talkers" | "headlines" | "rtlsdr"> & {
   audio?: number;
 };
 
@@ -104,6 +104,7 @@ export type {
   VizPacketSample,
   VizPresentTick,
   VizRfBeacon,
+  VizRtlSdrFeed,
   VizSysTelemetry,
   VizTalkerSample,
 } from "../../../plugins/sdk/viz-contract";
@@ -114,6 +115,7 @@ import type {
   VizPacketSample,
   VizPresentTick,
   VizRfBeacon,
+  VizRtlSdrFeed,
   VizSysTelemetry,
   VizTalkerSample,
 } from "../../../plugins/sdk/viz-contract";
@@ -270,6 +272,154 @@ function parseSlice<T>(raw: unknown, parse: (row: unknown) => T | null): T[] {
   return out;
 }
 
+function parseRtlSdrAircraft(raw: unknown): VizRtlSdrFeed["aircraft"][number] | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const icao = typeof row.icao === "string" ? row.icao : "";
+  const lat = typeof row.lat === "number" ? row.lat : Number(row.lat);
+  const lon = typeof row.lon === "number" ? row.lon : Number(row.lon);
+  if (!icao || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  const num = (k: string, d = 0) => {
+    const v = row[k];
+    const n = typeof v === "number" ? v : Number(v);
+    return Number.isFinite(n) ? n : d;
+  };
+  const rssiRaw = row.rssi;
+  const rssi = typeof rssiRaw === "number" && Number.isFinite(rssiRaw) ? clamp01(rssiRaw) : clamp01((num("rssiDb", -30) + 35) / 25);
+  const squawk = typeof row.squawk === "string" && row.squawk.trim() ? row.squawk.trim() : undefined;
+  const aircraftType =
+    typeof row.aircraftType === "string" && row.aircraftType.trim()
+      ? row.aircraftType.trim()
+      : typeof row.type === "string" && row.type.trim()
+        ? row.type.trim()
+        : undefined;
+  const reg = typeof row.reg === "string" && row.reg.trim() ? row.reg.trim() : undefined;
+  const optStr = (k: string): string | undefined => {
+    const v = row[k];
+    return typeof v === "string" && v.trim() ? v.trim() : undefined;
+  };
+  const originCity = optStr("originCity");
+  const destinationCity = optStr("destinationCity");
+  const originIata = optStr("originIata");
+  const destinationIata = optStr("destinationIata");
+  return {
+    icao,
+    callsign: typeof row.callsign === "string" ? row.callsign.trim() : "",
+    lat,
+    lon,
+    altFt: num("altFt"),
+    track: num("track"),
+    gsKt: num("gsKt"),
+    vertRateFpm: num("vertRateFpm"),
+    rssi,
+    ...(squawk ? { squawk } : {}),
+    ...(aircraftType ? { aircraftType } : {}),
+    ...(reg ? { reg } : {}),
+    ...(originCity ? { originCity } : {}),
+    ...(destinationCity ? { destinationCity } : {}),
+    ...(originIata ? { originIata } : {}),
+    ...(destinationIata ? { destinationIata } : {}),
+  };
+}
+
+/** Normalise monitor `rtlsdr` collector payload into a viz frame slice. */
+export function parseRtlSdrFeed(raw: unknown): VizRtlSdrFeed | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const row = raw as Record<string, unknown>;
+  const mode = row.mode === "spectrum" ? "spectrum" : row.mode === "adsb" ? "adsb" : null;
+  if (!mode) return undefined;
+  const recv = row.receiver;
+  let lat = -33.874;
+  let lon = 151.206;
+  if (recv && typeof recv === "object" && !Array.isArray(recv)) {
+    const r = recv as Record<string, unknown>;
+    const la = typeof r.lat === "number" ? r.lat : Number(r.lat);
+    const lo = typeof r.lon === "number" ? r.lon : Number(r.lon);
+    if (Number.isFinite(la)) lat = la;
+    if (Number.isFinite(lo)) lon = lo;
+  }
+  const specRaw = row.spectrum;
+  const spectrum: number[] = Array.isArray(specRaw)
+    ? specRaw.map((v) => clamp01(typeof v === "number" ? v : Number(v))).filter((v) => Number.isFinite(v))
+    : [];
+  const wRaw = row.weather;
+  let weather: VizRtlSdrFeed["weather"];
+  if (wRaw && typeof wRaw === "object" && !Array.isArray(wRaw)) {
+    const w = wRaw as Record<string, unknown>;
+    const num = (k: string, d = 0) => {
+      const v = w[k];
+      const n = typeof v === "number" ? v : Number(v);
+      return Number.isFinite(n) ? n : d;
+    };
+    weather = {
+      weatherCode: Math.round(num("weatherCode")),
+      cloudCover: num("cloudCover"),
+      isDay: w.isDay === true || w.isDay === 1,
+      precipMm: num("precipMm"),
+      visibilityM: num("visibilityM", 20_000),
+      windSpeedKmh: num("windSpeedKmh"),
+      solarElevationDeg: num("solarElevationDeg"),
+      description: typeof w.description === "string" ? w.description : "",
+    };
+  }
+  const srcRaw = typeof row.source === "string" ? row.source.trim().toLowerCase() : "";
+  const source: VizRtlSdrFeed["source"] =
+    srcRaw === "virtual" || srcRaw === "local" || srcRaw === "sim" ? srcRaw : undefined;
+  const locationName =
+    typeof row.locationName === "string" && row.locationName.trim() ? row.locationName.trim() : undefined;
+  const locationAirport =
+    typeof row.locationAirport === "string" && row.locationAirport.trim()
+      ? row.locationAirport.trim()
+      : undefined;
+  const locationIata =
+    typeof row.locationIata === "string" && row.locationIata.trim()
+      ? row.locationIata.trim().toUpperCase()
+      : undefined;
+  const locationCity =
+    typeof row.locationCity === "string" && row.locationCity.trim() ? row.locationCity.trim() : undefined;
+  const locationCountry =
+    typeof row.locationCountry === "string" && row.locationCountry.trim()
+      ? row.locationCountry.trim()
+      : undefined;
+  const locationTitle =
+    typeof row.locationTitle === "string" && row.locationTitle.trim()
+      ? row.locationTitle.trim()
+      : undefined;
+  const rangeNmRaw = typeof row.rangeNm === "number" ? row.rangeNm : Number(row.rangeNm);
+  const rangeNm = Number.isFinite(rangeNmRaw) && rangeNmRaw > 0 ? rangeNmRaw : undefined;
+  return {
+    mode,
+    feed: typeof row.feed === "string" ? row.feed : undefined,
+    live: row.live === true,
+    simulated: row.simulated === true,
+    band: row.band === "fm" || row.band === "ism915" || row.band === "dab"
+      || row.band === "tv" || row.band === "cell900" || row.band === "airband" ? row.band : undefined,
+    ...(source ? { source } : {}),
+    ...(locationName ? { locationName } : {}),
+    ...(locationAirport ? { locationAirport } : {}),
+    ...(locationIata ? { locationIata } : {}),
+    ...(locationCity ? { locationCity } : {}),
+    ...(locationCountry ? { locationCountry } : {}),
+    ...(locationTitle ? { locationTitle } : {}),
+    ...(rangeNm !== undefined ? { rangeNm } : {}),
+    receiver: { lat, lon },
+    weather,
+    aircraft: parseSlice(row.aircraft, parseRtlSdrAircraft),
+    spectrum,
+    stats: row.stats && typeof row.stats === "object" && !Array.isArray(row.stats)
+      ? (row.stats as Record<string, unknown>)
+      : undefined,
+    ts: typeof row.ts === "number" ? row.ts : undefined,
+  };
+}
+
+function rtlsdrNeedsIdle(frame: VizDataFrame): boolean {
+  const feed = frame.rtlsdr;
+  if (!feed) return true;
+  if (feed.mode === "spectrum") return feed.spectrum.length === 0;
+  return feed.aircraft.length === 0;
+}
+
 /** Parse plugin.yml ``viz.idle`` — host fixture or inline demo seed. */
 export function parseVizIdle(raw: unknown): VizIdleConfig | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
@@ -281,11 +431,13 @@ export function parseVizIdle(raw: unknown): VizIdleConfig | undefined {
     talkers: parseSlice(doc.talkers, parseTalkerSample),
     headlines: parseSlice(doc.headlines, parseHeadline),
   };
+  const rtlsdr = parseRtlSdrFeed(doc.rtlsdr);
+  if (rtlsdr) inline.rtlsdr = rtlsdr;
   if (typeof doc.audio === "number" && Number.isFinite(doc.audio)) {
     inline.audio = clamp01(doc.audio);
   }
   const hasSlice = inline.packets.length > 0 || inline.rf.length > 0
-    || inline.talkers.length > 0 || inline.headlines.length > 0;
+    || inline.talkers.length > 0 || inline.headlines.length > 0 || !!inline.rtlsdr;
   return hasSlice ? { inline } : undefined;
 }
 
@@ -300,6 +452,7 @@ function idleSeedFrame(live: VizDataFrame, idle: VizIdleConfig): VizDataFrame {
     rf: seed.rf,
     talkers: seed.talkers,
     headlines: seed.headlines,
+    rtlsdr: seed.rtlsdr ?? live.rtlsdr,
     sys: live.sys,
   };
 }
@@ -313,7 +466,8 @@ export function mergeVizIdleFrame(live: VizDataFrame, idle: VizIdleConfig): VizD
   const needsRf = live.rf.length === 0;
   const needsTalkers = live.talkers.length === 0;
   const needsHeadlines = live.headlines.length === 0;
-  if (!needsPackets && !needsRf && !needsTalkers && !needsHeadlines) return live;
+  const needsRtlsdr = rtlsdrNeedsIdle(live);
+  if (!needsPackets && !needsRf && !needsTalkers && !needsHeadlines && !needsRtlsdr) return live;
 
   const seed = idleSeedFrame(live, idle);
   const demoSlices: NonNullable<VizDataFrame["demoSlices"]> = {};
@@ -328,6 +482,7 @@ export function mergeVizIdleFrame(live: VizDataFrame, idle: VizIdleConfig): VizD
     rf: needsRf ? seed.rf : live.rf,
     talkers: needsTalkers ? seed.talkers : live.talkers,
     headlines: needsHeadlines ? seed.headlines : live.headlines,
+    rtlsdr: needsRtlsdr ? seed.rtlsdr : live.rtlsdr,
     demo: true,
     demoSlices,
   };
@@ -617,6 +772,7 @@ function buildVizFrameCore(
       summary: h.summary,
       image: h.image,
     })),
+    rtlsdr: parseRtlSdrFeed((state as StateMsg & { rtlsdr?: unknown }).rtlsdr),
     sys: extractSysTelemetry(state),
   };
 }

@@ -132,7 +132,12 @@ def test_every_shipped_plugin_has_golden_idle() -> None:
         viz_yml = plugins._visualisation_doc(SRC / pid) or {}
         if needs_viz:
             idle = (doc.get("viz") or {}).get("idle") or {}
-            assert idle.get("fixture") == "host", f"{pid}: viz.idle.fixture must be host"
+            if idle.get("fixture") == "host":
+                pass
+            elif any(idle.get(k) for k in ("packets", "rf", "talkers", "headlines", "rtlsdr")):
+                pass
+            else:
+                assert False, f"{pid}: viz.idle must be host fixture or inline demo seed"
         elif viz_yml.get("engine"):
             idle = viz_yml.get("idle") or {}
             assert idle.get("fixture") == "host", f"{pid}: visualisation.idle.fixture must be host"

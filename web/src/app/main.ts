@@ -1,3 +1,9 @@
+import {
+  airspaceLocationSyncKey,
+  formatAirspaceLocationTitle,
+  locationPatchFromPluginConfig,
+} from "../../../plugins/sdk/rtl-sdr-airspace-location";
+import { setAirspaceLocationIntent } from "../graph/rtl-sdr-airspace-location-intent";
 import { AUDIO_DRIVES, NetScene, escapeHtml, type DreamAnim, type Filters } from "../graph/scene";
 import { Panel } from "../ui/panel";
 import { allModes, arcadeSlotFor, defaultCatalogMode, defaultOpts, hostEngine, modeById, type ViewMode } from "../core/modes";
@@ -989,8 +995,79 @@ function remountActiveHostMeshes(storeId: string, config: Record<string, string>
 }
 
 function scheduleSandboxSetConfig(storeId: string, config: Record<string, string>): void {
+  if (storeId === "rtl-sdr-airspace") {
+    syncAirspaceFeed(config.feed);
+    syncAirspaceLocation(config);
+  }
   sandboxConfigBatcher.schedule(storeId, config);
   remountHostMeshesOnModelSet(storeId, config);
+}
+
+// The pack sandbox has connect-src 'none'. Serialize changes on the host so
+// rapidly cycling the feed can't leave the receiver on an earlier selection.
+let airspaceFeed = "";
+let airspaceWrite = Promise.resolve();
+function syncAirspaceFeed(feed = "adsb"): void {
+  if (airspaceFeed === feed) return;
+  airspaceFeed = feed;
+  airspaceWrite = airspaceWrite.then(async () => {
+    if (airspaceFeed !== feed) return;
+    const res = await apiFetch("/api/plugins/rtl-sdr-airspace/rtlsdr-feed", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ feed }),
+    });
+    if (!res.ok) throw new Error(`RF feed: ${res.status}`);
+  }).catch(() => {
+    if (airspaceFeed === feed) airspaceFeed = "";
+  });
+}
+
+/** Only drive the backend location file once the operator has persisted a `location` knob. */
+const AIRSPACE_LOCATION_STORE_KEY = "zoto-viz.plugin.rtl-sdr-airspace.location";
+let airspaceLocationKey = "";
+let airspaceLocationWrite = Promise.resolve();
+function syncAirspaceLocation(config: Record<string, string>): void {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage.getItem(AIRSPACE_LOCATION_STORE_KEY) === null) {
+      return;
+    }
+  } catch {
+    /* private mode / non-browser */
+  }
+  const key = airspaceLocationSyncKey(config);
+  if (airspaceLocationKey === key) return;
+  airspaceLocationKey = key;
+  const patch = locationPatchFromPluginConfig(config);
+  airspaceLocationWrite = airspaceLocationWrite.then(async () => {
+    if (airspaceLocationKey !== key) return;
+    const res = await apiFetch("/api/plugins/rtl-sdr-airspace/location", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) throw new Error(`Airspace location: ${res.status}`);
+    // Move scenery terrain / HUD on this switch — do not wait for the next collector tick.
+    setAirspaceLocationIntent({
+      lat: patch.lat,
+      lon: patch.lon,
+      name: patch.name,
+      title: formatAirspaceLocationTitle({
+        airport: patch.airport,
+        iata: patch.iata,
+        city: patch.city,
+        country: patch.country,
+        name: patch.name,
+      }),
+      airport: patch.airport,
+      iata: patch.iata,
+      city: patch.city,
+      country: patch.country,
+      source: patch.source,
+    });
+  }).catch(() => {
+    if (airspaceLocationKey === key) airspaceLocationKey = "";
+  });
 }
 
 function cancelScheduledSandboxConfig(): void {
@@ -1277,6 +1354,11 @@ async function loadTsPlugin(spec: PluginView | null, signal: AbortSignal): Promi
     );
     throwIfAborted(signal);
     markSandboxStartupOk(tileId);
+    if (spec.id === "rtl-sdr-airspace") {
+      const cfg = sandboxPluginConfig(spec);
+      syncAirspaceFeed(cfg.feed);
+      syncAirspaceLocation(cfg);
+    }
     const preserve = preserveVizUbo && isVizDemoPack(tsWatchId) && isVizDemoPack(spec.id);
     preserveVizUbo = false;
     bindVizWriter(spec, preserve);
@@ -2023,7 +2105,8 @@ function buildApplyModeHost(): ApplyModeHost {
     getLastConsentedModeId,
     getFallbackKeptModeId: () => defaultCatalogMode()?.id ?? "topology",
     markModeConsented: (modeId) => setLastConsentedModeId(modeId),
-    retryDeclinedMode: (modeId) => { applyMode(modeId); },
+    // Return the apply Promise so auto-retry waits for ensureReviewed / load before rearming.
+    retryDeclinedMode: (modeId) => applyMode(modeId),
     showRollbackMessage: (kind, declined, keptModeId) => {
       const keptLabel = modeById(keptModeId).label;
       if (kind === "declined") return flashModeKeptPrevious(keptLabel);
@@ -2124,21 +2207,24 @@ export function applyMode(
   id: string,
   flags: { keepLayout?: boolean } = {},
   source: ModeSwitchSource = { channel: "user" },
-): void {
+): Promise<void> {
   cancelScheduledSandboxConfig();
   if (id === MANIFEST_BLOCKED_VIEW_ID) {
     modeSel.value = id;
     bindThisView(id);
     touch();
-    return;
+    return Promise.resolve();
   }
   const { proceed } = beginCoordinatedModeSwitch(source, id, flags);
-  if (!proceed) return;
+  if (!proceed) return Promise.resolve();
   const signal = beginModeSwitchAttempt();
   const m = modeById(id);
-  if (mosaic?.on && !(m.pluginId && m.standalone)) void applyMosaicModeAsync(m, flags, signal);
-  else applyModeImpl(buildApplyModeHost(), id, flags, signal);
+  const done =
+    mosaic?.on && !(m.pluginId && m.standalone)
+      ? applyMosaicModeAsync(m, flags, signal)
+      : applyModeImpl(buildApplyModeHost(), id, flags, signal);
   if (source.channel === "user") modeSel.focus();
+  return done;
 }
 
 registerAutoSwitchRunner(runAutoSwitch);
@@ -3224,6 +3310,33 @@ const applyAgentPatch = createApplyAgentPatch({
   aiMosaicLayoutOn: () => aiMosaicLayoutOn(),
   mosaicTiles: () => (mosaic?.on ? { tileIds: [...mosaic.tileIds], focusedId: mosaic.focusedId } : null),
   writeAi: async (s) => { await profiles?.writeAi(s, agent.modelTag); },
+  runViewAction: (va) => {
+    if (va.action === "reset_camera") {
+      scene.resetCameraView();
+      mosaic?.eachGraph((g) => { if (g !== scene) g.resetCameraView(); });
+      return;
+    }
+    if (va.action === "select_device") {
+      const target = (va.target ?? "").trim();
+      if (!target) {
+        scene.select(null);
+      } else {
+        scene.selectIp(target);
+      }
+      return;
+    }
+    if (va.action === "set_mosaic_pane" && mosaic?.on && typeof va.pane === "number" && va.mode) {
+      const ids = mosaic.tileIds;
+      const oldId = ids[va.pane];
+      if (oldId) mosaic.setPaneView(oldId, va.mode);
+      return;
+    }
+    if (va.action === "toggle_dream") {
+      const cur = collectSettings();
+      const next = typeof va.enabled === "boolean" ? va.enabled : !cur.dream;
+      applySettings({ ...cur, dream: next });
+    }
+  },
 });
 
 async function applyAgentLook(look: AgentLookInput): Promise<void> {
@@ -3675,6 +3788,7 @@ window.addEventListener("keydown", (e) => {
   if (t instanceof HTMLSelectElement || t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) return;
   if (t instanceof HTMLButtonElement && !onModePicker) return;
   if (e.key === "Escape" && settings.isOpen) { settings.close(); return; }
+  if (e.key === "Escape" && mosaic?.on && mosaic.restoreMax()) { e.preventDefault(); return; }
   if (e.key === "Escape") scene.select(null);
   if (e.key === "r" || e.key === "R") setRedaction(!redaction.enabled);
   if (e.key === "d" || e.key === "D") setDream(!dreamToggle.checked);

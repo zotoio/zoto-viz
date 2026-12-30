@@ -135,6 +135,24 @@ export function centerSplit(n: number): [number, number] {
   return [left, n - left];
 }
 
+/** Which tile is the full-height hero pane for this split tree (not always leafIds()[0]). */
+export function heroLeafId(tree: MosaicNode | null, hero: HeroPos): string {
+  if (!tree || hero === "off") return "";
+  if (tree.type === "leaf") return tree.id;
+  if (hero === "left" && tree.dir === "h") {
+    return tree.a.type === "leaf" ? tree.a.id : heroLeafId(tree.a, "off") || leafIds(tree.a)[0] || "";
+  }
+  if (hero === "right" && tree.dir === "h") {
+    return tree.b.type === "leaf" ? tree.b.id : heroLeafId(tree.b, "off") || leafIds(tree.b).slice(-1)[0] || "";
+  }
+  if (hero === "center" && tree.dir === "h" && tree.b.type === "split" && tree.b.dir === "h") {
+    const inner = tree.b;
+    if (inner.a.type === "leaf") return inner.a.id;
+  }
+  const ids = leafIds(tree);
+  return ids[Math.floor(ids.length / 2)] ?? ids[0] ?? "";
+}
+
 export function defaultTree(raw: string[], hero: HeroPos = "off"): MosaicNode | null {
   const ids = uniqueMosaicViews(raw, poolNow()).filter((x): x is string => !!x);
   if (!ids.length) return null;

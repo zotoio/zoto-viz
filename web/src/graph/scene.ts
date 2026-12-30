@@ -5,9 +5,10 @@ import type { SimNode, SimLink } from "d3-force-3d";
 import { LabelItem, LabelLayer, labelActivity } from "./labels";
 import {
   applyPhys, clampParticleCap, easePhysToward, hashAngle,
-  MAX_PARTICLES as PARTICLE_CAP, particlesOnLink, pickPhys, edgeDrawSegs, organicEdgePoint,
+  MAX_PARTICLES as PARTICLE_CAP, particlesOnLink, pickPhys, edgeBend, edgeDrawSegs, edgeUndulateOrdered, organicEdgePoint,
   type PhysEase,
 } from "./physics";
+import { labelVisible, roleLabelIds, type LabelCandidate } from "./label-pick";
 import { LayoutClient } from "./layout";
 import { layoutBodyBudget, selectLayoutBodyIds, usesFullDeviceTable } from "./layout-budget";
 import type { HostedView, HostGpu, RenderHost, Viewport } from "./render-host";
@@ -22,6 +23,7 @@ import { paintSoftwareFractal } from "./software-fractal";
 import { paintSoftwareFluid } from "./software-fluid";
 import { disposeOwnedWebGLRenderer, probeWebGL } from "./webgl";
 import type { MosaicNode } from "./mosaic-layout";
+import { parseRtlSdrFeed } from "../plugins/viz-host";
 import { VIZ_MAX_ACTIVE_TILES } from "../plugins/viz-tile-constants";
 import {
   L_BASE, L_DST, L_K, L_SRC, LINK_STRIDE, N_CHARGE, N_FIXED, N_FX, N_FY, N_FZ, N_KEY, N_RATE, N_RELAX, N_ROLE,
@@ -47,7 +49,7 @@ import { cameraConsumers } from "../camera/want";
 import { Gaze } from "../camera/gaze";
 import { FloorGrid, easeFloorPose, floorPose, type FloorPose, type FloorShape } from "./floor";
 import {
-  applyDriftPoint, driftInView, driftOmegas, driftRig, edgeAngularPull, edgeBowPull, edgeDragAccel, edgeDragWeight, edgeFlex, edgeGravityPerLength, edgeInertiaTarget, edgeSpinAlpha, edgeYieldOmega, graphDriftPose, lagIntoLayout, pickDragCore, rigOmega, stepAngles, stepSpring, unapplyDriftPoint,
+  applyDriftPoint, driftInView, driftOmegas, driftRig, easeDragCore, edgeAngularPull, edgeBowPull, edgeDragAccel, edgeDragWeight, edgeFlex, edgeGravityPerLength, edgeInertiaTarget, edgeSpinAlpha, edgeYieldOmega, graphDriftPose, lagIntoLayout, pickDragCore, rigOmega, slackStep, stepAngles, stepSpring, unapplyDriftPoint,
   type SpringBody,
   type DriftCenter,
   type GraphDriftPose,
@@ -854,6 +856,8 @@ export interface DreamAnim {
   centerPull: number;
   /** 0–1 sag of edges into strings (0 = straight) */
   stringAmt: number;
+  /** 0–1 idle undulation of every edge: a slow wave along the cable (0 = still) */
+  edgeUndulate: number;
   /** pulse magnets, gravity, swirl, and string sag */
   audioPhysics: boolean;
 }
@@ -1002,6 +1006,7 @@ export const DEFAULT_DREAM: DreamAnim = {
   drag: 0.35,
   centerPull: 1,
   stringAmt: 0,
+  edgeUndulate: 0.35,
   audioPhysics: false,
 };
 
@@ -1048,6 +1053,7 @@ export const DREAM_BOUNDS = {
   drag: { min: 0.12, max: 0.7, step: 0.01 },
   centerPull: { min: 0, max: 2, step: 0.05 },
   stringAmt: { min: 0, max: 1, step: 0.05 },
+  edgeUndulate: { min: 0, max: 1, step: 0.05 },
 };
 
 /**
@@ -1178,6 +1184,12 @@ export class NetScene implements HostedView, RenderScalePane {
   private coreBody: SpringBody = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0 };
   /** String slack while the cloud is dragged. Zero when the motion is steady. */
   private edgeSlack: SpringBody = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0 };
+  /** Frame time not yet given to the edge springs (they step at most at 90 Hz). */
+  private slackDt = 0;
+  /** Bass the string wave follows: fast attack, slow release (see applyLook). */
+  private edgeWaveBass = 0;
+  /** Seconds of edge undulation (advanced per frame in applyLook, so it pauses with the scene). */
+  private undulateClock = 0;
   private edgeTarget: DriftCenter = { x: 0, y: 0, z: 0 };
   /** Last camera-frame slide, so acceleration ignores the view orbit. */
   private dragSample: DriftCenter = { x: 0, y: 0, z: 0 };
@@ -1298,6 +1310,9 @@ export class NetScene implements HostedView, RenderScalePane {
   private lookPinned = false;
   /** Follow OrbitControls damping after release before dream / fit take the camera again. */
   private camCoastUntil = 0;
+  private manualCamSeq = 0;
+  private manualCamResetSeq = 0;
+  private readonly themeFog: THREE.FogExp2;
   /** Linux often drops ctrlKey after the first ctrl+two-finger tick; stay on pan for this burst. */
   private pinchWheelUntil = 0;
   private dreamYaw = 0;
@@ -1537,6 +1552,7 @@ export class NetScene implements HostedView, RenderScalePane {
       this.controls.autoRotate = false;
       this.cameraGoalDir = null;
       this.dreamHeld = true;
+      this.manualCamSeq += 1;
     });
     this.controls.addEventListener("end", () => {
       this.dreamHeld = false;
@@ -1544,7 +1560,8 @@ export class NetScene implements HostedView, RenderScalePane {
     });
 
     this.illumination = new GraphIllumination(this.scene, this.theme.scene.rim);
-    this.scene.fog = new THREE.FogExp2(this.theme.scene.fog, 0.00075);
+    this.themeFog = new THREE.FogExp2(this.theme.scene.fog, 0.00075);
+    this.scene.fog = this.themeFog;
 
     // faint reference grid on the "floor"
     this.grid.setColors(this.theme.scene.gridMajor, this.theme.scene.gridMinor);
@@ -1695,6 +1712,7 @@ export class NetScene implements HostedView, RenderScalePane {
       this.lookPinned = false;
       this.camCoastUntil = 0;
       this.cameraGoalDir = null;
+      this.manualCamResetSeq += 1;
     }, { signal });
     this.animate = this.animate.bind(this);
     // the host drives hosted scenes from its own loop
@@ -1770,6 +1788,7 @@ export class NetScene implements HostedView, RenderScalePane {
   }
   hostContextRestored(): void {
     this._gpuContextLost = false;
+    this.hostMeshLane.contextRestored();
     this.syncRenderScaleGpuProbe();
     this.relayout();
   }
@@ -2180,7 +2199,7 @@ export class NetScene implements HostedView, RenderScalePane {
   private linkDraw(
     a: GNode, b: GNode,
     byId: Map<string, FabricNodePose>,
-  ): { ax: number; ay: number; az: number; bx: number; by: number; bz: number; px: number; py: number; pz: number; bend: number } {
+  ): { ax: number; ay: number; az: number; bx: number; by: number; bz: number; px: number; py: number; pz: number; bend: number; aFirst: boolean } {
     const end = (n: GNode) => {
       const p = byId.get(n.id);
       if (p) return { x: p.x + (p.lx ?? 0), y: p.y + (p.ly ?? 0), z: p.z + (p.lz ?? 0), lx: p.lx ?? 0, ly: p.ly ?? 0, lz: p.lz ?? 0 };
@@ -2205,7 +2224,9 @@ export class NetScene implements HostedView, RenderScalePane {
       px: (B.lx - A.lx) + pull.x,
       py: (B.ly - A.ly) + pull.y,
       pz: (B.lz - A.lz) + pull.z,
-      bend: 0,
+      // The edge's own −1…1 value and fixed end order: its undulation phase, plane and direction (edgePoint).
+      bend: edgeBend(a.id, b.id),
+      aFirst: a.id < b.id,
     };
   }
 
@@ -2231,7 +2252,7 @@ export class NetScene implements HostedView, RenderScalePane {
       const b = fwd ? l.target : l.source;
       const d = this.linkDraw(a, b, byId);
       const ax = d.ax, ay = d.ay, az = d.az, bx = d.bx, by = d.by, bz = d.bz;
-      const pull = { x: d.px, y: d.py, z: d.pz, bend: d.bend };
+      const pull = { x: d.px, y: d.py, z: d.pz, bend: d.bend, aFirst: d.aFirst };
       const dist = Math.hypot(bx - ax, by - ay, bz - az);
       if (dist < 12) continue;
       const t = 0.72;
@@ -2335,8 +2356,7 @@ export class NetScene implements HostedView, RenderScalePane {
       liveCam.setWanted("gaze", want.has("gaze"));
       liveCam.setWanted("cam-theme", want.has("cam-theme"));
     }
-    const fog = this.scene.fog as THREE.FogExp2 | null;
-    if (fog) fog.density = this.fogDensity();
+    this.themeFog.density = this.fogDensity();
     this.applyWeights();
     this.rebuildLineBuffers();
     this.rebuildParticles();
@@ -2563,7 +2583,7 @@ export class NetScene implements HostedView, RenderScalePane {
     return {
       segs: edgeDrawSegs(a.stringAmt, bundle),
       sag: 0,
-      wave: a.audioPhysics ? this.pulseBass * a.audioSens * a.stringAmt : 0,
+      wave: a.audioPhysics ? this.edgeWaveBass * a.audioSens * a.stringAmt : 0,
       hx: hub[0], hy: hub[1], hz: hub[2], bundle,
     };
   }
@@ -2573,14 +2593,19 @@ export class NetScene implements HostedView, RenderScalePane {
     bx: number, by: number, bz: number,
     t: number,
     str: { sag: number; wave: number; hx: number; hy: number; hz: number; bundle: number },
-    pull: { x: number; y: number; z: number; bend: number },
+    pull: { x: number; y: number; z: number; bend: number; aFirst?: boolean },
   ): [number, number, number] {
-    return organicEdgePoint(
+    const p = organicEdgePoint(
       ax, ay, az, bx, by, bz, t,
       pull.x, pull.y, pull.z,
       str.sag, str.wave, str.hx, str.hy, str.hz, str.bundle, pull.bend,
       this.dragCore.x, this.dragCore.y, this.dragCore.z,
     );
+    const d = edgeUndulateOrdered(ax, ay, az, bx, by, bz, t, this.undulateClock, pull.bend, this.anim.edgeUndulate, pull.aFirst ?? true);
+    p[0] += d[0];
+    p[1] += d[1];
+    p[2] += d[2];
+    return p;
   }
 
   private gazeWanted(): boolean {
@@ -2663,6 +2688,10 @@ export class NetScene implements HostedView, RenderScalePane {
     const sens = Math.max(0, a.audioSens);
     this.pulseLevel = Math.min(1, p.level * sens);
     this.pulseBass = Math.min(1, p.bass * sens);
+    // Strings ride a bass that rises fast and falls slowly: a beat swells the cables, not snaps them.
+    this.undulateClock += Math.min(0.1, Math.max(0, dt));
+    const waveTau = this.pulseBass > this.edgeWaveBass ? 0.12 : 0.7;
+    this.edgeWaveBass += (this.pulseBass - this.edgeWaveBass) * (1 - Math.exp(-Math.max(0, dt) / waveTau));
     const onset = Math.min(1, Math.abs(this.pulseLevel - this.prevPulseLevel) / Math.max(dt, 1 / 90) * 0.28);
     this.prevPulseLevel = this.pulseLevel;
     this.changeVel += (Math.min(1, 0.55 * this.layoutVel + 0.85 * onset) - this.changeVel) * Math.min(1, dt * 5);
@@ -3032,7 +3061,7 @@ export class NetScene implements HostedView, RenderScalePane {
       this.theme.dark,
     );
     const rim = this.mixHex(this.fadeFrom.rim, s.rim, fadeK);
-    const fog = this.scene.fog as THREE.FogExp2 | null;
+    const fog = this.themeFog;
     const op = Math.min(1, Math.max(0, a.bgOpacity));
     let painted = baseClear;
     if (a.bgAudio) {
@@ -3248,6 +3277,7 @@ export class NetScene implements HostedView, RenderScalePane {
     this.cameraGoalDir = null;
     this.lookPinned = true;
     this.camCoastUntil = this.lastInteraction + 450;
+    this.manualCamSeq += 1;
     this.captureDreamRest();
   }
 
@@ -3257,15 +3287,49 @@ export class NetScene implements HostedView, RenderScalePane {
   }
 
   /**
-   * Sit the stage camera inside the aquarium or koi shader camera so host-mesh
-   * GLBs occupy the tank. Returns true when this view owns that pose.
+   * Sit the stage camera inside the aquarium / koi / rtl-sdr-airspace shader camera so host-mesh
+   * GLBs and scenery occupy the stage. Returns true when this view owns that pose.
    */
-  private applyStageMeshCamera(): boolean {
+  private applyStageMeshCamera(dt: number): boolean {
+    const read = (slot: number, index: number) => this.backdrop.pluginSlot(slot, index);
+    const sceneryPose = this.hostMeshLane.sceneryCameraPose({
+      read,
+      dt,
+      aspect: this.camera.aspect,
+      userActive: this.userOwnsCamera(),
+      manualSeq: this.manualCamSeq,
+      resetSeq: this.manualCamResetSeq,
+      currentPosition: [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+      currentTarget: [this.controls.target.x, this.controls.target.y, this.controls.target.z],
+      currentFov: this.camera.fov,
+    });
+    if (sceneryPose) {
+      if (sceneryPose.yielded) {
+        if (sceneryPose.far !== undefined && this.camera.far !== sceneryPose.far) {
+          this.camera.far = sceneryPose.far;
+          this.camera.updateProjectionMatrix();
+        }
+        return true;
+      }
+      const [px, py, pz] = sceneryPose.position;
+      const [tx, ty, tz] = sceneryPose.target;
+      this.camera.position.set(px, py, pz);
+      this.controls.target.set(tx, ty, tz);
+      this.camera.lookAt(this.controls.target);
+      if (sceneryPose.fov !== undefined) this.camera.fov = sceneryPose.fov;
+      this.camera.near = sceneryPose.near;
+      this.camera.far = sceneryPose.far ?? 12000;
+      this.camera.updateProjectionMatrix();
+      this.stageMeshCam = true;
+      return true;
+    }
+
     const pack = stageMeshPackId(this.mode.id, this.mode.pluginId);
-    const pose = stageMeshPose(pack, (slot, index) => this.backdrop.pluginSlot(slot, index), this.camera.aspect);
+    const pose = stageMeshPose(pack, read, this.camera.aspect);
     if (!pose) {
       if (this.stageMeshCam) {
         this.camera.near = 1;
+        this.camera.far = 12000;
         this.camera.updateProjectionMatrix();
         this.stageMeshCam = false;
       }
@@ -3501,8 +3565,7 @@ export class NetScene implements HostedView, RenderScalePane {
     this.fadeT = fade ? 0 : 1;
     this.applyBlending();
     this.refresh();
-    const fog = this.scene.fog as THREE.FogExp2;
-    fog.density = this.fogDensity();
+    this.themeFog.density = this.fogDensity();
     if (!fade) this.applyThemeColors(1);
   }
 
@@ -3567,6 +3630,14 @@ export class NetScene implements HostedView, RenderScalePane {
   selectIp(ip: string): void {
     const n = this.nodes.get(this.resolve(ip));
     if (n) this.select(n);
+  }
+
+  resetCameraView(): void {
+    this.lookPinned = false;
+    this.camCoastUntil = 0;
+    this.cameraGoalDir = null;
+    this.manualCamResetSeq += 1;
+    this.hostMeshLane.resetSceneryCamera();
   }
 
   private beginDrag(n: GNode): void {
@@ -3650,6 +3721,10 @@ export class NetScene implements HostedView, RenderScalePane {
   update(msg: StateMsg): void {
     this.now = msg.ts;
     this.lastMsg = msg;
+    const rawRtlsdr = (msg as StateMsg & { rtlsdr?: unknown }).rtlsdr;
+    if (rawRtlsdr !== undefined) {
+      this.hostMeshLane.setSceneryFeed(parseRtlSdrFeed(rawRtlsdr));
+    }
     if (this.stageOnly) {
       this.clearGraphNodes();
       this.stampPane();
@@ -4102,27 +4177,26 @@ export class NetScene implements HostedView, RenderScalePane {
     const ctx = this.ctx;
     const cap = paneLabelCap(ctx);
     // one visibility pass; the label ranking below reads the flag instead of re-running the filter
-    const lan: GNode[] = [], net: GNode[] = [];
+    const shown: LabelCandidate[] = [];
     for (const n of this.nodes.values()) {
       n.visible = this.nodeVisible(n);
       if (!n.visible) continue;
-      const r = n.device.role;
-      if (r === "lan" || r === "local") lan.push(n);
-      else if (r === "internet") net.push(n);
+      shown.push({ id: n.id, role: n.device.role, bytes: n.device.bytes_in + n.device.bytes_out, rate: n.rate });
     }
-    const byBytes = (a: GNode, b: GNode) => (b.device.bytes_in + b.device.bytes_out) - (a.device.bytes_in + a.device.bytes_out) || b.rate - a.rate;
-    const topLan = new Set(lan.sort(byBytes).slice(0, cap).map((n) => n.id));
-    const topNet = new Set(net.sort(byBytes).slice(0, cap).map((n) => n.id));
+    const keep = roleLabelIds(shown, cap);
     for (const n of this.nodes.values()) {
       const r = n.device.role;
       const live = (n.labelUntil ?? 0) > this.now;
       const focused = n === this.selected || n === this.hovered;
-      const lanKeep = (r === "lan" || r === "local") && topLan.has(n.id);
-      const netKeep = r === "internet" && topNet.has(n.id);
-      const byRole = r === "self" || r === "gateway" || lanKeep || netKeep;
-      const showLabel = n.visible && this.filters.labels && (
-        focused || live || this.mode.forceLabel?.(n, ctx) || (byRole && !this.mode.suppressLabel?.(n, ctx))
-      );
+      const showLabel = labelVisible({
+        visible: n.visible,
+        focused,
+        labelsOn: this.filters.labels,
+        live,
+        forced: !!this.mode.forceLabel?.(n, ctx),
+        byRole: keep.has(n.id),
+        suppressed: !!this.mode.suppressLabel?.(n, ctx),
+      });
       n.label.visible = !this.stageOnly && !!showLabel;
       n.labelEl.classList.toggle("off", this.stageOnly || !showLabel);
       n.label.pinned = focused;
@@ -4267,7 +4341,8 @@ export class NetScene implements HostedView, RenderScalePane {
       this.resize();
       this.recoverSatelliteCamera();
     }
-    const dt = this.lastFrameTs ? Math.min(0.05, (wallMs - this.lastFrameTs) / 1000) : 0;
+    const rawDt = this.lastFrameTs ? Math.min(0.25, (wallMs - this.lastFrameTs) / 1000) : 0;
+    const dt = Math.min(0.05, rawDt);
     this.lastFrameTs = wallMs;
     if (this.renderScaleActive) this.renderScaleState.onPaneFrame(wallMs);
     if (this.packCoalesce?.role === "mirror" && this.packCoalesce.primary && this.host) {
@@ -4310,6 +4385,9 @@ export class NetScene implements HostedView, RenderScalePane {
     const wall = wallMs / 1000;
     this.stepGraphDrift(wall, dt);
     this.illumination.step(wall);
+    this.illumination.setEnabled(!(this.stageOnly && this.hostMeshLane.sceneryOwnsLights()));
+    const sceneryFog = this.stageOnly ? this.hostMeshLane.sceneryFog() : null;
+    this.scene.fog = sceneryFog ?? this.themeFog;
     this.backdrop.tick(wall);
     if (!this.satellite && this.anim.backdrop === "dynamic") ensureSkyRecipe(this.anim.skyAiMin * 60_000);
     this.applyLook(dt);
@@ -4322,15 +4400,16 @@ export class NetScene implements HostedView, RenderScalePane {
     this.stepLayout(dt);
 
     if (this.stageOnly) {
-    this.sampleFocus(dt);
-        this.frameCamera(dt);
+        this.sampleFocus(dt);
+        if (!this.hostMeshLane.hasSceneryCamera()) this.frameCamera(dt);
         this.controls.update();
         this.followUserCameraCoast();
         this.hostMeshLane.tick(dt);
+        // Keep the shared scenery `dt` clamp (0.05) so aquarium boids / spring graphs stay stable;
+        // airspace scenery advances its own injectable wall clock inside `update()`.
         this.hostMeshLane.updateScenery((slot, index) => this.backdrop.pluginSlot(slot, index), dt);
-        // Fish GLBs live in the shader's metre-scale tank. That pose replaces the
-        // level-horizon lock, which would flatten the koi camera.
-        if (!this.applyStageMeshCamera() && !this.userOwnsCamera()) {
+        // Fish GLBs and scenery stages own their camera pose (skipping the level-horizon lock).
+        if (!this.applyStageMeshCamera(rawDt) && !this.userOwnsCamera()) {
           const t = this.controls.target;
           _off.copy(this.camera.position).sub(t);
           _sph.setFromVector3(_off);
@@ -4338,6 +4417,8 @@ export class NetScene implements HostedView, RenderScalePane {
           this.camera.position.copy(t).add(_off.setFromSpherical(_sph));
           this.camera.lookAt(t);
         }
+        this.camera.updateMatrixWorld(true);
+        this.hostMeshLane.updateSceneryOverlay(this.camera, this.container);
         if (this.viewMorphT < 1) {
           this.viewMorphT = Math.min(1, this.viewMorphT + dt / VIEW_MORPH_S);
           this.instanceStyleDirty = true;
@@ -4471,7 +4552,7 @@ export class NetScene implements HostedView, RenderScalePane {
       const a = l.source, b = l.target;
       const d = this.linkDraw(a, b, fabricById);
       const ax = d.ax, ay = d.ay, az = d.az, bx = d.bx, by = d.by, bz = d.bz;
-      const pull = { x: d.px, y: d.py, z: d.pz, bend: d.bend };
+      const pull = { x: d.px, y: d.py, z: d.pz, bend: d.bend, aFirst: d.aFirst };
       const tether = l.id.startsWith("~");
       let bright: number;
       if (tether) bright = this.additiveMarks() ? 0.08 : 0.22;
@@ -4603,7 +4684,7 @@ export class NetScene implements HostedView, RenderScalePane {
       const a = p.link.source, b = p.link.target;
       const t = p.t;
       const d = this.linkDraw(a, b, fabricById);
-      const pt = this.edgePoint(d.ax, d.ay, d.az, d.bx, d.by, d.bz, t, str, { x: d.px, y: d.py, z: d.pz, bend: d.bend });
+      const pt = this.edgePoint(d.ax, d.ay, d.az, d.bx, d.by, d.bz, t, str, { x: d.px, y: d.py, z: d.pz, bend: d.bend, aFirst: d.aFirst });
       this.partPos[k * 3] = pt[0];
       this.partPos[k * 3 + 1] = pt[1];
       this.partPos[k * 3 + 2] = pt[2];
@@ -4838,6 +4919,7 @@ export class NetScene implements HostedView, RenderScalePane {
       this.rigOmegaNow = { x: 0, y: 0, z: 0 };
       this.rigAlpha = { x: 0, y: 0, z: 0 };
       this.edgeFlexNow = 0;
+      this.slackDt = 0;
       this.cloudSlideVel = { x: 0, y: 0, z: 0 };
       this.driftPitch = 0;
       this.driftPitchV = 0;
@@ -4882,7 +4964,9 @@ export class NetScene implements HostedView, RenderScalePane {
         this.driftYaw = ang.yaw;
         this.driftYawV = ang.yawV;
       }
-      this.dragCore = this.liveDragCore();
+      // Eased, so a change of pull point (node sizes follow live load) bends the edges over half a second.
+      const core = this.liveDragCore();
+      this.dragCore = waking ? core : easeDragCore(this.dragCore, core, dt);
       this.stepEdgeSlack(dt, waking, local, beat, cam, sphere);
       const slide = this.coreBody;
       this.driftPose = driftInView({
@@ -4940,7 +5024,11 @@ export class NetScene implements HostedView, RenderScalePane {
     this.gravDown = lagIntoLayout({ x: 0, y: -1, z: 0 }, poseAxes);
     const omegaHz = edgeYieldOmega(flex, beat);
     const slide = { x: this.coreBody.x, y: this.coreBody.y, z: this.coreBody.z };
-    if (waking || dt < 1 / 90) {
+    // At 120 fps a per-frame `dt < 1/90` skip left the springs frozen until a slow frame, which
+    // then turned many frames of motion into one jolt that whipped every edge at once.
+    const tick = slackStep(waking ? 0 : this.slackDt, waking ? 0 : dt);
+    this.slackDt = tick.pending;
+    if (waking || tick.stepDt <= 0) {
       if (waking) {
         const seedDt = Math.max(dt, 1 / 60);
         const prev = graphDriftPose(this.driftTime - seedDt, cam, this.driftPhase, sphere);
@@ -4960,13 +5048,14 @@ export class NetScene implements HostedView, RenderScalePane {
       }
       return;
     }
-    const step = edgeDragAccel(this.dragSample, this.cloudSlideVel, slide, dt);
+    const sdt = tick.stepDt;
+    const step = edgeDragAccel(this.dragSample, this.cloudSlideVel, slide, sdt);
     this.dragSample = slide;
     this.cloudSlideVel = step.vel;
-    const pitchRate = (local.pitch - this.spinPitch) / dt;
-    const yawRate = (local.yaw - this.spinYaw) / dt;
+    const pitchRate = (local.pitch - this.spinPitch) / sdt;
+    const yawRate = (local.yaw - this.spinYaw) / sdt;
     const spin = rigOmega(local.pitch, pitchRate, yawRate);
-    this.rigAlpha = edgeSpinAlpha(this.rigOmegaNow, spin, dt);
+    this.rigAlpha = edgeSpinAlpha(this.rigOmegaNow, spin, sdt);
     this.rigOmegaNow = spin;
     this.spinPitch = local.pitch;
     this.spinYaw = local.yaw;
@@ -4978,9 +5067,9 @@ export class NetScene implements HostedView, RenderScalePane {
     const cap = Math.min(110, Math.max(16, this.dragReach * 0.2)) * flex;
     const inertial = edgeInertiaTarget(layout, cap > 1 ? cap / 6 : 0, cap);
     this.edgeTarget = inertial;
-    this.edgeSlack = stepSpring(this.edgeSlack, this.edgeTarget, dt, omegaHz);
+    this.edgeSlack = stepSpring(this.edgeSlack, this.edgeTarget, sdt, omegaHz);
     const hang = edgeGravityPerLength(this.gravDown, flex, this.anim.gravity);
-    this.gravSlack = stepSpring(this.gravSlack, hang, dt, omegaHz);
+    this.gravSlack = stepSpring(this.gravSlack, hang, sdt, omegaHz);
   }
 
   /** A bass transient shoves the cloud along its travel. Only while Audio → nodes is on. */
@@ -5035,8 +5124,7 @@ export class NetScene implements HostedView, RenderScalePane {
     this.spreadX = nextX;
     this.spreadZ = nextZ;
     this.syncFloor();
-    const fog = this.scene.fog as THREE.FogExp2 | null;
-    if (fog) fog.density = this.fogDensity();
+    this.themeFog.density = this.fogDensity();
     if (changed && this.nodes.size) this.bumpAlpha(0.18);
   }
 
@@ -5066,6 +5154,7 @@ export class NetScene implements HostedView, RenderScalePane {
     window.removeEventListener("pointercancel", this.onCamPtrLost);
     this.listenerAbort.abort();
     this.pulse.disable();
+    this.hostMeshLane.clear();
     this.layout?.dispose();
     this.fabric.dispose();
     this.arrows.geometry.dispose();

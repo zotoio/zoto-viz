@@ -16,7 +16,7 @@ import {
   inspectPaneStartup, nextGraphTile, nextHostSky, paneRecovery,
 } from "./pane-health";
 import {
-  assignTiles, clampRatio, closeLeaf, defaultTree, leafIds, mosaicPaneIdsWithViewChange, nextPaneTiles, nextPaneTilesForPicker, parseMosaicNode,
+  assignTiles, clampRatio, closeLeaf, defaultTree, heroLeafId, leafIds, mosaicPaneIdsWithViewChange, nextPaneTiles, nextPaneTilesForPicker, parseMosaicNode,
   parseMosaicTiles, structureKey, swapLeaves, type MosaicDir, type MosaicNode,
   setMosaicViewPool,
 } from "./mosaic-layout";
@@ -127,7 +127,12 @@ export function mosaicAnimForTile(
   tileSky?: BackdropKind,
   pinLook = true,
 ): DreamAnim {
-  const look = pinLook ? lookForTile(id) : undefined;
+  // `pinLook` answers for the wall's main view (header AI cycling may own the look). A pane whose pack
+  // owns its stage (plugin sky / stage-only scene) keeps its own pins regardless, or Backrooms, Koi
+  // and Aquarium panes pick up the wall's floor grid and sky.
+  const tileLook = lookForTile(id);
+  const ownsStage = tileLook?.backdrop === "plugin" || tileLook?.stageOnly === true;
+  const look = pinLook || ownsStage ? tileLook : undefined;
   const authored = authoredTileSky(id);
   const viewId = sharedViewId(id);
   const ctx: ScopeCtx = {
@@ -546,6 +551,9 @@ export class Mosaic {
     }
     const tiles = parseMosaicTiles(stored?.tiles);
     let parsed = parseMosaicNode(stored?.tree);
+    if (parsed && this.on && this.hero !== hero && !tiles.length) {
+      parsed = null;
+    }
     const preset = Number(size);
     // A leftover tree from another preset (or a center-hero wall) should not
     // survive a size chip / MCP size change unless the operator already closed
@@ -580,7 +588,7 @@ export class Mosaic {
       && ids.filter(isGraph).every((id) => this.paneBound(id));
     this.size = size;
     this.hero = hero;
-    this.heroId = hero !== "off" ? ids[0] ?? "" : "";
+    this.heroId = hero !== "off" ? heroLeafId(tree, hero) : "";
     this.tree = tree;
     this.maximized = max;
     document.body.classList.add("mosaic");
@@ -698,6 +706,14 @@ export class Mosaic {
     this.paintPanes(this.cfg.sync().theme);
     this.relayoutAll();
     this.emitLayout();
+  }
+
+  /** Escape / restore button: leave single-pane fill and show the full mosaic again. */
+  restoreMax(): boolean {
+    const id = this.maximized;
+    if (!id || !this.panes.has(id)) return false;
+    this.toggleMax(id);
+    return true;
   }
 
   toggleMax(id: string): void {

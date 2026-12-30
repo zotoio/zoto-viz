@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aquariumStagePose, koiStagePose, rocketCarStagePose, stageMeshPackId, stageMeshPose } from "./stage-mesh-camera";
+import { aquariumStagePose, auroraFjordStagePose, koiStagePose, orreryStagePose, rocketCarStagePose, stageMeshPackId, stageMeshPose } from "./stage-mesh-camera";
 
 function slots(values: Record<string, number>) {
   return (slot: number, index: number) => values[`${slot}:${index}`] ?? 0;
@@ -34,6 +34,15 @@ describe("stage mesh camera", () => {
     }
   });
 
+  it("koi follow: slot3 follow on {0,1} only, not host-mesh v2 header on slot3 (legacy slot3 mesh + new slot4 mesh)", () => {
+    const meshOn3 = slots({ "3:0": 2, "3:1": 99, "0:17": 1, "0:18": 0.2 });
+    const drift = koiStagePose(meshOn3);
+    expect(drift.target).toEqual([0, 0, 0]);
+    const follow = koiStagePose(slots({ "3:0": 1, "3:1": 0.4, "3:2": 0.5, "3:3": 1.1, "3:4": 0, "3:5": 0, "3:6": 0.2, "3:7": 44 }));
+    expect(follow.position[0]).toBeCloseTo(0.4, 5);
+    expect(follow.fov).toBeCloseTo(44, 1);
+  });
+
   it("pulls the koi camera down onto the pond", () => {
     const pose = koiStagePose(slots({ "0:17": 0, "0:18": 0 }));
     expect(pose.position[1]).toBeCloseTo(1.37);
@@ -60,5 +69,42 @@ describe("stage mesh camera", () => {
     const pose = stageMeshPose("rocket-car-soccer", slots({}));
     expect(pose?.position).toEqual([0, 11, 26]);
     expect(pose?.target[2]).toBeLessThan(26);
+  });
+
+  it("orrery: follows the pack camera (slot0 1..7) and keeps the machine in narrow panes", () => {
+    const cam = slots({ "0:0": 1, "0:1": 0, "0:2": 0.75, "0:3": 1.23, "0:4": 0, "0:5": 0.2, "0:6": 0, "0:7": 30 });
+    const pose = stageMeshPose("orrery", cam, 32 / 9);
+    expect(pose?.position).toEqual([0, 0.75, 1.23]);
+    expect(pose?.fov).toBeCloseTo(30, 3);
+    const tall = orreryStagePose(cam, 0.6);
+    const t = Math.tan(((tall.fov ?? 0) * Math.PI) / 360);
+    expect(tall.fov!).toBeGreaterThan(30);
+    expect(0.56).toBeLessThanOrEqual(Math.hypot(0.55, 1.23) * t * 0.6 + 1e-9);
+  });
+
+  it("orrery: desk-level rest pose before the pack's first frame", () => {
+    const rest = orreryStagePose(slots({}), 2);
+    expect(rest.target).toEqual([0, 0.2, 0]);
+    expect(rest.fov).toBe(30);
+  });
+  it("aurora-fjord: follows the pack camera (slot0 1..7) and widens on narrow panes", () => {
+    const cam = slots({ "0:0": 1, "0:1": 6, "0:2": 15, "0:3": 40, "0:4": -4, "0:5": 90, "0:6": -800, "0:7": 34 });
+    const pose = stageMeshPose("aurora-fjord", cam, 32 / 9);
+    expect(pose?.position).toEqual([6, 15, 40]);
+    expect(pose?.target).toEqual([-4, 90, -800]);
+    expect(pose?.fov).toBeCloseTo(34, 3);
+    expect(pose?.near).toBe(0.5);
+    const square = auroraFjordStagePose(cam, 1);
+    const half = Math.atan(Math.tan(((square.fov ?? 0) * Math.PI) / 360) * 1);
+    expect(square.fov!).toBeGreaterThan(34);
+    expect((half * 180) / Math.PI).toBeGreaterThanOrEqual(28 - 1e-6);
+    expect(auroraFjordStagePose(cam, 0.2).fov).toBeLessThanOrEqual(75);
+  });
+
+  it("aurora-fjord: rest pose down the fjord before the pack's first frame", () => {
+    const rest = auroraFjordStagePose(slots({}), 32 / 9);
+    expect(rest.position).toEqual([8, 14, 40]);
+    expect(rest.target[2]).toBeLessThan(-500);
+    expect(rest.fov).toBe(34);
   });
 });

@@ -153,6 +153,51 @@ export function formatNixieFallbackLine(
   return cache.text;
 }
 
+/** Shader tube layout — keep in sync with `sky/fragment.glsl`. */
+export const NIXIE_SHADER_TUBE = { w: 0.11, h: 0.34 } as const;
+export const NIXIE_SHADER_GLYPH_INSET = { x0: 0.18, y0: 0.16, w: 0.64, h: 0.70 } as const;
+export const NIXIE_GLYPH_FONT_ASPECT = 5 / 7;
+
+/** Pixel width:height of the glyph box inside one tube (uncorrected). */
+export function nixieGlyphBoxPixelAspect(canvas: { w: number; h: number }): number {
+  const boxW = NIXIE_SHADER_GLYPH_INSET.w * NIXIE_SHADER_TUBE.w * canvas.w;
+  const boxH = NIXIE_SHADER_GLYPH_INSET.h * NIXIE_SHADER_TUBE.h * canvas.h;
+  return boxW / boxH;
+}
+
+/**
+ * Shader UV scale that fits the 5×7 font inside the glyph box.
+ * `axis` is the UV component multiplied around 0.5; `scale` is > 1 when that
+ * axis is letterboxed.
+ */
+export function nixieGlyphAspectCorrection(canvas: { w: number; h: number }): {
+  axis: "x" | "y" | "none";
+  scale: number;
+} {
+  const boxAspect = nixieGlyphBoxPixelAspect(canvas);
+  if (boxAspect > NIXIE_GLYPH_FONT_ASPECT) {
+    return { axis: "x", scale: boxAspect / NIXIE_GLYPH_FONT_ASPECT };
+  }
+  if (boxAspect < NIXIE_GLYPH_FONT_ASPECT) {
+    return { axis: "y", scale: NIXIE_GLYPH_FONT_ASPECT / boxAspect };
+  }
+  return { axis: "none", scale: 1 };
+}
+
+/** On-screen glyph aspect after the sky shader fit (expect ~5/7). */
+export function nixieGlyphCorrectedPixelAspect(canvas: { w: number; h: number }): number {
+  const boxW = NIXIE_SHADER_GLYPH_INSET.w * NIXIE_SHADER_TUBE.w * canvas.w;
+  const boxH = NIXIE_SHADER_GLYPH_INSET.h * NIXIE_SHADER_TUBE.h * canvas.h;
+  const boxAspect = boxW / boxH;
+  if (boxAspect > NIXIE_GLYPH_FONT_ASPECT) {
+    return (boxH * NIXIE_GLYPH_FONT_ASPECT) / boxH;
+  }
+  if (boxAspect < NIXIE_GLYPH_FONT_ASPECT) {
+    return boxW / (boxW / NIXIE_GLYPH_FONT_ASPECT);
+  }
+  return boxAspect;
+}
+
 export function packNixieBuffer(
   date: Date,
   look: NixieLook,

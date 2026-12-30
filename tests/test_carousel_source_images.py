@@ -268,6 +268,17 @@ def _mock_proxy(monkeypatch: pytest.MonkeyPatch, serves: set[str]) -> list[str]:
 BIG = "https://www.nasa.gov/wp-content/uploads/2026/09/m101-lg.jpg"
 
 
+def test_proxy_upstream_404_returns_404_not_502(monkeypatch: pytest.MonkeyPatch) -> None:
+    missing = "https://www.nasa.gov/wp-content/uploads/2026/09/gone.jpg"
+
+    async def ensure_photo(url: str) -> dict[str, Any]:
+        raise ValueError("fetch failed (404)")
+
+    monkeypatch.setattr(sources.agent_assets, "ensure_photo", ensure_photo)
+    resp = asyncio.run(sources.api_image(_Req(missing)))  # type: ignore[arg-type]
+    assert resp.status == 404
+
+
 def test_proxy_oversize_serves_smaller_rendition_of_same_still(monkeypatch: pytest.MonkeyPatch) -> None:
     asked = _mock_proxy(monkeypatch, serves={BIG + "?w=2048"})
     resp = asyncio.run(sources.api_image(_Req(BIG)))  # type: ignore[arg-type]

@@ -23,8 +23,18 @@ function rig(cfg = {}) {
   let now = 0;
   let id = 0;
   const l = new Set<() => void>();
-  const doc: VisDoc & { l: Set<() => void> } = { visibilityState: "visible", l,
-    addEventListener(_: string, f: () => void) { l.add(f); }, removeEventListener(_: string, f: () => void) { l.delete(f); } };
+  const focusListeners = new Set<() => void>();
+  const doc: VisDoc & { l: Set<() => void> } = {
+    visibilityState: "visible",
+    hasFocus: () => true,
+    l,
+    addEventListener(_: string, f: () => void) { l.add(f); },
+    removeEventListener(_: string, f: () => void) { l.delete(f); },
+  };
+  const win = {
+    addEventListener(t: string, f: () => void) { if (t === "focus" || t === "blur") focusListeners.add(f); },
+    removeEventListener(t: string, f: () => void) { if (t === "focus" || t === "blur") focusListeners.delete(f); },
+  };
   const states: Record<string, unknown>[] = [];
   const opens: boolean[] = [];
   const s = new StateStream({
@@ -35,6 +45,7 @@ function rig(cfg = {}) {
     now: () => now,
     random: () => 0.5,
     doc,
+    win,
   }, { onState: (m) => states.push(m), onOpen: (r) => opens.push(r) }, cfg);
   const advance = (ms: number) => {
     const end = now + ms;
@@ -115,13 +126,21 @@ describe("StateStream", () => {
     r.advance(1000); expect(r.socks).toHaveLength(2);
   });
 
+  it("sends viewer presence on connect and when visibility changes", () => {
+    const r = rig(); r.s.start(); const k = r.socks[0]; k.open();
+    expect(k.sent.map((x) => JSON.parse(x))).toContainEqual({ type: "viewer", visible: true, focused: true });
+    r.setVisible("hidden");
+    expect(JSON.parse(k.sent.at(-1)!)).toMatchObject({ type: "viewer", visible: false, focused: true });
+  });
+
   it("pauses while hidden (no stale reconnect) and resyncs on return", () => {
     const r = rig(); r.s.start(); const k = r.socks[0]; k.open(); k.msg({ type: "state", seq: 1 });
     r.setVisible("hidden");
-    expect(JSON.parse(k.sent.at(-1)!).type).toBe("pause");
+    const types = k.sent.map((x) => JSON.parse(x).type);
+    expect(types).toContain("pause");
     r.advance(60_000); expect(k.closed).toBe(false);
     r.setVisible("visible");
-    expect(JSON.parse(k.sent.at(-1)!).type).toBe("resync");
+    expect(k.sent.map((x) => JSON.parse(x).type)).toContain("resync");
   });
 
   it("stop() closes without reconnecting", () => {
