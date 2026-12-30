@@ -42,16 +42,21 @@ const float NIXIE_TUBE_W = 0.11;
 const float NIXIE_TUBE_H = 0.34;
 const float NIXIE_GLYPH_FONT_ASPECT = 5.0 / 7.0;
 
-float nixieGlyphAspectFix(vec2 res) {
-  float boxW = 0.64 * NIXIE_TUBE_W * res.x;
-  float boxH = 0.70 * NIXIE_TUBE_H * res.y;
-  return (boxW / max(boxH, 1.0)) / NIXIE_GLYPH_FONT_ASPECT;
-}
-
 vec2 nixieGlyphUv(vec2 local, vec2 res) {
   vec2 duv = (local - vec2(0.18, 0.16)) / vec2(0.64, 0.70);
-  float fix = nixieGlyphAspectFix(res);
-  duv.x = (duv.x - 0.5) / fix + 0.5;
+  float boxW = 0.64 * NIXIE_TUBE_W * res.x;
+  float boxH = 0.70 * NIXIE_TUBE_H * max(res.y, 1.0);
+  float boxAspect = boxW / max(boxH, 1.0);
+  // Fit the 5×7 bitmap inside the glyph box. Sampling UV is multiplied so a
+  // too-wide box letterboxes horizontally and a too-narrow box letterboxes
+  // vertically; dividing would stretch the already-wrong axis.
+  if (boxAspect > NIXIE_GLYPH_FONT_ASPECT) {
+    float scale = boxAspect / NIXIE_GLYPH_FONT_ASPECT;
+    duv.x = (duv.x - 0.5) * scale + 0.5;
+  } else if (boxAspect < NIXIE_GLYPH_FONT_ASPECT) {
+    float scale = NIXIE_GLYPH_FONT_ASPECT / max(boxAspect, 1e-5);
+    duv.y = (duv.y - 0.5) * scale + 0.5;
+  }
   return duv;
 }
 
